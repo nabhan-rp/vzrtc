@@ -30,14 +30,26 @@ export interface AccessGrantedPayload {
 interface AccessGateProps {
   service: ServiceType;
   slug: string;
+  initialAccessKey?: string;
   onDescriptorLoaded?: (descriptor: LinkPublicDescriptor) => void;
   onAccessGranted: (payload: AccessGrantedPayload) => void;
   onBack?: () => void;
 }
 
+function readUrlAccessKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('key') || params.get('token') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 export function AccessGate({
   service,
   slug,
+  initialAccessKey,
   onDescriptorLoaded,
   onAccessGranted,
   onBack,
@@ -45,9 +57,11 @@ export function AccessGate({
   const { user, isAuthenticated, isLoading: authLoading, login, signup, authFetch } = useAuth0Vz();
 
   const [descriptor, setDescriptor] = useState<LinkPublicDescriptor | null>(null);
+  const [notFound404, setNotFound404] = useState(false);
   const [loadingDesc, setLoadingDesc] = useState(true);
   const [guestNickname, setGuestNickname] = useState('');
   const [pin, setPin] = useState('');
+  const [accessKey, setAccessKey] = useState(() => (initialAccessKey || readUrlAccessKey()).trim());
   const [showPin, setShowPin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -58,18 +72,37 @@ export function AccessGate({
   const waitingWsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
+    const nextKey = (initialAccessKey || readUrlAccessKey()).trim();
+    if (nextKey) {
+      setAccessKey(nextKey);
+    }
+  }, [initialAccessKey, slug]);
+
+  useEffect(() => {
     let cancelled = false;
     setLoadingDesc(true);
+    setNotFound404(false);
+    setDescriptor(null);
     setErrorMsg(null);
     setWaitingState('none');
 
     fetch(`/api/links/resolve/${service}/${encodeURIComponent(slug)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { descriptor?: LinkPublicDescriptor } | null) => {
+      .then(async (r) => {
+        const body = (await r.json().catch(() => null)) as {
+          found?: boolean;
+          notFound?: boolean;
+          descriptor?: LinkPublicDescriptor;
+        } | null;
+        return { status: r.status, ok: r.ok, body };
+      })
+      .then(({ status, body }) => {
         if (cancelled) return;
-        if (data?.descriptor) {
-          setDescriptor(data.descriptor);
-          onDescriptorLoaded?.(data.descriptor);
+        if (status === 404 || body?.notFound || body?.descriptor?.isRevoked) {
+          setNotFound404(true);
+          setDescriptor(null);
+        } else if (body?.descriptor) {
+          setDescriptor(body.descriptor);
+          onDescriptorLoaded?.(body.descriptor);
         }
         setLoadingDesc(false);
       })
@@ -130,11 +163,16 @@ export function AccessGate({
     setErrorMsg(null);
 
     const trimmedNick = guestNickname.trim();
+    const trimmedKey = accessKey.trim();
     if (service === 'room' && !isAuthenticated && trimmedNick.length < 2) {
       setErrorMsg('Masukkan nama panggilan minimal 2 karakter untuk bergabung sebagai tamu.');
       return;
     }
-    if (descriptor.hasPin && !pin.trim()) {
+    if (descriptor.requireKey && !trimmedKey) {
+      setErrorMsg('Tautan ini mewajibkan Kunci Undangan (?key=) sekali-pakai atau kuota terbatas.');
+      return;
+    }
+    if (descriptor.hasPin && !pin.trim() && !trimmedKey) {
       setErrorMsg('Masukkan kode PIN akses yang diberikan oleh penyelenggara.');
       return;
     }
@@ -146,14 +184,22 @@ export function AccessGate({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pin: pin.trim() || undefined,
+          key: trimmedKey || undefined,
           guestNickname: trimmedNick || undefined,
         }),
       });
       const data = (await res.json()) as {
+        notFound?: boolean;
         decision?: { status: string; allowed: boolean; reason: string };
         descriptor?: LinkPublicDescriptor;
         isHost?: boolean;
       };
+
+      if (res.status === 404 || data.notFound || data.decision?.status === 'not_found') {
+        setNotFound404(true);
+        setDescriptor(null);
+        return;
+      }
 
       const activeDesc = data.descriptor || descriptor;
       const resolvedName = isAuthenticated && user ? user.name : trimmedNick || 'Tamu';
@@ -199,24 +245,27 @@ export function AccessGate({
     );
   }
 
-  if (!descriptor) {
+  if (notFound404 || !descriptor || descriptor.isRevoked) {
     return (
       <div className="max-w-lg mx-auto my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-8 text-center space-y-4">
-        <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
-        <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-          Tautan Tidak Dapat Dimuat
+        <div className="w-12 h-12 rounded-xl bg-slate-100 dark:bg-[#191E2A] text-slate-500 dark:text-slate-400 font-mono text-sm font-bold flex items-center justify-center mx-auto">
+          404
+        </div>
+        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+          Halaman atau Ruang Tidak Ditemukan
         </h2>
-        <p className="text-sm text-slate-600 dark:text-slate-400">
-          Pastikan alamat tautan benar atau minta tautan undangan terbaru dari penyelenggara.
+        <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          Tautan atau ruang yang Anda tuju tidak tersedia. Pastikan alamat URL sudah benar atau hubungi penyelenggara
+          untuk mendapatkan tautan aktif.
         </p>
         {onBack && (
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
-            <span>Kembali</span>
+            <span>Kembali ke Beranda</span>
           </button>
         )}
       </div>
@@ -316,6 +365,10 @@ export function AccessGate({
         ? { icon: Link2, label: 'Tidak Publik (Hanya Tautan)' }
         : { icon: Lock, label: 'Pribadi' };
   const VisIcon = visibilityBadge.icon;
+  const showKeyInput =
+    Boolean(descriptor.requireKey) ||
+    Boolean(accessKey.trim()) ||
+    Boolean(descriptor.activeKeysCount && descriptor.activeKeysCount > 0);
 
   return (
     <div className="max-w-lg mx-auto my-8 sm:my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden shadow-sm">
@@ -437,6 +490,36 @@ export function AccessGate({
               </div>
             )}
 
+            {/* Personal One-Time / Quota-Limited Invite Key (?key=pk_...) */}
+            {showKeyInput && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="vz-access-key"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Kunci Undangan (<span className="font-mono">?key=</span>)
+                  {descriptor.requireKey ? ' — Wajib' : ' — Opsional'}
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-blue-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="vz-access-key"
+                    type="text"
+                    required={Boolean(descriptor.requireKey)}
+                    value={accessKey}
+                    onChange={(e) => setAccessKey(e.target.value)}
+                    placeholder="Contoh: pk_Abc123XYZ789"
+                    className="w-full pl-9 pr-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm font-mono text-slate-900 dark:text-white placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {accessKey.trim()
+                    ? 'Kunci undangan (?key=) terdeteksi otomatis dari tautan dan akan diverifikasi kuota pakainya.'
+                    : 'Masukkan kunci sekali-pakai atau kuota terbatas yang dibagikan penyelenggara.'}
+                </p>
+              </div>
+            )}
+
             {/* PIN Passcode Input (Zoom Hybrid) */}
             {descriptor.hasPin && (
               <div className="space-y-1.5">
@@ -444,14 +527,14 @@ export function AccessGate({
                   htmlFor="vz-access-pin"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Kode PIN Ruang
+                  Kode PIN Ruang{accessKey.trim() ? ' (Opsional jika ?key= valid)' : ''}
                 </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     id="vz-access-pin"
                     type={showPin ? 'text' : 'password'}
-                    required
+                    required={!accessKey.trim()}
                     value={pin}
                     onChange={(e) => setPin(e.target.value)}
                     placeholder="Masukkan PIN dari penyelenggara"
@@ -515,9 +598,11 @@ export function AccessGate({
                 <span>
                   {descriptor.waitingRoomEnabled
                     ? 'Masuk ke Ruang Tunggu'
-                    : descriptor.hasPin
-                      ? 'Verifikasi PIN & Gabung'
-                      : 'Gabung Sekarang'}
+                    : descriptor.requireKey || accessKey.trim()
+                      ? 'Verifikasi Kunci & Gabung'
+                      : descriptor.hasPin
+                        ? 'Verifikasi PIN & Gabung'
+                        : 'Gabung Sekarang'}
                 </span>
               </button>
             </div>

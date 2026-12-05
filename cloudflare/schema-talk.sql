@@ -6,6 +6,8 @@
 -- ============================================================================
 
 -- Tautan panggilan 1:1 personal (selalu unlisted/private, wajib login Auth0 kedua pihak)
+-- Slug bawaan: 8 karakter alfanumerik case-sensitive (A-Za-z0-9).
+-- Baris yang di-revoke disimpan sebagai tombstone (is_revoked = 1, is_active = 0) agar UNIQUE(slug) menolak 100% reuse kode bekas.
 CREATE TABLE IF NOT EXISTS talk_links (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
@@ -18,6 +20,12 @@ CREATE TABLE IF NOT EXISTS talk_links (
   owner_name TEXT NOT NULL,
   owner_email TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
+  is_revoked INTEGER NOT NULL DEFAULT 0,
+  revoked_at TEXT,
+  revocation_reason TEXT DEFAULT 'owner_revoked',
+  replaced_by_slug TEXT,
+  require_key INTEGER NOT NULL DEFAULT 0,
+  access_keys_json TEXT NOT NULL DEFAULT '[]',
   expires_at TEXT,
   visit_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -36,5 +44,8 @@ CREATE TABLE IF NOT EXISTS talk_sessions (
 );
 
 -- Query Dashboard menggunakan owner_sub tunggal (tanpa OR owner_email) agar langsung index seek & hemat Rows Written
-CREATE INDEX IF NOT EXISTS idx_talk_links_owner ON talk_links(owner_sub, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_talk_links_owner ON talk_links(owner_sub, created_at DESC)
+  WHERE is_revoked = 0;
+CREATE INDEX IF NOT EXISTS idx_talk_links_owner_revoked ON talk_links(owner_sub, revoked_at DESC)
+  WHERE is_revoked = 1;
 CREATE INDEX IF NOT EXISTS idx_talk_sessions_slug ON talk_sessions(link_slug, started_at DESC);

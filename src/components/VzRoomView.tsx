@@ -42,7 +42,11 @@ import {
   type GridPageSize,
   type SimulcastMode,
 } from '../utils/sfuPagination';
-import { buildCanonicalShareUrl, normalizeRoomCode } from '../utils/routing';
+import {
+  buildCanonicalShareUrl,
+  extractInviteKeyFromInput,
+  normalizeRoomCode,
+} from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
 import { AccessGate, type AccessGrantedPayload } from './AccessGate';
 
@@ -87,6 +91,9 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   const [pendingSlug, setPendingSlug] = useState<string | null>(
     initialRoomCode ? normalizeRoomCode(initialRoomCode) : null
   );
+  const [pendingAccessKey, setPendingAccessKey] = useState<string | undefined>(() =>
+    initialRoomCode ? extractInviteKeyFromInput(initialRoomCode) : undefined
+  );
   const [session, setSession] = useState<AccessGrantedPayload | null>(null);
 
   // Room Stage state
@@ -115,9 +122,11 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   useEffect(() => {
     if (initialRoomCode) {
       const clean = normalizeRoomCode(initialRoomCode);
+      const parsedKey = extractInviteKeyFromInput(initialRoomCode);
       if (clean && session?.descriptor.slug !== clean) {
         setSession(null);
         setPendingSlug(clean);
+        setPendingAccessKey(parsedKey);
       }
     }
   }, [initialRoomCode, session?.descriptor.slug]);
@@ -128,6 +137,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     media.stopAllDevices();
     setSession(null);
     setPendingSlug(null);
+    setPendingAccessKey(undefined);
     setLivePeers([]);
     setWaitingList([]);
     setSidePanel('none');
@@ -357,9 +367,11 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         <AccessGate
           service="room"
           slug={pendingSlug}
+          initialAccessKey={pendingAccessKey}
           onDescriptorLoaded={(desc) => onDescriptorChange?.(desc)}
           onBack={() => {
             setPendingSlug(null);
+            setPendingAccessKey(undefined);
             onDescriptorChange?.(null);
           }}
           onAccessGranted={(granted) => {
@@ -421,7 +433,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
             </h1>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
               Gabung ke ruang rapat cukup dengan nama panggilan sebagai tamu pada ruang Publik, Tidak Publik, PIN,
-              atau Ruang Tunggu—atau kelola ruang pribadi Anda sendiri melalui akun vz.gay.
+              Kunci Undangan (<span className="font-mono text-xs">?key=</span>), atau Ruang Tunggu—atau kelola ruang pribadi Anda sendiri melalui akun vz.gay.
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Privasi terjaga: kamera dan mikrofon selalu dimulai dalam keadaan nonaktif hingga Anda menyalakannya.
@@ -436,7 +448,11 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
               onSubmit={(e) => {
                 e.preventDefault();
                 const clean = normalizeRoomCode(joinInput);
-                if (clean) setPendingSlug(clean);
+                const parsedKey = extractInviteKeyFromInput(joinInput);
+                if (clean) {
+                  setPendingAccessKey(parsedKey);
+                  setPendingSlug(clean);
+                }
               }}
               className="space-y-3"
             >
@@ -445,8 +461,8 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                 required
                 value={joinInput}
                 onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="Contoh: diskusi-komunitas-vz"
-                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                placeholder="Contoh: 8kLm2Xq9 atau room.vz.gay/r/8kLm2Xq9?key=..."
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm font-mono text-slate-900 dark:text-white placeholder:font-sans focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
               <button
                 type="submit"

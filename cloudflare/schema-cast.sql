@@ -6,6 +6,8 @@
 -- ============================================================================
 
 -- Tautan berbagi podcast & ruang siaran VZ Cast
+-- Slug bawaan: 8 karakter alfanumerik case-sensitive (A-Za-z0-9).
+-- Baris yang di-revoke disimpan sebagai tombstone (is_revoked = 1, is_active = 0) agar UNIQUE(slug) menolak 100% reuse kode bekas.
 CREATE TABLE IF NOT EXISTS cast_links (
   id TEXT PRIMARY KEY,
   slug TEXT NOT NULL UNIQUE,
@@ -19,6 +21,12 @@ CREATE TABLE IF NOT EXISTS cast_links (
   owner_name TEXT NOT NULL,
   owner_email TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
+  is_revoked INTEGER NOT NULL DEFAULT 0,
+  revoked_at TEXT,
+  revocation_reason TEXT DEFAULT 'owner_revoked',
+  replaced_by_slug TEXT,
+  require_key INTEGER NOT NULL DEFAULT 0,
+  access_keys_json TEXT NOT NULL DEFAULT '[]',
   expires_at TEXT,
   visit_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -62,9 +70,12 @@ CREATE TABLE IF NOT EXISTS cast_live_spaces (
 );
 
 -- Index hemat Rows Read & Rows Written (Partial Index khusus item publik & ruang live aktif)
-CREATE INDEX IF NOT EXISTS idx_cast_links_owner ON cast_links(owner_sub, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cast_links_owner ON cast_links(owner_sub, created_at DESC)
+  WHERE is_revoked = 0;
+CREATE INDEX IF NOT EXISTS idx_cast_links_owner_revoked ON cast_links(owner_sub, revoked_at DESC)
+  WHERE is_revoked = 1;
 CREATE INDEX IF NOT EXISTS idx_cast_links_public ON cast_links(created_at DESC)
-  WHERE visibility = 'public' AND is_active = 1;
+  WHERE visibility = 'public' AND is_active = 1 AND is_revoked = 0;
 CREATE INDEX IF NOT EXISTS idx_cast_episodes_public ON cast_episodes(published_at DESC)
   WHERE visibility = 'public';
 CREATE INDEX IF NOT EXISTS idx_cast_episodes_owner ON cast_episodes(owner_sub, published_at DESC);

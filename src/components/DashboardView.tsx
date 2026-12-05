@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  History,
   KeyRound,
   Link2,
   Loader2,
@@ -16,8 +17,12 @@ import {
   Plus,
   Power,
   Radio,
+  RefreshCw,
+  RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -26,7 +31,12 @@ import {
 } from 'lucide-react';
 import type { LinkVisibility, ManagedLink, ServiceType, ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
-import { buildCanonicalShareUrl, normalizeRoomCode } from '../utils/routing';
+import {
+  buildCanonicalShareUrl,
+  buildSlugSuggestionFromTitle,
+  generateRandomSlug,
+  normalizeRoomCode,
+} from '../utils/routing';
 
 interface DashboardViewProps {
   onOpenLink: (service: ServiceType, slug: string) => void;
@@ -44,6 +54,7 @@ interface LinkFormState {
   clearPin: boolean;
   waitingRoomEnabled: boolean;
   allowedEmailsText: string;
+  requireKey: boolean;
   expiresAt: string;
 }
 
@@ -57,6 +68,7 @@ const EMPTY_FORM: LinkFormState = {
   clearPin: false,
   waitingRoomEnabled: false,
   allowedEmailsText: '',
+  requireKey: false,
   expiresAt: '',
 };
 
@@ -64,15 +76,44 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
   const { user, isAuthenticated, isLoading: authLoading, login, signup, authFetch } = useAuth0Vz();
 
   const [links, setLinks] = useState<ManagedLink[]>([]);
+  const [revokedLinks, setRevokedLinks] = useState<ManagedLink[]>([]);
+  const [activeTab, setActiveTab] = useState<'active' | 'history'>('active');
   const [loadingLinks, setLoadingLinks] = useState(false);
   const [serviceFilter, setServiceFilter] = useState<'all' | ServiceType>('all');
   const [visFilter, setVisFilter] = useState<'all' | LinkVisibility>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKeyToken, setCopiedKeyToken] = useState<string | null>(null);
+
+  // Create / Edit Modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<LinkFormState>(EMPTY_FORM);
+  const [defaultRandomSlug, setDefaultRandomSlug] = useState<string>(() => generateRandomSlug(8));
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Rotate Slug (Tombstone Revoke & Generate New Link) & Owner Reclaim Banner State
+  const [rotatingId, setRotatingId] = useState<string | null>(null);
+  const [reclaimingId, setReclaimingId] = useState<string | null>(null);
+  const [rotationNotice, setRotationNotice] = useState<{
+    linkId: string;
+    service: ServiceType;
+    title: string;
+    previousSlug: string;
+    newSlug: string;
+  } | null>(null);
+  const [reclaimNotice, setReclaimNotice] = useState<{
+    service: ServiceType;
+    slug: string;
+    title: string;
+  } | null>(null);
+
+  // Personal Access Keys Modal (?key=pk_... VZ Forms & VZ Menfess style)
+  const [keysModalLinkId, setKeysModalLinkId] = useState<string | null>(null);
+  const [keyGenCount, setKeyGenCount] = useState<number>(5);
+  const [keyMaxUses, setKeyMaxUses] = useState<number>(1);
+  const [keyLabelPrefix, setKeyLabelPrefix] = useState<string>('Undangan');
+  const [keysSaving, setKeysSaving] = useState(false);
 
   const loadMyLinks = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -80,8 +121,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     try {
       const res = await authFetch('/api/links/mine');
       if (res.ok) {
-        const data = (await res.json()) as { links?: ManagedLink[] };
+        const data = (await res.json()) as { links?: ManagedLink[]; revokedLinks?: ManagedLink[] };
         setLinks(data.links ?? []);
+        setRevokedLinks(data.revokedLinks ?? []);
       }
     } finally {
       setLoadingLinks(false);
@@ -102,6 +144,25 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     });
   }, [links, serviceFilter, visFilter, searchQuery]);
 
+  const filteredRevokedLinks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return revokedLinks.filter((l) => {
+      if (serviceFilter !== 'all' && l.service !== serviceFilter) return false;
+      if (q && !l.title.toLowerCase().includes(q) && !l.slug.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [revokedLinks, serviceFilter, searchQuery]);
+
+  const reclaimableServiceSlugs = useMemo(
+    () => revokedLinks.filter((l) => l.service === form.service && l.canReclaim !== false),
+    [revokedLinks, form.service]
+  );
+
+  const activeKeysModalLink = useMemo(
+    () => links.find((l) => l.id === keysModalLinkId) || null,
+    [links, keysModalLinkId]
+  );
+
   const handleCopy = (link: ManagedLink) => {
     const url = buildCanonicalShareUrl(link.service, link.slug);
     navigator.clipboard?.writeText(url).catch(() => {});
@@ -109,11 +170,20 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     window.setTimeout(() => setCopiedId((prev) => (prev === link.id ? null : prev)), 2000);
   };
 
-  const openCreateModal = (defaultService: ServiceType = 'room') => {
+  const handleCopyKeyUrl = (link: ManagedLink, keyStr: string) => {
+    const url = buildCanonicalShareUrl(link.service, link.slug, keyStr);
+    navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedKeyToken(keyStr);
+    window.setTimeout(() => setCopiedKeyToken((prev) => (prev === keyStr ? null : prev)), 2000);
+  };
+
+  const openCreateModal = (defaultService: ServiceType = 'room', prefilledSlug: string = '') => {
+    setDefaultRandomSlug(generateRandomSlug(8));
     setForm({
       ...EMPTY_FORM,
       service: defaultService,
-      visibility: defaultService === 'talk' ? 'unlisted' : 'unlisted',
+      slug: prefilledSlug,
+      visibility: 'unlisted',
     });
     setFormError(null);
     setModalOpen(true);
@@ -131,6 +201,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       clearPin: false,
       waitingRoomEnabled: link.waitingRoomEnabled,
       allowedEmailsText: link.allowedEmails.join(', '),
+      requireKey: Boolean(link.requireKey),
       expiresAt: link.expiresAt ? link.expiresAt.slice(0, 16) : '',
     });
     setFormError(null);
@@ -142,16 +213,20 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     setFormError(null);
     setSaving(true);
     try {
+      const customSlugTrimmed = form.slug.trim();
+      const effectiveNewSlug = customSlugTrimmed ? normalizeRoomCode(customSlugTrimmed) : defaultRandomSlug;
+
       const payload = {
         service: form.service,
         title: form.title.trim(),
-        slug: form.slug.trim() || undefined,
+        slug: form.id ? (customSlugTrimmed ? normalizeRoomCode(customSlugTrimmed) : undefined) : effectiveNewSlug,
         description: form.description.trim(),
         visibility: form.service === 'talk' && form.visibility === 'public' ? 'unlisted' : form.visibility,
         pin: form.visibility === 'private' && form.pin.trim() ? form.pin.trim() : undefined,
         clearPin: form.clearPin,
         waitingRoomEnabled: form.visibility === 'private' && form.service === 'room' && form.waitingRoomEnabled,
         allowedEmails: form.visibility === 'private' ? form.allowedEmailsText : '',
+        requireKey: form.requireKey,
         expiresAt: form.expiresAt ? new Date(form.expiresAt).toISOString() : null,
       };
 
@@ -161,22 +236,87 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as { link?: ManagedLink; error?: string };
+      const data = (await res.json()) as {
+        link?: ManagedLink;
+        reclaimedFromTombstone?: boolean;
+        error?: string;
+      };
       if (!res.ok) {
         setFormError(data.error || 'Gagal menyimpan tautan.');
         return;
       }
 
       if (data.link) {
-        setLinks((prev) =>
-          form.id ? prev.map((item) => (item.id === data.link!.id ? data.link! : item)) : [data.link!, ...prev]
-        );
+        if (data.reclaimedFromTombstone) {
+          setReclaimNotice({
+            service: data.link.service,
+            slug: data.link.slug,
+            title: data.link.title,
+          });
+        }
+        await loadMyLinks();
       }
       setModalOpen(false);
     } catch {
       setFormError('Terjadi kendala jaringan saat menyimpan tautan.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRotateSlug = async (link: ManagedLink) => {
+    setRotatingId(link.id);
+    try {
+      const res = await authFetch(`/api/links/${link.id}/rotate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          link?: ManagedLink;
+          previousSlug?: string;
+          newSlug?: string;
+        };
+        if (data.link) {
+          if (form.id === link.id) {
+            setForm((prev) => ({ ...prev, slug: data.link!.slug }));
+          }
+          setRotationNotice({
+            linkId: link.id,
+            service: link.service,
+            title: link.title,
+            previousSlug: data.previousSlug || link.slug,
+            newSlug: data.newSlug || data.link.slug,
+          });
+          await loadMyLinks();
+        }
+      }
+    } finally {
+      setRotatingId(null);
+    }
+  };
+
+  const handleReclaimTombstone = async (tombstone: ManagedLink) => {
+    setReclaimingId(tombstone.id);
+    try {
+      const res = await authFetch(`/api/links/${tombstone.id}/reclaim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { link?: ManagedLink };
+        if (data.link) {
+          setReclaimNotice({
+            service: data.link.service,
+            slug: data.link.slug,
+            title: data.link.title,
+          });
+          setActiveTab('active');
+          await loadMyLinks();
+        }
+      }
+    } finally {
+      setReclaimingId(null);
     }
   };
 
@@ -197,7 +337,36 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
   const handleDelete = async (link: ManagedLink) => {
     const res = await authFetch(`/api/links/${link.id}`, { method: 'DELETE' });
     if (res.ok) {
-      setLinks((prev) => prev.filter((item) => item.id !== link.id));
+      await loadMyLinks();
+    }
+  };
+
+  const handleManageKeysAction = async (
+    linkId: string,
+    payload: {
+      action: 'generate' | 'revoke_key' | 'delete_key' | 'toggle_require';
+      count?: number;
+      labelPrefix?: string;
+      maxUses?: number;
+      key?: string;
+      requireKey?: boolean;
+    }
+  ) => {
+    setKeysSaving(true);
+    try {
+      const res = await authFetch(`/api/links/${linkId}/keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { link?: ManagedLink };
+        if (data.link) {
+          setLinks((prev) => prev.map((item) => (item.id === linkId ? data.link! : item)));
+        }
+      }
+    } finally {
+      setKeysSaving(false);
     }
   };
 
@@ -225,10 +394,11 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             </h1>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
               Masuk dengan akun <span className="font-medium text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</span>{' '}
-              untuk membuat tautan kustom pada <span className="font-mono text-xs">talk.vz.gay</span>,{' '}
+              untuk membuat tautan ber-slug acak 8 karakter *case-sensitive* maupun slug kustom pada{' '}
+              <span className="font-mono text-xs">talk.vz.gay</span>,{' '}
               <span className="font-mono text-xs">room.vz.gay</span>, dan{' '}
-              <span className="font-mono text-xs">cast.vz.gay</span>, mengatur visibilitas, kode PIN, Ruang Tunggu
-              Host, hingga daftar undangan email SSO.
+              <span className="font-mono text-xs">cast.vz.gay</span>, mencabut &amp; merotasi tautan (*tombstone*),
+              serta membuat kunci undangan sekali-pakai (`?key=`).
             </p>
           </div>
 
@@ -274,16 +444,18 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 <span>Tidak Publik (Unlisted)</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Disembunyikan dari direktori &amp; mesin pencari. Hanya dapat diakses oleh pemilik tautan langsung.
+                Disembunyikan dari direktori &amp; mesin pencari. Slug bawaan menggunakan kode acak 8 karakter
+                *case-sensitive* agar tidak mudah ditebak.
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] p-4 space-y-1.5">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white">
                 <Lock className="w-4 h-4 text-amber-500" />
-                <span>Pribadi (Hybrid)</span>
+                <span>Pribadi &amp; Kunci Undangan (?key=)</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Kunci dengan PIN tamu, Ruang Tunggu persetujuan Host, atau Allowlist Email SSO akun vz.gay.
+                Kunci dengan PIN tamu, Ruang Tunggu Host, Allowlist Email SSO, atau Kunci Tautan Undangan Sekali-Pakai
+                (`?key=`).
               </p>
             </div>
           </div>
@@ -292,7 +464,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     );
   }
 
-  const previewSlug = normalizeRoomCode(form.slug || form.title || 'tautan-anda');
+  const titleSlugSuggestion = buildSlugSuggestionFromTitle(form.title);
+  const isUsingCustomSlug = Boolean(form.slug.trim());
+  const previewSlug = isUsingCustomSlug ? normalizeRoomCode(form.slug) : defaultRandomSlug;
 
   return (
     <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-6">
@@ -306,7 +480,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             Kelola Tautan Talk, Room &amp; Cast
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Atur visibilitas tautan, kode PIN, Ruang Tunggu Host, dan daftar undangan email SSO dari satu tempat.
+            Buat tautan ber-slug acak 8 karakter *case-sensitive* (`A-Z`, `a-z`, `0-9`), cabut &amp; ganti tautan baru
+            (*tombstone* anti-reuse), serta kelola kunci undangan sekali-pakai (`?key=`).
           </p>
         </div>
 
@@ -318,6 +493,122 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
           <Plus className="w-4 h-4" />
           <span>Buat Tautan Baru</span>
         </button>
+      </div>
+
+      {/* Tombstone Slug Rotation Feedback Banner */}
+      {rotationNotice && (
+        <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/80 dark:bg-emerald-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>Tautan Lama Dicabut Permanen (Tombstone) &amp; Tautan Baru Siap Dipakai</span>
+            </p>
+            <p className="text-xs text-emerald-700 dark:text-emerald-200/90 leading-relaxed">
+              Kode lama <code className="font-mono line-through opacity-75">{rotationNotice.previousSlug}</code> telah
+              dikunci sebagai <em>tombstone</em> (0% peluang dipakai pengguna lain, namun tetap dapat Anda pulihkan di
+              tab <strong>Riwayat Slug Saya</strong>). Tautan aktif untuk <strong>{rotationNotice.title}</strong> kini
+              berpindah ke{' '}
+              <code className="font-mono font-semibold">
+                {buildCanonicalShareUrl(rotationNotice.service, rotationNotice.newSlug)}
+              </code>
+              .
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard
+                  ?.writeText(buildCanonicalShareUrl(rotationNotice.service, rotationNotice.newSlug))
+                  .catch(() => {});
+                setCopiedId(rotationNotice.linkId);
+                window.setTimeout(() => setCopiedId(null), 2000);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Salin URL Baru</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRotationNotice(null)}
+              aria-label="Tutup pemberitahuan"
+              className="p-1.5 rounded-lg text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Owner Slug Reclaim Feedback Banner */}
+      {reclaimNotice && (
+        <div className="rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/80 dark:bg-blue-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-blue-800 dark:text-blue-300 flex items-center gap-1.5">
+              <RotateCcw className="w-4 h-4 shrink-0" />
+              <span>Slug Milik Anda Berhasil Dipulihkan &amp; Aktif Kembali</span>
+            </p>
+            <p className="text-xs text-blue-700 dark:text-blue-200/90 leading-relaxed">
+              Slug <code className="font-mono font-semibold">{reclaimNotice.slug}</code> pada{' '}
+              <strong>{reclaimNotice.title}</strong> telah diaktifkan kembali khusus untuk akun terverifikasi Anda (
+              <code className="font-mono">
+                {buildCanonicalShareUrl(reclaimNotice.service, reclaimNotice.slug)}
+              </code>
+              ).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReclaimNotice(null)}
+            aria-label="Tutup pemberitahuan pemulihan"
+            className="p-1.5 rounded-lg text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 self-end sm:self-auto cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Segmented Section Switcher: Tautan Aktif vs Riwayat Slug Saya (Recycle Bin / Tombstone) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#232732] pb-3">
+        <div className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100/80 dark:bg-[#0D1017]">
+          <button
+            type="button"
+            onClick={() => setActiveTab('active')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              activeTab === 'active'
+                ? 'bg-white dark:bg-[#191E2A] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+            <span>Tautan Aktif</span>
+            <span className="font-mono text-[11px] px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-[#262B38] text-slate-700 dark:text-slate-300 tabular-nums">
+              {links.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('history')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              activeTab === 'history'
+                ? 'bg-white dark:bg-[#191E2A] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <History className="w-3.5 h-3.5 text-amber-500" />
+            <span>Riwayat Slug Saya (Recycle Bin)</span>
+            <span className="font-mono text-[11px] px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-[#262B38] text-slate-700 dark:text-slate-300 tabular-nums">
+              {revokedLinks.length}
+            </span>
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {activeTab === 'active'
+            ? 'Semua slug yang dicabut tetap dikunci dari pengguna lain dan dapat Anda pulihkan kapan saja.'
+            : 'Slug bekas milik Anda menampilkan 404 netral ke pengunjung & diblokir untuk orang lain, namun bisa Anda pakai ulang.'}
+        </p>
       </div>
 
       {/* Filters Toolbar */}
@@ -347,17 +638,19 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Filter visibilitas tautan"
-            value={visFilter}
-            onChange={(e) => setVisFilter(e.target.value as 'all' | LinkVisibility)}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
-          >
-            <option value="all">Semua Visibilitas</option>
-            <option value="public">Publik (Terindeks)</option>
-            <option value="unlisted">Tidak Publik (Unlisted)</option>
-            <option value="private">Pribadi</option>
-          </select>
+          {activeTab === 'active' && (
+            <select
+              aria-label="Filter visibilitas tautan"
+              value={visFilter}
+              onChange={(e) => setVisFilter(e.target.value as 'all' | LinkVisibility)}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="all">Semua Visibilitas</option>
+              <option value="public">Publik (Terindeks)</option>
+              <option value="unlisted">Tidak Publik (Unlisted)</option>
+              <option value="private">Pribadi</option>
+            </select>
+          )}
 
           <div className="relative flex-1 sm:w-56">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -372,19 +665,136 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         </div>
       </div>
 
-      {/* Managed Links List */}
+      {/* Managed Links List OR Tombstone Slug History (Recycle Bin) */}
       {loadingLinks ? (
         <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-12 text-center">
           <Loader2 className="w-5 h-5 animate-spin text-blue-600 mx-auto mb-2" />
           <p className="text-xs text-slate-500 dark:text-slate-400">Memuat daftar tautan Anda...</p>
         </div>
+      ) : activeTab === 'history' ? (
+        filteredRevokedLinks.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] p-12 text-center space-y-3">
+            <History className="w-8 h-8 text-slate-400 mx-auto" />
+            <div className="space-y-1 max-w-md mx-auto">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                Belum ada riwayat slug yang dicabut atau diganti
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Setiap slug yang Anda cabut atau rotasi akan tersimpan di sini sebagai <em>tombstone</em> agar tidak
+                bisa dipakai pengguna lain, namun tetap bisa Anda pulihkan atau pakai ulang kapan saja.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {filteredRevokedLinks.map((tombstone) => {
+              const canonicalUrl = buildCanonicalShareUrl(tombstone.service, tombstone.slug);
+              const ServiceIcon =
+                tombstone.service === 'talk' ? PhoneCall : tombstone.service === 'room' ? Video : Radio;
+              const canReclaim = tombstone.canReclaim !== false;
+              const reasonLabel =
+                tombstone.revocationReason === 'admin_takedown'
+                  ? 'Dicabut Moderasi Admin (Terkunci Permanen)'
+                  : tombstone.revocationReason === 'anonymous_locked'
+                    ? 'Tautan Anonim (Terkunci Permanen)'
+                    : tombstone.revocationReason === 'owner_rotated'
+                      ? 'Diganti Tautan Baru (Rotasi Slug)'
+                      : 'Dicabut Pemilik (Recycle Bin)';
+
+              return (
+                <div
+                  key={tombstone.id}
+                  className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] flex items-center justify-center text-amber-500 shrink-0">
+                      <ServiceIcon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-bold text-slate-900 dark:text-white">
+                          {tombstone.slug}
+                        </span>
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                            canReclaim
+                              ? 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                              : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {canReclaim
+                            ? 'Diblokir bagi Pengguna Lain · Bisa Anda Pakai Ulang'
+                            : 'Terkunci Permanen bagi Semua Orang'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                        Judul sebelumnya: <span className="font-medium">{tombstone.title}</span>
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-400 line-through truncate">{canonicalUrl}</p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                        <span>{reasonLabel}</span>
+                        {tombstone.revokedAt && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Dicabut {new Date(tombstone.revokedAt).toLocaleString('id-ID')}</span>
+                          </>
+                        )}
+                        {tombstone.replacedBySlug && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Digantikan oleh <code className="font-mono">{tombstone.replacedBySlug}</code>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {canReclaim ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={reclaimingId === tombstone.id}
+                          onClick={() => void handleReclaimTombstone(tombstone)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                        >
+                          {reclaimingId === tombstone.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
+                          <span>Pulihkan Tautan</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openCreateModal(tombstone.service, tombstone.slug)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Pakai di Tautan Baru</span>
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                        Tidak Dapat Dipulihkan
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
       ) : filteredLinks.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] p-12 text-center space-y-3">
           <Link2 className="w-8 h-8 text-slate-400 mx-auto" />
           <div className="space-y-1">
             <p className="text-sm font-semibold text-slate-900 dark:text-white">Belum ada tautan yang cocok</p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Buat tautan pertama Anda untuk VZ Talk, VZ Room, atau VZ Cast dengan pengaturan akses yang sesuai.
+              Buat tautan pertama Anda untuk VZ Talk, VZ Room, atau VZ Cast dengan slug acak 8 karakter *case-sensitive*
+              yang aman dari tebakan URL.
             </p>
           </div>
           <button
@@ -402,6 +812,11 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             const canonicalUrl = buildCanonicalShareUrl(link.service, link.slug);
             const ServiceIcon =
               link.service === 'talk' ? PhoneCall : link.service === 'room' ? Video : Radio;
+
+            const activeKeyCount = (link.accessKeys || []).filter(
+              (k) => !k.isRevoked && k.usedCount < k.maxUses
+            ).length;
+            const totalKeyCount = (link.accessKeys || []).length;
 
             const accessSummary =
               link.visibility === 'public'
@@ -433,19 +848,36 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                         {link.title}
                       </h3>
                       {!link.isActive && (
-                        <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-200 dark:bg-[#232732] text-slate-600 dark:text-slate-400">
-                          Nonaktif
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          · Nonaktif
+                        </span>
+                      )}
+                      {link.requireKey && (
+                        <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                          · Wajib ?key=
                         </span>
                       )}
                     </div>
                     <p className="font-mono text-xs text-blue-600 dark:text-blue-400 truncate">
                       {canonicalUrl}
                     </p>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                       <span>{accessSummary}</span>
+                      <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{link.visitCount} kunjungan</span>
+                      {totalKeyCount > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">
+                            {activeKeyCount}/{totalKeyCount} kunci ?key= aktif
+                          </span>
+                        </>
+                      )}
                       {link.expiresAt && (
-                        <span>Kedaluwarsa {new Date(link.expiresAt).toLocaleDateString('id-ID')}</span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Kedaluwarsa {new Date(link.expiresAt).toLocaleDateString('id-ID')}</span>
+                        </>
                       )}
                     </div>
                   </div>
@@ -455,7 +887,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   <button
                     type="button"
                     onClick={() => handleCopy(link)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
                   >
                     {copiedId === link.id ? (
                       <>
@@ -473,7 +905,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   <button
                     type="button"
                     onClick={() => onOpenLink(link.service, link.slug)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/10 text-blue-600 dark:text-blue-400 hover:bg-blue-600/20 text-xs font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/10 text-blue-600 dark:text-blue-400 hover:bg-blue-600/20 text-xs font-medium whitespace-nowrap cursor-pointer"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>Buka</span>
@@ -481,8 +913,32 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
 
                   <button
                     type="button"
+                    onClick={() => setKeysModalLinkId(link.id)}
+                    title="Kelola Kunci Tautan Undangan Sekali-Pakai / Berkuota (?key=)"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-blue-500" />
+                    <span className="tabular-nums">
+                      Kunci ?key={totalKeyCount > 0 ? ` (${activeKeyCount})` : ''}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={rotatingId === link.id}
+                    onClick={() => void handleRotateSlug(link)}
+                    title="Cabut slug lama (tombstone 0% reuse) & buat tautan acak 8 karakter baru"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${rotatingId === link.id ? 'animate-spin' : ''}`} />
+                    <span>Ganti Tautan Baru</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => openEditModal(link)}
                     aria-label={`Ubah tautan ${link.title}`}
+                    title="Ubah pengaturan tautan"
                     className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -492,7 +948,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                     type="button"
                     onClick={() => void handleToggleActive(link)}
                     aria-label={link.isActive ? 'Nonaktifkan tautan' : 'Aktifkan tautan'}
-                    title={link.isActive ? 'Nonaktifkan tautan' : 'Aktifkan tautan'}
+                    title={link.isActive ? 'Nonaktifkan sementara' : 'Aktifkan kembali'}
                     className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
                   >
                     <Power className="w-3.5 h-3.5" />
@@ -501,7 +957,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   <button
                     type="button"
                     onClick={() => void handleDelete(link)}
-                    aria-label={`Hapus tautan ${link.title}`}
+                    aria-label={`Cabut permanen tautan ${link.title}`}
+                    title="Cabut permanen (Tombstone Revoke — slug dikunci selamanya)"
                     className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -536,7 +993,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               </button>
             </div>
 
-            <form onSubmit={handleSave} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+            <form onSubmit={handleSave} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
               {/* Service Selector */}
               {!form.id && (
                 <div className="space-y-1.5">
@@ -578,7 +1035,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 </div>
               )}
 
-              {/* Title & Slug */}
+              {/* Title */}
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Judul Ruang / Sesi
@@ -589,25 +1046,158 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   minLength={3}
                   value={form.title}
                   onChange={(e) => setForm((prev) => ({ ...prev, title: e.target.value }))}
-                  placeholder="Contoh: Rapat Mingguan Produk"
+                  placeholder="Contoh: Ngoding bareng"
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
 
-              {!form.id && (
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Slug Kustom (opsional)
-                  </label>
+              {/* Custom Slug (Optional) + Clickable Blue Suggestion Chip + Owner Reclaim Chips + Random 8-Char Case-Sensitive Preview */}
+              {!form.id ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Slug Kustom (opsional — kosongkan untuk kode acak 8 karakter)
+                    </label>
+                    {!isUsingCustomSlug && (
+                      <button
+                        type="button"
+                        onClick={() => setDefaultRandomSlug(generateRandomSlug(8))}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Acak Ulang ({defaultRandomSlug})</span>
+                      </button>
+                    )}
+                  </div>
+
                   <input
                     type="text"
                     value={form.slug}
                     onChange={(e) => setForm((prev) => ({ ...prev, slug: e.target.value }))}
-                    placeholder="rapat-mingguan-produk"
+                    placeholder={`Kosongkan untuk kode acak: ${defaultRandomSlug}`}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
-                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    Pratinjau: {buildCanonicalShareUrl(form.service, previewSlug)}
+
+                  {/* Clickable Blue Suggestion Chip from Title (spaces -> hyphens) */}
+                  {titleSlugSuggestion.length >= 3 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Saran slug dari judul:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setForm((prev) => ({ ...prev, slug: titleSlugSuggestion }))}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/35 text-blue-600 dark:text-blue-400 font-mono text-xs font-medium transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>{titleSlugSuggestion}</span>
+                      </button>
+                      {isUsingCustomSlug && (
+                        <button
+                          type="button"
+                          onClick={() => setForm((prev) => ({ ...prev, slug: '' }))}
+                          className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white underline cursor-pointer"
+                        >
+                          Reset ke kode acak ({defaultRandomSlug})
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Reclaimable Owner Tombstone Slugs Quick Chips */}
+                  {reclaimableServiceSlugs.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Pakai ulang slug lama Anda:
+                      </span>
+                      {reclaimableServiceSlugs.slice(0, 5).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setForm((prev) => ({ ...prev, slug: item.slug }))}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/35 text-blue-600 dark:text-blue-400 font-mono text-xs font-medium transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{item.slug}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                    Pratinjau ({isUsingCustomSlug ? 'Slug Kustom' : 'Acak 8 Karakter Case-Sensitive'}):{' '}
+                    <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                      {buildCanonicalShareUrl(form.service, previewSlug)}
+                    </span>
+                  </p>
+
+                  {/* Explicit Security Explanation per User Feedback */}
+                  <div className="rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-2.5 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed flex items-start gap-2">
+                    <ShieldAlert className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                    <span>
+                      <strong className="text-slate-900 dark:text-white">Tips Privasi &amp; Keamanan:</strong>{' '}
+                      Menggunakan slug acak 8 karakter <em>case-sensitive</em> (kombinasi huruf besar, huruf kecil, dan
+                      angka seperti <code className="font-mono">{defaultRandomSlug}</code>) jauh lebih aman dari
+                      percobaan tebak tautan (<em>enumeration</em>) daripada slug kustom—kecuali slug kustom yang Anda
+                      buat tidak bersifat umum dan tidak mudah ditebak.
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                /* In Edit Mode: Allow changing/reclaiming custom slug OR one-click Rotate Slug (Tombstone Revoke) */
+                <div className="rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-900 dark:text-white">
+                      Slug Tautan (Bisa Diubah atau Pakai Ulang Slug Lama Anda)
+                    </label>
+                    <button
+                      type="button"
+                      disabled={rotatingId === form.id}
+                      onClick={() => {
+                        const target = links.find((l) => l.id === form.id);
+                        if (target) void handleRotateSlug(target);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${rotatingId === form.id ? 'animate-spin' : ''}`} />
+                      <span>Cabut &amp; Acak 8 Karakter Baru</span>
+                    </button>
+                  </div>
+
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    value={form.slug}
+                    onChange={(e) => setForm((prev) => ({ ...prev, slug: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+
+                  {reclaimableServiceSlugs.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Pakai ulang slug lama Anda:
+                      </span>
+                      {reclaimableServiceSlugs.slice(0, 5).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setForm((prev) => ({ ...prev, slug: item.slug }))}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600/15 hover:bg-blue-600/25 border border-blue-500/35 text-blue-600 dark:text-blue-400 font-mono text-xs font-medium transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{item.slug}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="font-mono text-[11px] text-blue-600 dark:text-blue-400 break-all">
+                    {buildCanonicalShareUrl(form.service, normalizeRoomCode(form.slug) || form.slug)}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Jika Anda mengganti slug, slug sebelumnya otomatis disimpan sebagai <em>tombstone</em> (diblokir
+                    untuk pengguna lain, namun tetap bisa Anda pakai ulang lewat riwayat slug akun Anda).
                   </p>
                 </div>
               )}
@@ -674,10 +1264,29 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 </div>
                 {form.service === 'talk' && (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    VZ Talk 1:1 bersifat personal sehingga tidak diindeks ke direktori publik dan selalu mewajibkan login akun vz.gay.
+                    VZ Talk 1:1 bersifat personal sehingga tidak diindeks ke direktori publik dan selalu mewajibkan
+                    login akun vz.gay.
                   </p>
                 )}
               </div>
+
+              {/* Require Personal Key (?key=) Toggle */}
+              <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.requireKey}
+                  onChange={(e) => setForm((prev) => ({ ...prev, requireKey: e.target.checked }))}
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span>
+                  <strong className="block text-slate-900 dark:text-white">
+                    Wajibkan Kunci Tautan Undangan (?key=...)
+                  </strong>
+                  Peserta hanya dapat masuk jika membuka tautan yang dilengkapi parameter{' '}
+                  <code className="font-mono">?key=pk_...</code> yang masih memiliki sisa kuota pakai (seperti tautan
+                  personal VZ Forms &amp; VZ Menfess).
+                </span>
+              </label>
 
               {/* Private Access Policy Controls */}
               {form.visibility === 'private' && (
@@ -712,7 +1321,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                         className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                       />
                       <span>
-                        <strong className="block text-slate-900 dark:text-white">Aktifkan Ruang Tunggu (Waiting Room)</strong>
+                        <strong className="block text-slate-900 dark:text-white">
+                          Aktifkan Ruang Tunggu (Waiting Room)
+                        </strong>
                         Tamu menunggu persetujuan Host sebelum masuk ke ruang rapat.
                       </span>
                     </label>
@@ -731,7 +1342,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Jika Allowlist diisi (atau PIN &amp; Ruang Tunggu dikosongkan), pengunjung wajib masuk dengan akun vz.gay (Auth0 SSO).
+                      Jika Allowlist diisi (atau PIN &amp; Ruang Tunggu dikosongkan), pengunjung wajib masuk dengan akun
+                      vz.gay (Auth0 SSO).
                     </p>
                   </div>
                 </div>
@@ -776,6 +1388,244 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: One-Time / Quota-Limited Personal Access Keys (?key=pk_...) */}
+      {activeKeysModalLink && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Kunci Undangan ?key= untuk ${activeKeysModalLink.title}`}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm overflow-y-auto"
+        >
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] shadow-2xl overflow-hidden my-auto">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  Kunci Tautan Undangan Sekali-Pakai / Berkuota (?key=)
+                </h2>
+                <p className="font-mono text-xs text-blue-600 dark:text-blue-400">
+                  {buildCanonicalShareUrl(activeKeysModalLink.service, activeKeysModalLink.slug)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setKeysModalLinkId(null)}
+                aria-label="Tutup modal kunci undangan"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Buat tautan undangan unik dengan parameter ringkas{' '}
+                <code className="font-mono text-slate-900 dark:text-white">?key=pk_...</code> (seperti pada{' '}
+                <strong>VZ Forms</strong> &amp; <strong>VZ Menfess</strong>). Anda dapat mengatur kuota pemakaian{' '}
+                <strong>1 kali pakai</strong> maupun batas tertentu per kunci; kunci otomatis hangus begitu kuota
+                terpenuhi.
+              </p>
+
+              {/* Toggle: Require ?key= to enter */}
+              <label className="flex items-start justify-between gap-4 rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3.5 text-xs cursor-pointer">
+                <div className="space-y-0.5">
+                  <span className="font-semibold text-slate-900 dark:text-white block">
+                    Wajibkan Kunci Undangan (?key=) untuk Masuk ke Ruangan
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 block">
+                    Jika diaktifkan, peserta yang hanya membuka URL utama tanpa <code className="font-mono">?key=</code>{' '}
+                    aktif akan ditolak.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(activeKeysModalLink.requireKey)}
+                  onChange={(e) =>
+                    void handleManageKeysAction(activeKeysModalLink.id, {
+                      action: 'toggle_require',
+                      requireKey: e.target.checked,
+                    })
+                  }
+                  className="mt-1 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+              </label>
+
+              {/* Key Generator Controls */}
+              <div className="grid sm:grid-cols-12 gap-2.5 items-end rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3.5">
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Jumlah Kunci
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={keyGenCount}
+                    onChange={(e) => setKeyGenCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs font-mono tabular-nums text-slate-900 dark:text-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Kuota Pakai / Kunci
+                  </label>
+                  <select
+                    value={keyMaxUses}
+                    onChange={(e) => setKeyMaxUses(Number(e.target.value) || 1)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs font-medium text-slate-900 dark:text-white"
+                  >
+                    <option value={1}>1x (Sekali Pakai)</option>
+                    <option value={2}>2x Pakai</option>
+                    <option value={3}>3x Pakai</option>
+                    <option value={5}>5x Pakai</option>
+                    <option value={10}>10x Pakai</option>
+                    <option value={25}>25x Pakai</option>
+                    <option value={100}>100x Pakai</option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Label Awalan
+                  </label>
+                  <input
+                    type="text"
+                    value={keyLabelPrefix}
+                    onChange={(e) => setKeyLabelPrefix(e.target.value)}
+                    placeholder="Undangan"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+
+                <div className="sm:col-span-3">
+                  <button
+                    type="button"
+                    disabled={keysSaving}
+                    onClick={() =>
+                      void handleManageKeysAction(activeKeysModalLink.id, {
+                        action: 'generate',
+                        count: keyGenCount,
+                        maxUses: keyMaxUses,
+                        labelPrefix: keyLabelPrefix,
+                        requireKey: true,
+                      })
+                    }
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                  >
+                    {keysSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                    <span>Buat Kunci</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Keys Table */}
+              {(activeKeysModalLink.accessKeys || []).length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2A3040] p-8 text-center space-y-1">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Belum ada kunci tautan undangan (?key=)
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Tekan tombol Buat Kunci di atas untuk menerbitkan tautan undangan sekali-pakai atau berkuota.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-[#262B38] overflow-hidden">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-[#0D1017] border-b border-slate-200 dark:border-[#262B38] text-slate-500 dark:text-slate-400">
+                        <th className="text-left px-3 py-2 font-medium">Label</th>
+                        <th className="text-left px-3 py-2 font-medium">Parameter ?key=</th>
+                        <th className="text-left px-3 py-2 font-medium">Kuota</th>
+                        <th className="text-left px-3 py-2 font-medium">Status</th>
+                        <th className="text-right px-3 py-2 font-medium">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-[#232732]">
+                      {(activeKeysModalLink.accessKeys || []).map((item) => {
+                        const isExhausted = item.usedCount >= item.maxUses;
+                        const statusText = item.isRevoked
+                          ? 'Dicabut'
+                          : isExhausted
+                            ? 'Hangus (Terpakai)'
+                            : item.maxUses === 1
+                              ? 'Aktif (1x Pakai)'
+                              : 'Aktif';
+                        const statusColor =
+                          item.isRevoked || isExhausted
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-600 dark:text-emerald-400';
+
+                        return (
+                          <tr key={item.key}>
+                            <td className="px-3 py-2.5 font-medium text-slate-900 dark:text-white">
+                              {item.label}
+                            </td>
+                            <td className="px-3 py-2.5 font-mono text-[11px] text-blue-600 dark:text-blue-400">
+                              ?key={item.key}
+                            </td>
+                            <td className="px-3 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {item.usedCount} / {item.maxUses}
+                            </td>
+                            <td className={`px-3 py-2.5 font-medium ${statusColor}`}>{statusText}</td>
+                            <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={item.isRevoked || isExhausted}
+                                onClick={() => handleCopyKeyUrl(activeKeysModalLink, item.key)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-200 dark:border-[#2A3040] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] disabled:opacity-40 cursor-pointer"
+                              >
+                                {copiedKeyToken === item.key ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-emerald-500" />
+                                    <span>Tersalin</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Salin URL</span>
+                                  </>
+                                )}
+                              </button>
+                              {!item.isRevoked && !isExhausted && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleManageKeysAction(activeKeysModalLink.id, {
+                                      action: 'revoke_key',
+                                      key: item.key,
+                                    })
+                                  }
+                                  className="px-2 py-1 rounded-md text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
+                                >
+                                  Cabut
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleManageKeysAction(activeKeysModalLink.id, {
+                                    action: 'delete_key',
+                                    key: item.key,
+                                  })
+                                }
+                                aria-label={`Hapus kunci ${item.key}`}
+                                className="px-1.5 py-1 rounded-md text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                              >
+                                Hapus
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

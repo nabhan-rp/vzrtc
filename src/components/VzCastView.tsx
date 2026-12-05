@@ -38,7 +38,13 @@ import type {
   ChatMessage,
   LinkVisibility,
 } from '../types/rtc';
-import { buildCanonicalShareUrl, formatDurationClock, normalizeRoomCode } from '../utils/routing';
+import {
+  buildCanonicalShareUrl,
+  buildSlugSuggestionFromTitle,
+  formatDurationClock,
+  generateRandomSlug,
+  normalizeRoomCode,
+} from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
 
 interface VzCastViewProps {
@@ -90,6 +96,8 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
   // Modals: Publish Episode, Start Live Space, RSS Feed XML
   const [uploadOpen, setUploadOpen] = useState(false);
   const [epTitle, setEpTitle] = useState('');
+  const [epCustomSlug, setEpCustomSlug] = useState('');
+  const [epRandomSlug, setEpRandomSlug] = useState(() => generateRandomSlug(8));
   const [epShow, setEpShow] = useState('Suara Ekosistem VZ');
   const [epCategory, setEpCategory] = useState('Produk & Desain');
   const [epFormat, setEpFormat] = useState<'OPUS' | 'M4A' | 'MP3'>('OPUS');
@@ -100,6 +108,8 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
 
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [spaceTitle, setSpaceTitle] = useState('');
+  const [spaceCustomSlug, setSpaceCustomSlug] = useState('');
+  const [spaceRandomSlug, setSpaceRandomSlug] = useState(() => generateRandomSlug(8));
   const [spaceTopic, setSpaceTopic] = useState('');
   const [spaceVisibility, setSpaceVisibility] = useState<LinkVisibility>('public');
   const [spaceRecord, setSpaceRecord] = useState(true);
@@ -255,11 +265,13 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     setEpError(null);
     setSubmittingEp(true);
     try {
+      const finalSlug = epCustomSlug.trim() ? normalizeRoomCode(epCustomSlug) : epRandomSlug;
       const res = await authFetch('/api/cast/episodes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: epTitle.trim(),
+          slug: finalSlug,
           showName: epShow.trim(),
           category: epCategory,
           format: epFormat,
@@ -284,6 +296,8 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
         });
       }
       setEpTitle('');
+      setEpCustomSlug('');
+      setEpRandomSlug(generateRandomSlug(8));
       setEpDesc('');
       setUploadOpen(false);
     } catch {
@@ -357,11 +371,13 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     }
     setSpaceError(null);
     try {
+      const finalSlug = spaceCustomSlug.trim() ? normalizeRoomCode(spaceCustomSlug) : spaceRandomSlug;
       const res = await authFetch('/api/cast/spaces', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: spaceTitle.trim(),
+          slug: finalSlug,
           topic: spaceTopic.trim() || 'Diskusi Live · VZ Cast',
           isRecording: spaceRecord,
           visibility: spaceVisibility,
@@ -377,6 +393,8 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       }
       setNewSpaceOpen(false);
       setSpaceTitle('');
+      setSpaceCustomSlug('');
+      setSpaceRandomSlug(generateRandomSlug(8));
       setSpaceTopic('');
       joinLiveSpace(data.space, true);
     } catch {
@@ -1322,6 +1340,52 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               />
             </div>
 
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="ep-slug-input" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Slug Kustom (opsional)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEpCustomSlug('');
+                    setEpRandomSlug(generateRandomSlug(8));
+                  }}
+                  className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Acak Ulang ({epRandomSlug})
+                </button>
+              </div>
+              <input
+                id="ep-slug-input"
+                type="text"
+                value={epCustomSlug}
+                onChange={(e) => setEpCustomSlug(e.target.value)}
+                placeholder={`Kosongkan untuk kode acak 8 karakter (${epRandomSlug})`}
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white placeholder:font-sans"
+              />
+              {buildSlugSuggestionFromTitle(epTitle) &&
+                epCustomSlug.trim() !== buildSlugSuggestionFromTitle(epTitle) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Saran dari judul:</span>
+                    <button
+                      type="button"
+                      onClick={() => setEpCustomSlug(buildSlugSuggestionFromTitle(epTitle))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-blue-500/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-600 dark:text-blue-400 font-mono text-[11px] font-medium transition-colors cursor-pointer"
+                    >
+                      <span>{buildSlugSuggestionFromTitle(epTitle)}</span>
+                    </button>
+                  </div>
+                )}
+              <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                Pratinjau: {buildCanonicalShareUrl('cast', epCustomSlug.trim() ? normalizeRoomCode(epCustomSlug) : epRandomSlug)}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Lebih aman menggunakan <strong>slug acak 8 karakter case-sensitive (A-Z, a-z, 0-9)</strong> daripada
+                slug kustom agar tautan tidak mudah ditebak, kecuali slug kustom tidak bersifat umum.
+              </p>
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">Nama Acara</label>
@@ -1441,6 +1505,51 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 placeholder="Contoh: Tanya Jawab Komunitas Pekan Ini"
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
               />
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Slug Kustom (opsional)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpaceCustomSlug('');
+                    setSpaceRandomSlug(generateRandomSlug(8));
+                  }}
+                  className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Acak Ulang ({spaceRandomSlug})
+                </button>
+              </div>
+              <input
+                type="text"
+                value={spaceCustomSlug}
+                onChange={(e) => setSpaceCustomSlug(e.target.value)}
+                placeholder={`Kosongkan untuk kode acak 8 karakter (${spaceRandomSlug})`}
+                className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white placeholder:font-sans"
+              />
+              {buildSlugSuggestionFromTitle(spaceTitle) &&
+                spaceCustomSlug.trim() !== buildSlugSuggestionFromTitle(spaceTitle) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Saran dari judul:</span>
+                    <button
+                      type="button"
+                      onClick={() => setSpaceCustomSlug(buildSlugSuggestionFromTitle(spaceTitle))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-blue-500/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-600 dark:text-blue-400 font-mono text-[11px] font-medium transition-colors cursor-pointer"
+                    >
+                      <span>{buildSlugSuggestionFromTitle(spaceTitle)}</span>
+                    </button>
+                  </div>
+                )}
+              <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                Pratinjau: {buildCanonicalShareUrl('cast', spaceCustomSlug.trim() ? normalizeRoomCode(spaceCustomSlug) : spaceRandomSlug)}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Lebih aman menggunakan <strong>slug acak 8 karakter case-sensitive (A-Z, a-z, 0-9)</strong> daripada
+                slug kustom agar tautan siaran tidak mudah ditebak, kecuali slug kustom tidak bersifat umum.
+              </p>
             </div>
 
             <div className="space-y-1.5">

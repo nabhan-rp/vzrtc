@@ -23,6 +23,7 @@ import { useOptInMedia } from '../hooks/useOptInMedia';
 import type { ChatMessage, ServiceView } from '../types/rtc';
 import {
   buildCanonicalShareUrl,
+  extractInviteKeyFromInput,
   formatDurationClock,
   generateSessionCode,
   normalizeRoomCode,
@@ -44,6 +45,9 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
   );
   const [pendingGateSlug, setPendingGateSlug] = useState<string | null>(
     initialCallCode ? normalizeRoomCode(initialCallCode) : null
+  );
+  const [pendingAccessKey, setPendingAccessKey] = useState<string | undefined>(() =>
+    initialCallCode ? extractInviteKeyFromInput(initialCallCode) : undefined
   );
   const [activeCallCode, setActiveCallCode] = useState<string | null>(null);
   const [activeCallTitle, setActiveCallTitle] = useState('Panggilan 1:1 VZ Talk');
@@ -353,14 +357,18 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
     );
   }
 
-  // If user opened a managed Talk slug directly, verify through AccessGate first (handles Allowlist/Inactive/Expiry)
+  // If user opened a managed Talk slug directly, verify through AccessGate first (handles Allowlist/Inactive/Expiry/Keys)
   if (pendingGateSlug && !activeCallCode) {
     return (
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-6">
         <AccessGate
           service="talk"
           slug={pendingGateSlug}
-          onBack={() => setPendingGateSlug(null)}
+          initialAccessKey={pendingAccessKey}
+          onBack={() => {
+            setPendingGateSlug(null);
+            setPendingAccessKey(undefined);
+          }}
           onAccessGranted={(payload: AccessGrantedPayload) => {
             void startCallSession(payload.descriptor.slug, payload.descriptor.title);
           }}
@@ -394,14 +402,19 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
                 htmlFor="vz-talk-code"
                 className="block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                Kode atau Tautan Panggilan
+                Kode Sesi Acak (8 Karakter Case-Sensitive) atau Slug Kustom
               </label>
               <div className="flex gap-2">
                 <input
                   id="vz-talk-code"
                   type="text"
                   value={callCodeInput}
-                  onChange={(e) => setCallCodeInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCallCodeInput(val);
+                    const k = extractInviteKeyFromInput(val);
+                    if (k) setPendingAccessKey(k);
+                  }}
                   className="flex-1 px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
                 <button
@@ -409,11 +422,15 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
                   onClick={() => setCallCodeInput(generateSessionCode('vz'))}
                   className="px-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
                 >
-                  Kode Acak
+                  Acak 8 Karakter
                 </button>
               </div>
               <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
                 {canonicalInvite}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed pt-1">
+                Kode bawaan menggunakan <strong>8 karakter alfanumerik case-sensitive (A-Z, a-z, 0-9)</strong> yang jauh
+                lebih aman terhadap penebakan tautan daripada slug kustom, kecuali slug kustom tidak bersifat umum.
               </p>
             </div>
 

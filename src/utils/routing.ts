@@ -12,6 +12,83 @@ export const SERVICE_SUBDOMAINS: Record<ServiceType, string> = {
   cast: 'cast.vz.gay',
 };
 
+const CASE_SENSITIVE_ALPHABET =
+  '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const DIGITS = '0123456789';
+const UPPERCASE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const LOWERCASE = 'abcdefghijklmnopqrstuvwxyz';
+
+function fillRandomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Generates an 8-character case-sensitive random alphanumeric slug (A-Z, a-z, 0-9)
+ * modeled after imy.li shortlinks in VZ Links (62^8 = 218.3 trillion combinations).
+ * Guarantees at least 1 digit, 1 uppercase, and 1 lowercase character when length >= 3.
+ */
+export function generateRandomSlug(length = 8): string {
+  const safeLen = Math.max(3, Math.min(32, Math.round(length)));
+  const bytes = fillRandomBytes(safeLen + 6);
+  const chars: string[] = new Array(safeLen);
+
+  for (let i = 0; i < safeLen; i += 1) {
+    chars[i] = CASE_SENSITIVE_ALPHABET[bytes[i] % CASE_SENSITIVE_ALPHABET.length];
+  }
+
+  // Ensure true mixed-case alphanumeric composition (digit + uppercase + lowercase)
+  const posDigit = bytes[safeLen] % safeLen;
+  const posUpper = (posDigit + 1 + (bytes[safeLen + 1] % (safeLen - 1))) % safeLen;
+  let posLower = (posUpper + 1) % safeLen;
+  if (posLower === posDigit) {
+    posLower = (posLower + 1) % safeLen;
+  }
+
+  if (!/[0-9]/.test(chars.join(''))) {
+    chars[posDigit] = DIGITS[bytes[safeLen + 2] % DIGITS.length];
+  }
+  if (!/[A-Z]/.test(chars.join(''))) {
+    chars[posUpper] = UPPERCASE[bytes[safeLen + 3] % UPPERCASE.length];
+  }
+  if (!/[a-z]/.test(chars.join(''))) {
+    chars[posLower] = LOWERCASE[bytes[safeLen + 4] % LOWERCASE.length];
+  }
+
+  return chars.join('');
+}
+
+/**
+ * Builds a lowercase hyphenated slug suggestion from a title (replacing spaces " " with "-").
+ * Shown as an optional clickable blue chip in the UI rather than forced as the default slug.
+ */
+export function buildSlugSuggestionFromTitle(title: string): string {
+  return title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+}
+
+/**
+ * Extracts ?key=... from an invite URL or raw string if present.
+ */
+export function extractInviteKeyFromInput(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const match = trimmed.match(/[?&](?:key|token)=([a-zA-Z0-9_-]{4,64})/);
+  return match ? match[1] : undefined;
+}
+
 export function detectSubdomainMode(hostname: string): 'hub' | ServiceType {
   const host = hostname.toLowerCase().trim().split(':')[0];
   if (host === 'talk.vz.gay' || host.startsWith('talk.')) return 'talk';
@@ -184,17 +261,20 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
 
 /**
  * Builds the canonical share URL for a managed link per dedicated subdomain.
+ * Optionally appends ?key=... for one-time / quota-limited invite keys.
  */
-export function buildCanonicalShareUrl(service: ServiceType, slug: string): string {
+export function buildCanonicalShareUrl(service: ServiceType, slug: string, accessKey?: string): string {
   const clean = normalizeRoomCode(slug);
-  switch (service) {
-    case 'talk':
-      return `https://talk.vz.gay/c/${clean}`;
-    case 'room':
-      return `https://room.vz.gay/r/${clean}`;
-    case 'cast':
-      return `https://cast.vz.gay/e/${clean}`;
+  const base =
+    service === 'talk'
+      ? `https://talk.vz.gay/c/${clean}`
+      : service === 'room'
+        ? `https://room.vz.gay/r/${clean}`
+        : `https://cast.vz.gay/e/${clean}`;
+  if (accessKey && accessKey.trim()) {
+    return `${base}?key=${encodeURIComponent(accessKey.trim())}`;
   }
+  return base;
 }
 
 /**
@@ -223,22 +303,23 @@ export function resolveRobotsMeta(view: ServiceView, linkVisibility?: LinkVisibi
   return 'index, follow';
 }
 
+/**
+ * Normalizes a room/link code while preserving case-sensitivity (A-Z, a-z, 0-9, -, _)
+ * so 8-character case-sensitive random slugs retain full 62^8 entropy.
+ */
 export function normalizeRoomCode(raw: string): string {
   return raw
     .trim()
-    .toLowerCase()
     .replace(/^https?:\/\/[^/]+\/(talk|room|cast|c|r|e|live)\//i, '')
-    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/[?#].*$/, '')
+    .replace(/[^a-zA-Z0-9-_]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 48);
 }
 
-export function generateSessionCode(prefix: 'vz' | 'rm' | 'cs'): string {
-  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
-  const pick = (n: number) =>
-    Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-  return `${prefix}-${pick(4)}-${pick(4)}`;
+export function generateSessionCode(_prefix?: 'vz' | 'rm' | 'cs'): string {
+  return generateRandomSlug(8);
 }
 
 export function formatDurationClock(totalSeconds: number): string {

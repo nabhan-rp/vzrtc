@@ -125,3 +125,82 @@ test('Public directory filter excludes unlisted and private items and parses all
     'owner@vz.gay',
   ]);
 });
+
+test('Tombstone revoked links return status revoked and quota-limited ?key= enforces usage limits', () => {
+  const revokedLink = {
+    service: 'room' as const,
+    visibility: 'unlisted' as const,
+    accessMode: 'open' as const,
+    hasPin: false,
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    isActive: false,
+    isRevoked: true,
+    expiresAt: null,
+  };
+  assert.equal(evaluateLinkAccess(revokedLink, { isAuthenticated: false, guestNickname: 'Budi' }).status, 'revoked');
+
+  const keyProtectedRoom = {
+    service: 'room' as const,
+    visibility: 'private' as const,
+    accessMode: 'pin' as const,
+    hasPin: true,
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    isActive: true,
+    isRevoked: false,
+    expiresAt: null,
+    requireKey: true,
+    accessKeys: [
+      {
+        key: 'pk_ValidOneTime',
+        label: 'Tamu #1',
+        maxUses: 1,
+        usedCount: 0,
+        isRevoked: false,
+        createdAt: '2026-12-05T00:00:00Z',
+        lastUsedAt: null,
+      },
+      {
+        key: 'pk_ExhaustedKey',
+        label: 'Tamu #2',
+        maxUses: 2,
+        usedCount: 2,
+        isRevoked: false,
+        createdAt: '2026-12-05T00:00:00Z',
+        lastUsedAt: '2026-12-05T01:00:00Z',
+      },
+    ],
+  };
+
+  assert.equal(
+    evaluateLinkAccess(keyProtectedRoom, { isAuthenticated: false, guestNickname: 'Budi' }).status,
+    'require_key'
+  );
+  assert.equal(
+    evaluateLinkAccess(keyProtectedRoom, {
+      isAuthenticated: false,
+      guestNickname: 'Budi',
+      accessKey: 'pk_UnknownKey',
+    }).status,
+    'invalid_key'
+  );
+  assert.equal(
+    evaluateLinkAccess(keyProtectedRoom, {
+      isAuthenticated: false,
+      guestNickname: 'Budi',
+      accessKey: 'pk_ExhaustedKey',
+    }).status,
+    'key_exhausted'
+  );
+  // Valid unexhausted ?key= grants entry and satisfies PIN gate
+  assert.equal(
+    evaluateLinkAccess(keyProtectedRoom, {
+      isAuthenticated: false,
+      guestNickname: 'Budi',
+      accessKey: 'pk_ValidOneTime',
+    }).status,
+    'allowed'
+  );
+});
+

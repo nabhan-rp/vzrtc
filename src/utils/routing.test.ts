@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCanonicalShareUrl,
+  buildSlugSuggestionFromTitle,
+  extractInviteKeyFromInput,
   formatDurationClock,
+  generateRandomSlug,
   normalizeRoomCode,
   resolveAppRoute,
   resolveCrossSubdomainRedirect,
@@ -17,9 +20,9 @@ test('resolveAppRoute locks dedicated subdomains to their own service and suppor
     entityCode: 'panggilan-tim',
     subdomainMode: 'talk',
   });
-  assert.deepEqual(resolveAppRoute('room.vz.gay', '/r/rapat-desain'), {
+  assert.deepEqual(resolveAppRoute('room.vz.gay', '/r/8kLm2Xq9'), {
     view: 'room',
-    entityCode: 'rapat-desain',
+    entityCode: '8kLm2Xq9',
     subdomainMode: 'room',
   });
   assert.deepEqual(resolveAppRoute('cast.vz.gay', '/e/episode-satu'), {
@@ -51,31 +54,26 @@ test('resolveAppRoute locks dedicated subdomains to their own service and suppor
 });
 
 test('resolveServiceNavigationAction redirects across dedicated subdomains on *.vz.gay and switches locally on localhost', () => {
-  // On cast.vz.gay clicking VZ Talk -> full origin redirect to https://talk.vz.gay/
   assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'talk'), {
     mode: 'redirect',
     href: 'https://talk.vz.gay/',
   });
-  // On cast.vz.gay opening a Room link -> full origin redirect to https://room.vz.gay/r/rapat-tim
-  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'room', 'rapat-tim'), {
+  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'room', '8kLm2Xq9'), {
     mode: 'redirect',
-    href: 'https://room.vz.gay/r/rapat-tim',
+    href: 'https://room.vz.gay/r/8kLm2Xq9',
   });
-  // On cast.vz.gay clicking Cast home -> stays on same origin at `/` (never `/cast`)
   assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'cast'), {
     mode: 'local_switch',
     path: '/',
     view: 'cast',
     entityCode: undefined,
   });
-  // On cast.vz.gay opening a Cast episode -> stays on same origin at `/e/suara-vz`
   assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'cast', 'suara-vz'), {
     mode: 'local_switch',
     path: '/e/suara-vz',
     view: 'cast',
     entityCode: 'suara-vz',
   });
-  // On localhost clicking VZ Talk -> in-place SPA switch to `/talk`
   assert.deepEqual(resolveServiceNavigationAction('localhost', 'talk'), {
     mode: 'local_switch',
     path: '/talk',
@@ -102,18 +100,32 @@ test('resolveCrossSubdomainRedirect catches manual cross-service sub-slash URLs 
     resolveCrossSubdomainRedirect('cast.vz.gay', '/r/rapat-salah-host'),
     'https://room.vz.gay/r/rapat-salah-host'
   );
-  // Valid same-subdomain paths return null (no redirect)
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/'), null);
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/e/episode-01'), null);
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/dashboard'), null);
-  // Localhost never redirects to production
   assert.equal(resolveCrossSubdomainRedirect('localhost', '/talk'), null);
 });
 
-test('buildCanonicalShareUrl generates proper subdomain invite URLs', () => {
-  assert.equal(buildCanonicalShareUrl('talk', 'konsultasi-01'), 'https://talk.vz.gay/c/konsultasi-01');
+test('buildCanonicalShareUrl generates proper subdomain invite URLs and concise ?key= parameter', () => {
+  assert.equal(buildCanonicalShareUrl('talk', '8kLm2Xq9'), 'https://talk.vz.gay/c/8kLm2Xq9');
   assert.equal(buildCanonicalShareUrl('room', 'rapat-pin-tim'), 'https://room.vz.gay/r/rapat-pin-tim');
+  assert.equal(
+    buildCanonicalShareUrl('room', '8kLm2Xq9', 'pk_Abc123XYZ789'),
+    'https://room.vz.gay/r/8kLm2Xq9?key=pk_Abc123XYZ789'
+  );
   assert.equal(buildCanonicalShareUrl('cast', 'suara-komunitas'), 'https://cast.vz.gay/e/suara-komunitas');
+});
+
+test('generateRandomSlug produces 8-char case-sensitive alphanumeric code and buildSlugSuggestionFromTitle creates hyphenated suggestion', () => {
+  const slug = generateRandomSlug(8);
+  assert.equal(slug.length, 8);
+  assert.match(slug, /^[A-Za-z0-9]{8}$/);
+  assert.match(slug, /[0-9]/);
+  assert.match(slug, /[A-Z]/);
+  assert.match(slug, /[a-z]/);
+
+  assert.equal(buildSlugSuggestionFromTitle('Ngoding bareng'), 'ngoding-bareng');
+  assert.equal(buildSlugSuggestionFromTitle('  Rapat Mingguan Produk 2026! '), 'rapat-mingguan-produk-2026');
 });
 
 test('resolveRobotsMeta marks unlisted, private, talk, and dashboard pages as noindex', () => {
@@ -124,7 +136,12 @@ test('resolveRobotsMeta marks unlisted, private, talk, and dashboard pages as no
   assert.equal(resolveRobotsMeta('talk'), 'noindex, nofollow');
 });
 
-test('normalizeRoomCode and formatDurationClock sanitize values cleanly', () => {
-  assert.equal(normalizeRoomCode('https://room.vz.gay/r/Rapat Tim 2026!'), 'rapat-tim-2026');
+test('normalizeRoomCode preserves case-sensitivity and extractInviteKeyFromInput extracts ?key=', () => {
+  assert.equal(normalizeRoomCode('https://room.vz.gay/r/8kLm2Xq9?key=pk_Abc123XYZ789'), '8kLm2Xq9');
+  assert.equal(
+    extractInviteKeyFromInput('https://room.vz.gay/r/8kLm2Xq9?key=pk_Abc123XYZ789'),
+    'pk_Abc123XYZ789'
+  );
   assert.equal(formatDurationClock(3661), '1:01:01');
 });
+

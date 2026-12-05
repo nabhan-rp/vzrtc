@@ -35,6 +35,25 @@ export interface Auth0RuntimeConfig {
   portalUrl: string;
 }
 
+/**
+ * One-Time / Quota-Limited Link Access Key (modeled after VZ Forms ?key=pk_... & VZ Menfess private links).
+ */
+export interface LinkAccessKey {
+  key: string;
+  label: string;
+  maxUses: number;
+  usedCount: number;
+  isRevoked: boolean;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export type RevocationReason =
+  | 'owner_revoked'
+  | 'owner_rotated'
+  | 'admin_takedown'
+  | 'anonymous_locked';
+
 export interface ManagedLink {
   id: string;
   service: ServiceType;
@@ -50,6 +69,13 @@ export interface ManagedLink {
   ownerName: string;
   ownerEmail: string;
   isActive: boolean;
+  isRevoked?: boolean;
+  revokedAt?: string | null;
+  revocationReason?: RevocationReason | null;
+  replacedBySlug?: string | null;
+  canReclaim?: boolean;
+  requireKey?: boolean;
+  accessKeys?: LinkAccessKey[];
   expiresAt: string | null;
   createdAt: string;
   visitCount: number;
@@ -68,6 +94,9 @@ export interface LinkPublicDescriptor {
   allowlistEnabled: boolean;
   ownerName: string;
   isActive: boolean;
+  isRevoked?: boolean;
+  requireKey?: boolean;
+  activeKeysCount?: number;
   isExpired: boolean;
   requiresAuth: boolean;
   guestAllowed: boolean;

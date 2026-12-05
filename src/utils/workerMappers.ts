@@ -2,11 +2,20 @@ import type {
   AccessMode,
   CastEpisode,
   CastLiveSpace,
+  LinkAccessKey,
   LinkPublicDescriptor,
   LinkVisibility,
   ManagedLink,
+  RevocationReason,
   ServiceType,
 } from '../types/rtc';
+import { generateRandomSlug } from './routing';
+
+export const NEUTRAL_SLUG_CONFLICT_MESSAGE =
+  'Slug sudah digunakan atau tidak tersedia. Gunakan slug lain atau biarkan kosong untuk kode acak 8 karakter.';
+
+export const NEUTRAL_SLUG_NOT_FOUND_MESSAGE =
+  'Tautan atau ruang yang Anda cari tidak ditemukan (404).';
 
 export interface WorkerLinkDbRow {
   id: string;
@@ -22,6 +31,12 @@ export interface WorkerLinkDbRow {
   owner_name: string;
   owner_email: string;
   is_active: number;
+  is_revoked?: number | null;
+  revoked_at?: string | null;
+  revocation_reason?: string | null;
+  replaced_by_slug?: string | null;
+  require_key?: number | null;
+  access_keys_json?: string | null;
   expires_at?: string | null;
   visit_count?: number | null;
   created_at: string;
@@ -61,14 +76,135 @@ export interface WorkerCastSpaceRow {
 
 const DEFAULT_COVERS = ['/covers/cover-1.jpg', '/covers/cover-2.jpg', '/covers/cover-3.jpg'];
 
+/**
+ * Normalizes a slug while preserving case-sensitivity (A-Z, a-z, 0-9, -, _)
+ * so 8-character case-sensitive random alphanumeric codes maintain full entropy.
+ */
 export function normalizeWorkerSlug(raw: string): string {
   return raw
     .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/[^a-zA-Z0-9-_]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 64);
+}
+
+export function generateCaseSensitiveWorkerSlug(length = 8): string {
+  return generateRandomSlug(length);
+}
+
+export function normalizeRevocationReason(raw?: string | null): RevocationReason {
+  if (
+    raw === 'owner_rotated' ||
+    raw === 'admin_takedown' ||
+    raw === 'anonymous_locked' ||
+    raw === 'owner_revoked'
+  ) {
+    return raw;
+  }
+  return 'owner_revoked';
+}
+
+/**
+ * Determines whether a verified Auth0 SSO user is permitted to reclaim a tombstone slug.
+ * Rules (matching VZ Links anti-reuse specification):
+ * 1. The row must be a revoked tombstone (`isRevoked === true`).
+ * 2. Moderation takedowns (`admin_takedown`) and anonymous creations (`anonymous_locked` or empty/anon owner_sub)
+ *    are permanently locked for everyone and CANNOT be reclaimed.
+ * 3. Only the verified original owner (matching `sub` or verified `email` from server-verified JWT) can reclaim.
+ */
+export function canOwnerReclaimTombstone(
+  target: {
+    isRevoked: boolean;
+    ownerSub?: string | null;
+    ownerEmail?: string | null;
+    revocationReason?: string | null;
+  },
+  verifiedUser: { sub: string; email: string } | null | undefined
+): boolean {
+  if (!verifiedUser || !verifiedUser.sub) return false;
+  if (!target.isRevoked) return false;
+
+  const reason = normalizeRevocationReason(target.revocationReason);
+  if (reason === 'admin_takedown' || reason === 'anonymous_locked') {
+    return false;
+  }
+
+  const ownerSub = (target.ownerSub || '').trim();
+  const ownerEmail = (target.ownerEmail || '').trim().toLowerCase();
+  if (!ownerSub || ownerSub === 'anon' || ownerSub.startsWith('anon:') || ownerSub.startsWith('guest:')) {
+    return false;
+  }
+
+  const userSub = verifiedUser.sub.trim();
+  const userEmail = (verifiedUser.email || '').trim().toLowerCase();
+
+  return ownerSub === userSub || Boolean(ownerEmail && userEmail && ownerEmail === userEmail);
+}
+
+export function parseAccessKeysJson(raw: string | null | undefined): LinkAccessKey[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const result: LinkAccessKey[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const key = typeof obj.key === 'string' ? obj.key.trim() : '';
+      if (!key) continue;
+      result.push({
+        key,
+        label: typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 60) : 'Undangan',
+        maxUses: Math.max(1, Math.min(1000, Math.round(Number(obj.maxUses) || 1))),
+        usedCount: Math.max(0, Math.round(Number(obj.usedCount) || 0)),
+        isRevoked: Boolean(obj.isRevoked),
+        createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString(),
+        lastUsedAt: typeof obj.lastUsedAt === 'string' ? obj.lastUsedAt : null,
+      });
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Generates 1..50 personal invite keys (`pk_<12_case_sensitive_chars>`) with configurable usage quota
+ * modeled after VZ Forms (`generatePersonalLinkKeys` in github.com/nabhan-rp/vzdesk).
+ */
+export function generatePersonalAccessKeys(
+  count: number,
+  existingKeys: LinkAccessKey[],
+  labelPrefix = 'Undangan',
+  maxUses = 1
+): LinkAccessKey[] {
+  const safeCount = Math.max(1, Math.min(50, Math.round(count || 1)));
+  const safeMaxUses = Math.max(1, Math.min(1000, Math.round(maxUses || 1)));
+  const seen = new Set(existingKeys.map((k) => k.key));
+  const generated: LinkAccessKey[] = [];
+  const nowIso = new Date().toISOString();
+  const baseIdx = existingKeys.length;
+  const cleanPrefix = labelPrefix.trim().slice(0, 40) || 'Undangan';
+
+  for (let i = 0; i < safeCount; i += 1) {
+    let key = '';
+    do {
+      key = `pk_${generateRandomSlug(12)}`;
+    } while (seen.has(key));
+    seen.add(key);
+    generated.push({
+      key,
+      label: `${cleanPrefix} #${baseIdx + i + 1}`,
+      maxUses: safeMaxUses,
+      usedCount: 0,
+      isRevoked: false,
+      createdAt: nowIso,
+      lastUsedAt: null,
+    });
+  }
+
+  return [...existingKeys, ...generated];
 }
 
 export function parseAllowedEmailsJson(raw: string | null | undefined): string[] {
@@ -118,8 +254,27 @@ export function resolveAccessMode(
   return 'sso_only';
 }
 
-export function mapDbRowToManagedLink(service: ServiceType, row: WorkerLinkDbRow): ManagedLink {
+export function mapDbRowToManagedLink(
+  service: ServiceType,
+  row: WorkerLinkDbRow,
+  verifiedUser?: { sub: string; email: string } | null
+): ManagedLink {
   const allowedEmails = parseAllowedEmailsJson(row.allowed_emails_json);
+  const accessKeys = parseAccessKeysJson(row.access_keys_json);
+  const isRevoked = row.is_revoked === 1;
+  const revocationReason = isRevoked ? normalizeRevocationReason(row.revocation_reason) : null;
+  const canReclaim = isRevoked
+    ? canOwnerReclaimTombstone(
+        {
+          isRevoked,
+          ownerSub: row.owner_sub,
+          ownerEmail: row.owner_email,
+          revocationReason,
+        },
+        verifiedUser ?? { sub: row.owner_sub, email: row.owner_email }
+      )
+    : false;
+
   return {
     id: row.id,
     service,
@@ -134,7 +289,14 @@ export function mapDbRowToManagedLink(service: ServiceType, row: WorkerLinkDbRow
     ownerSub: row.owner_sub,
     ownerName: row.owner_name,
     ownerEmail: row.owner_email,
-    isActive: row.is_active === 1,
+    isActive: row.is_active === 1 && !isRevoked,
+    isRevoked,
+    revokedAt: row.revoked_at ?? null,
+    revocationReason,
+    replacedBySlug: row.replaced_by_slug ?? null,
+    canReclaim,
+    requireKey: row.require_key === 1,
+    accessKeys,
     expiresAt: row.expires_at ?? null,
     createdAt: row.created_at,
     visitCount: Number(row.visit_count ?? 0),
@@ -143,7 +305,7 @@ export function mapDbRowToManagedLink(service: ServiceType, row: WorkerLinkDbRow
 
 /**
  * Produces a safe public descriptor for RTC_LINKS_KV & public responses.
- * Strictly strips pin_hash, raw allowed_emails_json, owner_sub, and owner_email.
+ * Strictly strips pin_hash, raw allowed_emails_json, raw access_keys_json, owner_sub, and owner_email.
  */
 export function mapDbRowToSafeDescriptor(
   service: ServiceType,
@@ -151,10 +313,14 @@ export function mapDbRowToSafeDescriptor(
   nowMs = Date.now()
 ): LinkPublicDescriptor {
   const allowedEmails = parseAllowedEmailsJson(row.allowed_emails_json);
+  const accessKeys = parseAccessKeysJson(row.access_keys_json);
+  const activeKeysCount = accessKeys.filter((k) => !k.isRevoked && k.usedCount < k.maxUses).length;
   const hasPin = Boolean(row.pin_hash);
   const waitingRoomEnabled = Boolean(row.waiting_room_enabled);
   const allowlistEnabled = allowedEmails.length > 0 || row.access_mode === 'allowlist';
   const isExpired = Boolean(row.expires_at && nowMs > Date.parse(row.expires_at));
+  const isRevoked = row.is_revoked === 1;
+  const requireKey = row.require_key === 1;
   const requiresAuth =
     service === 'talk' ||
     (row.visibility === 'private' &&
@@ -175,7 +341,10 @@ export function mapDbRowToSafeDescriptor(
     waitingRoomEnabled,
     allowlistEnabled,
     ownerName: row.owner_name,
-    isActive: row.is_active === 1,
+    isActive: row.is_active === 1 && !isRevoked,
+    isRevoked,
+    requireKey,
+    activeKeysCount,
     isExpired,
     requiresAuth,
     guestAllowed: !requiresAuth,
@@ -196,6 +365,9 @@ export function buildAdHocDescriptor(service: ServiceType, slug: string): LinkPu
     allowlistEnabled: false,
     ownerName: 'Sesi Instan',
     isActive: true,
+    isRevoked: false,
+    requireKey: false,
+    activeKeysCount: 0,
     isExpired: false,
     requiresAuth: service === 'talk',
     guestAllowed: service !== 'talk',

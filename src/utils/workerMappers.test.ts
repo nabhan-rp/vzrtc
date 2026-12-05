@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildAdHocDescriptor,
+  canOwnerReclaimTombstone,
+  generateCaseSensitiveWorkerSlug,
+  generatePersonalAccessKeys,
   mapDbRowToCastEpisode,
   mapDbRowToCastLiveSpace,
   mapDbRowToManagedLink,
@@ -11,10 +14,10 @@ import {
   resolveAccessMode,
 } from './workerMappers';
 
-test('mapDbRowToSafeDescriptor strips pin_hash and raw allowlist emails while keeping safe flags', () => {
+test('mapDbRowToSafeDescriptor strips pin_hash, raw allowlist emails, and raw access_keys_json while keeping safe flags', () => {
   const desc = mapDbRowToSafeDescriptor('room', {
     id: 'lnk-1',
-    slug: 'rapat-inti',
+    slug: '8kLm2Xq9',
     title: 'Rapat Inti',
     description: 'Diskusi rahasia',
     visibility: 'private',
@@ -26,16 +29,24 @@ test('mapDbRowToSafeDescriptor strips pin_hash and raw allowlist emails while ke
     owner_name: 'Nabhan',
     owner_email: 'owner@vz.gay',
     is_active: 1,
+    is_revoked: 0,
+    require_key: 1,
+    access_keys_json:
+      '[{"key":"pk_Abc123XYZ789","label":"Tamu #1","maxUses":1,"usedCount":0,"isRevoked":false,"createdAt":"2026-12-05T00:00:00Z","lastUsedAt":null}]',
     expires_at: null,
     created_at: '2026-12-05T00:00:00Z',
   });
 
+  assert.equal(desc.slug, '8kLm2Xq9');
   assert.equal(desc.hasPin, true);
   assert.equal(desc.allowlistEnabled, true);
   assert.equal(desc.requiresAuth, true);
   assert.equal(desc.guestAllowed, false);
+  assert.equal(desc.requireKey, true);
+  assert.equal(desc.activeKeysCount, 1);
   assert.equal('pin_hash' in desc, false);
   assert.equal('allowedEmails' in desc, false);
+  assert.equal('accessKeys' in desc, false);
   assert.equal('ownerEmail' in desc, false);
 });
 
@@ -54,6 +65,9 @@ test('mapDbRowToManagedLink maps snake_case D1 columns to camelCase ManagedLink 
     owner_name: 'Nabhan',
     owner_email: 'owner@vz.gay',
     is_active: 1,
+    is_revoked: 0,
+    require_key: 1,
+    access_keys_json: '[]',
     expires_at: null,
     visit_count: 9,
     created_at: '2026-12-05T01:00:00Z',
@@ -62,6 +76,7 @@ test('mapDbRowToManagedLink maps snake_case D1 columns to camelCase ManagedLink 
   assert.equal(link.accessMode, 'pin');
   assert.equal(link.hasPin, true);
   assert.equal(link.waitingRoomEnabled, true);
+  assert.equal(link.requireKey, true);
   assert.equal(link.visitCount, 9);
   assert.equal('pinHash' in link, false);
   assert.equal('pin_hash' in link, false);
@@ -126,8 +141,20 @@ test('mapDbRowToCastEpisode resolves R2 custom domain cover and fallback cover c
   assert.equal(epFallback.format, 'MP3');
 });
 
-test('mapDbRowToCastLiveSpace and slug/email/accessMode helpers behave deterministically', () => {
-  assert.equal(normalizeWorkerSlug('  Rapat Besar #1 / Tim!!  '), 'rapat-besar-1-tim');
+test('mapDbRowToCastLiveSpace and case-sensitive slug/accessKey helpers behave deterministically', () => {
+  assert.equal(normalizeWorkerSlug('  8kLm2Xq9  '), '8kLm2Xq9');
+  assert.equal(normalizeWorkerSlug('  Rapat Besar #1 / Tim!!  '), 'Rapat-Besar-1-Tim');
+
+  const randomWorkerSlug = generateCaseSensitiveWorkerSlug(8);
+  assert.equal(randomWorkerSlug.length, 8);
+  assert.match(randomWorkerSlug, /^[A-Za-z0-9]{8}$/);
+
+  const keys = generatePersonalAccessKeys(3, [], 'Tamu', 2);
+  assert.equal(keys.length, 3);
+  assert.match(keys[0].key, /^pk_[A-Za-z0-9]{12}$/);
+  assert.equal(keys[0].maxUses, 2);
+  assert.equal(keys[0].usedCount, 0);
+
   assert.deepEqual(parseAllowedEmailsInput('A@vz.gay, invalid, a@vz.gay; B@vz.gay'), [
     'a@vz.gay',
     'b@vz.gay',
@@ -152,4 +179,101 @@ test('mapDbRowToCastLiveSpace and slug/email/accessMode helpers behave determini
   });
   assert.equal(space.isRecording, true);
   assert.equal(space.speakers[0]?.micOn, false);
+});
+
+test('canOwnerReclaimTombstone allows verified original owner reclaim and permanently blocks others, takedowns, and anonymous tombstones', () => {
+  const owner = { sub: 'auth0|owner-1', email: 'owner@vz.gay' };
+  const stranger = { sub: 'auth0|stranger-9', email: 'stranger@vz.gay' };
+
+  // 1. Original owner can reclaim owner_revoked or owner_rotated tombstones
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: 'owner_revoked',
+      },
+      owner
+    ),
+    true
+  );
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: 'owner_rotated',
+      },
+      owner
+    ),
+    true
+  );
+
+  // 2. Different user is permanently blocked from reclaiming
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: 'owner_revoked',
+      },
+      stranger
+    ),
+    false
+  );
+
+  // 3. Admin takedowns and anonymous tombstones are permanently locked for everyone (including original owner)
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: 'admin_takedown',
+      },
+      owner
+    ),
+    false
+  );
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: 'anonymous_locked',
+      },
+      owner
+    ),
+    false
+  );
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: true,
+        ownerSub: 'anon',
+        ownerEmail: '',
+        revocationReason: 'owner_revoked',
+      },
+      { sub: 'anon', email: '' }
+    ),
+    false
+  );
+
+  // 4. Active links are not reclaimable tombstones
+  assert.equal(
+    canOwnerReclaimTombstone(
+      {
+        isRevoked: false,
+        ownerSub: 'auth0|owner-1',
+        ownerEmail: 'owner@vz.gay',
+        revocationReason: null,
+      },
+      owner
+    ),
+    false
+  );
 });

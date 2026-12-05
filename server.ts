@@ -12,15 +12,24 @@ import {
   filterPublicDirectoryItems,
   parseAllowlistEmails,
 } from './src/utils/accessPolicy';
-import { normalizeRoomCode } from './src/utils/routing';
+import { generateRandomSlug, normalizeRoomCode } from './src/utils/routing';
+import {
+  canOwnerReclaimTombstone,
+  generatePersonalAccessKeys,
+  NEUTRAL_SLUG_CONFLICT_MESSAGE,
+  NEUTRAL_SLUG_NOT_FOUND_MESSAGE,
+  normalizeRevocationReason,
+} from './src/utils/workerMappers';
 import { PinRateLimiter } from './src/utils/pinRateLimit';
 import type {
   AccessMode,
   CastEpisode,
   CastLiveSpace,
+  LinkAccessKey,
   LinkPublicDescriptor,
   LinkVisibility,
   ManagedLink,
+  RevocationReason,
   ServiceType,
 } from './src/types/rtc';
 
@@ -109,10 +118,16 @@ async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User
 }
 
 // ==============================================================================
-// In-Memory Authoritative Stores (Mirror of Cloudflare D1 tables in schema.sql)
+// In-Memory Authoritative Stores (Mirror of Cloudflare D1 tables in schema-*.sql)
 // ==============================================================================
 interface ManagedLinkInternal extends ManagedLink {
   pinHash: string | null;
+  isRevoked: boolean;
+  revokedAt: string | null;
+  revocationReason?: RevocationReason | null;
+  replacedBySlug: string | null;
+  requireKey: boolean;
+  accessKeys: LinkAccessKey[];
 }
 
 const COVER_EDGE = '/covers/cover-1.jpg';
@@ -136,6 +151,11 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Tim vz.gay',
     ownerEmail: 'admin@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-01T08:00:00Z',
     visitCount: 142,
@@ -156,6 +176,11 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Nabhan Rafli',
     ownerEmail: 'owner@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-02T09:30:00Z',
     visitCount: 38,
@@ -176,6 +201,11 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Alya Kusuma',
     ownerEmail: 'alya@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-03T04:15:00Z',
     visitCount: 19,
@@ -196,6 +226,11 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Nabhan Rafli',
     ownerEmail: 'owner@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-03T10:00:00Z',
     visitCount: 12,
@@ -216,6 +251,11 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Nabhan Rafli',
     ownerEmail: 'owner@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-03T11:20:00Z',
     visitCount: 27,
@@ -236,11 +276,26 @@ const managedLinksStore: ManagedLinkInternal[] = [
     ownerName: 'Alya Kusuma',
     ownerEmail: 'alya@vz.gay',
     isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
     expiresAt: null,
     createdAt: '2026-12-01T12:00:00Z',
     visitCount: 410,
   },
 ];
+
+function generateUniqueLocalSlug(service: ServiceType): string {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const candidate = generateRandomSlug(8);
+    if (!managedLinksStore.some((l) => l.service === service && l.slug === candidate)) {
+      return candidate;
+    }
+  }
+  return generateRandomSlug(10);
+}
 
 const episodesStore: CastEpisode[] = [
   {
@@ -403,14 +458,28 @@ const liveSpacesStore: CastLiveSpace[] = [
   },
 ];
 
-function toPublicLink(link: ManagedLinkInternal): ManagedLink {
+function toPublicLink(link: ManagedLinkInternal, verifiedUser?: { sub: string; email: string } | null): ManagedLink {
   const { pinHash: _ignored, ...safe } = link;
-  return safe;
+  const revocationReason = link.isRevoked ? normalizeRevocationReason(link.revocationReason) : null;
+  return {
+    ...safe,
+    revocationReason,
+    canReclaim: canOwnerReclaimTombstone(
+      {
+        isRevoked: link.isRevoked,
+        ownerSub: link.ownerSub,
+        ownerEmail: link.ownerEmail,
+        revocationReason,
+      },
+      verifiedUser
+    ),
+  };
 }
 
 function toLinkDescriptor(link: ManagedLinkInternal): LinkPublicDescriptor {
   const isExpired = Boolean(link.expiresAt && Date.now() > Date.parse(link.expiresAt));
   const requiresAuth = doesLinkRequireAuth(link);
+  const activeKeysCount = (link.accessKeys || []).filter((k) => !k.isRevoked && k.usedCount < k.maxUses).length;
   return {
     id: link.id,
     service: link.service,
@@ -423,7 +492,10 @@ function toLinkDescriptor(link: ManagedLinkInternal): LinkPublicDescriptor {
     waitingRoomEnabled: link.waitingRoomEnabled,
     allowlistEnabled: link.allowedEmails.length > 0 || link.accessMode === 'allowlist',
     ownerName: link.ownerName,
-    isActive: link.isActive,
+    isActive: link.isActive && !link.isRevoked,
+    isRevoked: link.isRevoked,
+    requireKey: link.requireKey,
+    activeKeysCount,
     isExpired,
     requiresAuth,
     guestAllowed: !requiresAuth,
@@ -534,7 +606,7 @@ async function startServer() {
   app.get('/api/links/public', (req, res) => {
     const service = req.query.service;
     const publicLinks = filterPublicDirectoryItems(managedLinksStore)
-      .filter((l) => l.isActive)
+      .filter((l) => l.isActive && !l.isRevoked)
       .filter((l) => !service || l.service === service)
       .map(toLinkDescriptor);
     res.json({ links: publicLinks });
@@ -545,7 +617,6 @@ async function startServer() {
     const slug = normalizeRoomCode(req.params.slug);
     const found = managedLinksStore.find((l) => l.service === service && l.slug === slug);
     if (!found) {
-      // Unregistered ad-hoc code: Talk requires Auth0, Room allows Guest + Nickname
       return res.json({
         found: false,
         descriptor: {
@@ -561,20 +632,35 @@ async function startServer() {
           allowlistEnabled: false,
           ownerName: 'Sesi Instan',
           isActive: true,
+          isRevoked: false,
+          requireKey: false,
+          activeKeysCount: 0,
           isExpired: false,
           requiresAuth: service === 'talk',
           guestAllowed: service !== 'talk',
         } satisfies LinkPublicDescriptor,
       });
     }
+    if (found.isRevoked) {
+      return res.status(404).json({
+        found: false,
+        notFound: true,
+        error: NEUTRAL_SLUG_NOT_FOUND_MESSAGE,
+      });
+    }
     res.json({ found: true, descriptor: toLinkDescriptor(found) });
   });
 
-  // 4. Managed Links — Server-Side Hybrid Access Verification
+  // 4. Managed Links — Server-Side Hybrid Access Verification (supports ?key=pk_... & tombstone checks)
   app.post('/api/links/verify/:service/:slug', async (req: Request, res: Response) => {
     const service = req.params.service as ServiceType;
     const slug = normalizeRoomCode(req.params.slug);
-    const { pin, guestNickname } = (req.body ?? {}) as { pin?: string; guestNickname?: string };
+    const { pin, guestNickname, key, accessKey } = (req.body ?? {}) as {
+      pin?: string;
+      guestNickname?: string;
+      key?: string;
+      accessKey?: string;
+    };
 
     const verifiedUser = await resolveVerifiedAuth0User(req);
     const found = managedLinksStore.find((l) => l.service === service && l.slug === slug);
@@ -606,9 +692,31 @@ async function startServer() {
     const isHost = Boolean(
       verifiedUser && (verifiedUser.sub === found.ownerSub || verifiedUser.email === found.ownerEmail)
     );
+
+    if (found.isRevoked) {
+      return res.status(404).json({
+        notFound: true,
+        decision: {
+          status: 'not_found',
+          allowed: false,
+          reason: NEUTRAL_SLUG_NOT_FOUND_MESSAGE,
+        },
+      });
+    }
+
+    const submittedKey = (
+      typeof key === 'string'
+        ? key
+        : typeof accessKey === 'string'
+          ? accessKey
+          : typeof req.query.key === 'string'
+            ? req.query.key
+            : ''
+    ).trim();
+
     const rlKey = `rtc:pinrl:${getClientIp(req)}:${service}:${slug}`;
 
-    if (found.hasPin && !isHost) {
+    if (found.hasPin && !isHost && !submittedKey) {
       const rl = pinRateLimiter.check(rlKey);
       if (rl.blocked) {
         res.setHeader('Retry-After', String(rl.retryAfterSec));
@@ -644,7 +752,16 @@ async function startServer() {
       userEmail: verifiedUser?.email,
       guestNickname,
       pinValid,
+      accessKey: isHost ? undefined : submittedKey,
     });
+
+    if ((decision.allowed || decision.status === 'waiting_room') && decision.matchedAccessKey) {
+      found.accessKeys = (found.accessKeys || []).map((k) =>
+        k.key === decision.matchedAccessKey
+          ? { ...k, usedCount: k.usedCount + 1, lastUsedAt: new Date().toISOString() }
+          : k
+      );
+    }
 
     if (decision.allowed) {
       found.visitCount += 1;
@@ -655,7 +772,9 @@ async function startServer() {
         ? 200
         : decision.status === 'require_auth'
           ? 401
-          : 403;
+          : decision.status === 'revoked'
+            ? 410
+            : 403;
 
     return res.status(statusCode).json({
       decision,
@@ -670,10 +789,16 @@ async function startServer() {
     if (!verifiedUser) {
       return res.status(401).json({ error: 'Silakan masuk dengan akun vz.gay (Auth0 SSO) untuk mengelola tautan.' });
     }
+    const isMine = (l: ManagedLinkInternal) =>
+      l.ownerSub === verifiedUser.sub || l.ownerEmail === verifiedUser.email;
     const mine = managedLinksStore
-      .filter((l) => l.ownerSub === verifiedUser.sub || l.ownerEmail === verifiedUser.email)
-      .map(toPublicLink);
-    return res.json({ links: mine });
+      .filter((l) => !l.isRevoked && isMine(l))
+      .map((l) => toPublicLink(l, verifiedUser));
+    const revokedLinks = managedLinksStore
+      .filter((l) => l.isRevoked && isMine(l))
+      .sort((a, b) => Date.parse(b.revokedAt || b.createdAt) - Date.parse(a.revokedAt || a.createdAt))
+      .map((l) => toPublicLink(l, verifiedUser));
+    return res.json({ links: mine, revokedLinks });
   });
 
   app.post('/api/links', async (req, res) => {
@@ -692,6 +817,7 @@ async function startServer() {
       pin?: string;
       waitingRoomEnabled?: boolean;
       allowedEmails?: string | string[];
+      requireKey?: boolean;
       expiresAt?: string | null;
     };
 
@@ -704,13 +830,34 @@ async function startServer() {
       return res.status(400).json({ error: 'Judul tautan minimal 3 karakter.' });
     }
 
-    const rawSlug = typeof body.slug === 'string' && body.slug.trim() ? body.slug : title;
-    const slug = normalizeRoomCode(rawSlug);
-    if (slug.length < 3) {
-      return res.status(400).json({ error: 'Slug tautan minimal 3 karakter huruf/angka.' });
-    }
-    if (managedLinksStore.some((l) => l.service === service && l.slug === slug)) {
-      return res.status(409).json({ error: `Slug "${slug}" sudah dipakai pada layanan ini.` });
+    const customSlug = typeof body.slug === 'string' ? body.slug.trim() : '';
+    let slug = '';
+    let reclaimedFromTombstone = false;
+    if (customSlug) {
+      slug = normalizeRoomCode(customSlug);
+      if (slug.length < 3) {
+        return res.status(400).json({ error: 'Slug kustom minimal 3 karakter huruf/angka.' });
+      }
+      const existingIndex = managedLinksStore.findIndex((l) => l.service === service && l.slug === slug);
+      if (existingIndex !== -1) {
+        const existing = managedLinksStore[existingIndex];
+        const canReclaim = canOwnerReclaimTombstone(
+          {
+            isRevoked: existing.isRevoked,
+            ownerSub: existing.ownerSub,
+            ownerEmail: existing.ownerEmail,
+            revocationReason: existing.revocationReason,
+          },
+          verifiedUser
+        );
+        if (!canReclaim) {
+          return res.status(409).json({ error: NEUTRAL_SLUG_CONFLICT_MESSAGE });
+        }
+        managedLinksStore.splice(existingIndex, 1);
+        reclaimedFromTombstone = true;
+      }
+    } else {
+      slug = generateUniqueLocalSlug(service);
     }
 
     // Talk 1:1 cannot be publicly indexed (always unlisted or private)
@@ -758,13 +905,151 @@ async function startServer() {
       ownerName: verifiedUser.name,
       ownerEmail: verifiedUser.email,
       isActive: true,
+      isRevoked: false,
+      revokedAt: null,
+      revocationReason: null,
+      replacedBySlug: null,
+      requireKey: Boolean(body.requireKey),
+      accessKeys: [],
       expiresAt: typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt : null,
       createdAt: new Date().toISOString(),
       visitCount: 0,
     };
 
     managedLinksStore.unshift(created);
-    return res.status(201).json({ link: toPublicLink(created) });
+    return res.status(201).json({ link: toPublicLink(created, verifiedUser), reclaimedFromTombstone });
+  });
+
+  // 5b. Tombstone Soft-Revoke & Rotate Slug (`POST /api/links/:id/rotate`)
+  app.post('/api/links/:id/rotate', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengganti tautan.' });
+    }
+    const target = managedLinksStore.find((l) => l.id === req.params.id && !l.isRevoked);
+    if (!target) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
+    if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin merotasi tautan ini.' });
+    }
+
+    const oldSlug = target.slug;
+    const newSlug = generateUniqueLocalSlug(target.service);
+    const nowIso = new Date().toISOString();
+
+    // Insert permanent tombstone entry for oldSlug (0% reuse guarantee for others; owner can reclaim)
+    managedLinksStore.push({
+      id: `tmb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      service: target.service,
+      slug: oldSlug,
+      title: target.title,
+      description: 'Tombstone tautan yang telah dicabut',
+      visibility: 'private',
+      accessMode: 'sso_only',
+      hasPin: false,
+      pinHash: null,
+      waitingRoomEnabled: false,
+      allowedEmails: [],
+      ownerSub: target.ownerSub,
+      ownerName: target.ownerName,
+      ownerEmail: target.ownerEmail,
+      isActive: false,
+      isRevoked: true,
+      revokedAt: nowIso,
+      revocationReason: 'owner_rotated',
+      replacedBySlug: newSlug,
+      requireKey: false,
+      accessKeys: [],
+      expiresAt: null,
+      createdAt: nowIso,
+      visitCount: 0,
+    });
+
+    target.slug = newSlug;
+    return res.json({
+      link: toPublicLink(target, verifiedUser),
+      previousSlug: oldSlug,
+      newSlug,
+    });
+  });
+
+  // 5b-2. Verified Original Owner Reclaim Tombstone Slug (`POST /api/links/:id/reclaim`)
+  app.post('/api/links/:id/reclaim', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk memulihkan slug milik Anda.' });
+    }
+    const target = managedLinksStore.find((l) => l.id === req.params.id && l.isRevoked);
+    if (!target) return res.status(404).json({ error: 'Riwayat slug tidak ditemukan.' });
+
+    const canReclaim = canOwnerReclaimTombstone(
+      {
+        isRevoked: target.isRevoked,
+        ownerSub: target.ownerSub,
+        ownerEmail: target.ownerEmail,
+        revocationReason: target.revocationReason,
+      },
+      verifiedUser
+    );
+    if (!canReclaim) {
+      return res.status(403).json({
+        error: 'Slug ini dikunci secara permanen dan tidak dapat dipulihkan.',
+      });
+    }
+
+    target.isActive = true;
+    target.isRevoked = false;
+    target.revokedAt = null;
+    target.revocationReason = null;
+    target.replacedBySlug = null;
+
+    return res.json({
+      link: toPublicLink(target, verifiedUser),
+      reclaimed: true,
+    });
+  });
+
+  // 5c. Manage One-Time / Quota-Limited Personal Access Keys (`POST /api/links/:id/keys`)
+  app.post('/api/links/:id/keys', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengelola kunci akses tautan.' });
+    }
+    const target = managedLinksStore.find((l) => l.id === req.params.id && !l.isRevoked);
+    if (!target) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
+    if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengelola kunci tautan ini.' });
+    }
+
+    const body = (req.body ?? {}) as {
+      action?: 'generate' | 'revoke_key' | 'delete_key' | 'toggle_require';
+      count?: number;
+      labelPrefix?: string;
+      maxUses?: number;
+      key?: string;
+      requireKey?: boolean;
+    };
+
+    if (body.action === 'generate') {
+      target.accessKeys = generatePersonalAccessKeys(
+        Number(body.count) || 1,
+        target.accessKeys || [],
+        typeof body.labelPrefix === 'string' ? body.labelPrefix : 'Undangan',
+        Number(body.maxUses) || 1
+      );
+      if (typeof body.requireKey === 'boolean') {
+        target.requireKey = body.requireKey;
+      }
+    } else if (body.action === 'revoke_key' && typeof body.key === 'string') {
+      target.accessKeys = (target.accessKeys || []).map((k) =>
+        k.key === body.key ? { ...k, isRevoked: true } : k
+      );
+    } else if (body.action === 'delete_key' && typeof body.key === 'string') {
+      target.accessKeys = (target.accessKeys || []).filter((k) => k.key !== body.key);
+    } else if (body.action === 'toggle_require' && typeof body.requireKey === 'boolean') {
+      target.requireKey = body.requireKey;
+    }
+
+    return res.json({ link: toPublicLink(target, verifiedUser) });
   });
 
   app.patch('/api/links/:id', async (req, res) => {
@@ -772,13 +1057,14 @@ async function startServer() {
     if (!verifiedUser) {
       return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengubah tautan.' });
     }
-    const target = managedLinksStore.find((l) => l.id === req.params.id);
+    const target = managedLinksStore.find((l) => l.id === req.params.id && !l.isRevoked);
     if (!target) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
     if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
       return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah tautan ini.' });
     }
 
     const body = (req.body ?? {}) as {
+      slug?: string;
       title?: string;
       description?: string;
       visibility?: LinkVisibility;
@@ -786,9 +1072,68 @@ async function startServer() {
       clearPin?: boolean;
       waitingRoomEnabled?: boolean;
       allowedEmails?: string | string[];
+      requireKey?: boolean;
       isActive?: boolean;
       expiresAt?: string | null;
     };
+
+    if (typeof body.slug === 'string' && body.slug.trim()) {
+      const requestedSlug = normalizeRoomCode(body.slug.trim());
+      if (requestedSlug.length < 3) {
+        return res.status(400).json({ error: 'Slug kustom minimal 3 karakter huruf/angka.' });
+      }
+      if (requestedSlug !== target.slug) {
+        const conflictIndex = managedLinksStore.findIndex(
+          (l) => l.service === target.service && l.slug === requestedSlug && l.id !== target.id
+        );
+        if (conflictIndex !== -1) {
+          const conflict = managedLinksStore[conflictIndex];
+          const canReclaim = canOwnerReclaimTombstone(
+            {
+              isRevoked: conflict.isRevoked,
+              ownerSub: conflict.ownerSub,
+              ownerEmail: conflict.ownerEmail,
+              revocationReason: conflict.revocationReason,
+            },
+            verifiedUser
+          );
+          if (!canReclaim) {
+            return res.status(409).json({ error: NEUTRAL_SLUG_CONFLICT_MESSAGE });
+          }
+          managedLinksStore.splice(conflictIndex, 1);
+        }
+
+        const oldSlug = target.slug;
+        const nowIso = new Date().toISOString();
+        managedLinksStore.push({
+          id: `tmb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          service: target.service,
+          slug: oldSlug,
+          title: target.title,
+          description: 'Tombstone tautan yang telah diganti slug-nya',
+          visibility: 'private',
+          accessMode: 'sso_only',
+          hasPin: false,
+          pinHash: null,
+          waitingRoomEnabled: false,
+          allowedEmails: [],
+          ownerSub: target.ownerSub,
+          ownerName: target.ownerName,
+          ownerEmail: target.ownerEmail,
+          isActive: false,
+          isRevoked: true,
+          revokedAt: nowIso,
+          revocationReason: 'owner_rotated',
+          replacedBySlug: requestedSlug,
+          requireKey: false,
+          accessKeys: [],
+          expiresAt: null,
+          createdAt: nowIso,
+          visitCount: 0,
+        });
+        target.slug = requestedSlug;
+      }
+    }
 
     if (typeof body.title === 'string' && body.title.trim().length >= 3) {
       target.title = body.title.trim();
@@ -798,6 +1143,9 @@ async function startServer() {
     }
     if (typeof body.isActive === 'boolean') {
       target.isActive = body.isActive;
+    }
+    if (typeof body.requireKey === 'boolean') {
+      target.requireKey = body.requireKey;
     }
     if (body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private') {
       target.visibility = target.service === 'talk' && body.visibility === 'public' ? 'unlisted' : body.visibility;
@@ -841,27 +1189,32 @@ async function startServer() {
       target.accessMode = 'sso_only';
     }
 
-    return res.json({ link: toPublicLink(target) });
+    return res.json({ link: toPublicLink(target, verifiedUser) });
   });
 
   app.delete('/api/links/:id', async (req, res) => {
     const verifiedUser = await resolveVerifiedAuth0User(req);
     if (!verifiedUser) {
-      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menghapus tautan.' });
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mencabut tautan.' });
     }
-    const idx = managedLinksStore.findIndex((l) => l.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
-    const target = managedLinksStore[idx];
+    const target = managedLinksStore.find((l) => l.id === req.params.id && !l.isRevoked);
+    if (!target) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
     if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
-      return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus tautan ini.' });
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mencabut tautan ini.' });
     }
-    managedLinksStore.splice(idx, 1);
-    return res.json({ deleted: true, id: target.id });
+    // Tombstone soft-revoke: keep slug in store so it can never be reused by others (owner can reclaim)
+    target.isActive = false;
+    target.isRevoked = true;
+    target.revokedAt = new Date().toISOString();
+    target.revocationReason = 'owner_revoked';
+    target.pinHash = null;
+    target.allowedEmails = [];
+    target.accessKeys = [];
+    return res.json({ deleted: true, revoked: true, id: target.id });
   });
 
   // 6. VZ Cast Public Directory & Direct Episode Lookup
   app.get('/api/cast/episodes', (_req, res) => {
-    // Public directory strictly returns ONLY visibility === 'public'
     res.json({ episodes: filterPublicDirectoryItems(episodesStore) });
   });
 
@@ -880,14 +1233,15 @@ async function startServer() {
         .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat menerbitkan episode podcast.' });
     }
 
-    const { title, showName, description, category, durationSec, format, fileSizeMb, visibility } =
+    const { title, slug: rawCustomSlug, showName, description, category, durationSec, format, fileSizeMb, visibility } =
       req.body ?? {};
     if (typeof title !== 'string' || title.trim().length < 3) {
       return res.status(400).json({ error: 'Judul episode minimal 3 karakter.' });
     }
 
     const covers = [COVER_EDGE, COVER_MIC, COVER_WAVE];
-    const slug = normalizeRoomCode(title) || `episode-${Date.now().toString(36)}`;
+    const customSlug = typeof rawCustomSlug === 'string' && rawCustomSlug.trim() ? normalizeRoomCode(rawCustomSlug) : '';
+    const slug = customSlug || generateUniqueLocalSlug('cast');
     const fmt: 'OPUS' | 'M4A' | 'MP3' =
       format === 'M4A' || format === 'MP3' || format === 'OPUS' ? format : 'OPUS';
     const vis: LinkVisibility =
@@ -920,7 +1274,7 @@ async function startServer() {
 
     episodesStore.unshift(newEpisode);
 
-    // Also register into Managed Links so owner can edit visibility/access in Dashboard
+    // Also register into Managed Links so owner can edit visibility/access/keys in Dashboard
     managedLinksStore.unshift({
       id: `lnk-${newEpisode.id}`,
       service: 'cast',
@@ -937,6 +1291,11 @@ async function startServer() {
       ownerName: verifiedUser.name,
       ownerEmail: verifiedUser.email,
       isActive: true,
+      isRevoked: false,
+      revokedAt: null,
+      replacedBySlug: null,
+      requireKey: false,
+      accessKeys: [],
       expiresAt: null,
       createdAt: new Date().toISOString(),
       visitCount: 0,
@@ -1003,7 +1362,7 @@ ${itemsXml}
         .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat memulai siaran podcast live.' });
     }
 
-    const { title, topic, isRecording, visibility } = req.body ?? {};
+    const { title, slug: rawCustomSlug, topic, isRecording, visibility } = req.body ?? {};
     if (typeof title !== 'string' || title.trim().length < 3) {
       return res.status(400).json({ error: 'Judul ruang siaran minimal 3 karakter.' });
     }
@@ -1011,7 +1370,8 @@ ${itemsXml}
       visibility === 'public' || visibility === 'unlisted' || visibility === 'private'
         ? visibility
         : 'public';
-    const slug = normalizeRoomCode(title) || `siaran-${Date.now().toString(36)}`;
+    const customSlug = typeof rawCustomSlug === 'string' && rawCustomSlug.trim() ? normalizeRoomCode(rawCustomSlug) : '';
+    const slug = customSlug || generateUniqueLocalSlug('cast');
 
     const created: CastLiveSpace = {
       id: `space-${Date.now().toString(36)}`,
@@ -1070,7 +1430,13 @@ ${itemsXml}
     }
 
     const channelType = match[1] as ServiceType;
-    const channelId = match[2];
+    const channelId = normalizeRoomCode(match[2]);
+    // Block ad-hoc WebSocket sessions on revoked tombstone slugs (neutral 404)
+    if (managedLinksStore.some((l) => l.service === channelType && l.slug === channelId && l.isRevoked)) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const clientId = reqUrl.searchParams.get('clientId') || `u-${Math.random().toString(36).slice(2, 8)}`;
     const name = reqUrl.searchParams.get('name') || 'Peserta';
     const rawRole = reqUrl.searchParams.get('role');
@@ -1095,7 +1461,6 @@ ${itemsXml}
       members.set(clientId, client);
 
       if (role === 'waiting') {
-        // Notify hosts in the room that a guest is knocking in Waiting Room
         broadcastToChannel(
           channelKey,
           {
@@ -1143,7 +1508,6 @@ ${itemsXml}
           const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
           const msgType = typeof msg.type === 'string' ? msg.type : '';
 
-          // Host admits or denies a waiting-room guest
           if ((msgType === 'admit-guest' || msgType === 'deny-guest') && typeof msg.targetId === 'string') {
             const guest = members.get(msg.targetId);
             if (!guest) return;

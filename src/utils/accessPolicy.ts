@@ -1,4 +1,4 @@
-import type { AccessMode, LinkVisibility, ServiceType } from '../types/rtc';
+import type { AccessMode, LinkAccessKey, LinkVisibility, ServiceType } from '../types/rtc';
 
 export interface AccessPolicySpec {
   service: ServiceType;
@@ -8,6 +8,9 @@ export interface AccessPolicySpec {
   waitingRoomEnabled: boolean;
   allowedEmails: string[];
   isActive: boolean;
+  isRevoked?: boolean;
+  requireKey?: boolean;
+  accessKeys?: LinkAccessKey[];
   expiresAt: string | null;
 }
 
@@ -16,6 +19,7 @@ export interface AccessEvaluationInput {
   userEmail?: string | null;
   guestNickname?: string;
   pinValid?: boolean;
+  accessKey?: string;
   now?: Date;
 }
 
@@ -26,7 +30,11 @@ export type AccessDecisionStatus =
   | 'require_nickname'
   | 'require_pin'
   | 'invalid_pin'
+  | 'require_key'
+  | 'invalid_key'
+  | 'key_exhausted'
   | 'not_in_allowlist'
+  | 'revoked'
   | 'inactive'
   | 'expired';
 
@@ -34,6 +42,7 @@ export interface AccessDecision {
   status: AccessDecisionStatus;
   allowed: boolean;
   reason: string;
+  matchedAccessKey?: string;
 }
 
 /**
@@ -45,7 +54,12 @@ export interface AccessDecision {
  *    - Private with PIN or Waiting Room (and no Allowlist): Guests allowed (Zoom/Meet/Teams hybrid).
  *    - Private with SSO-Only or Email Allowlist: Auth0 login strictly required.
  */
-export function doesLinkRequireAuth(spec: Pick<AccessPolicySpec, 'service' | 'visibility' | 'accessMode' | 'hasPin' | 'waitingRoomEnabled' | 'allowedEmails'>): boolean {
+export function doesLinkRequireAuth(
+  spec: Pick<
+    AccessPolicySpec,
+    'service' | 'visibility' | 'accessMode' | 'hasPin' | 'waitingRoomEnabled' | 'allowedEmails'
+  >
+): boolean {
   if (spec.service === 'talk') {
     return true;
   }
@@ -59,7 +73,12 @@ export function doesLinkRequireAuth(spec: Pick<AccessPolicySpec, 'service' | 'vi
     return true;
   }
   // Private link protected by PIN or Waiting Room allows guests (Zoom / Meet / Teams hybrid)
-  if (spec.accessMode === 'pin' || spec.accessMode === 'waiting_room' || spec.hasPin || spec.waitingRoomEnabled) {
+  if (
+    spec.accessMode === 'pin' ||
+    spec.accessMode === 'waiting_room' ||
+    spec.hasPin ||
+    spec.waitingRoomEnabled
+  ) {
     return false;
   }
   return true;
@@ -67,12 +86,21 @@ export function doesLinkRequireAuth(spec: Pick<AccessPolicySpec, 'service' | 'vi
 
 /**
  * Evaluates whether a caller/visitor may enter a managed link, wait in Waiting Room,
- * or must authenticate / provide a PIN / provide a Nickname.
+ * or must authenticate / provide a PIN / provide a Nickname / provide a One-Time Key (?key=...).
  */
 export function evaluateLinkAccess(
   spec: AccessPolicySpec,
   input: AccessEvaluationInput
 ): AccessDecision {
+  if (spec.isRevoked) {
+    return {
+      status: 'revoked',
+      allowed: false,
+      reason:
+        'Tautan ini telah dicabut secara permanen (revoked) oleh penyelenggara dan diganti dengan tautan baru.',
+    };
+  }
+
   if (!spec.isActive) {
     return {
       status: 'inactive',
@@ -91,6 +119,36 @@ export function evaluateLinkAccess(
         reason: 'Masa berlaku tautan ini telah berakhir.',
       };
     }
+  }
+
+  // Evaluate One-Time / Quota-Limited Link Access Key (?key=pk_...)
+  const submittedKey = (input.accessKey || '').trim();
+  const configuredKeys = Array.isArray(spec.accessKeys) ? spec.accessKeys : [];
+  let matchedKeyRecord: LinkAccessKey | undefined;
+
+  if (submittedKey) {
+    matchedKeyRecord = configuredKeys.find((k) => k.key === submittedKey);
+    if (!matchedKeyRecord || matchedKeyRecord.isRevoked) {
+      return {
+        status: 'invalid_key',
+        allowed: false,
+        reason: 'Kunci akses tautan (?key=) tidak valid atau telah dicabut oleh penyelenggara.',
+      };
+    }
+    if (matchedKeyRecord.usedCount >= matchedKeyRecord.maxUses) {
+      return {
+        status: 'key_exhausted',
+        allowed: false,
+        reason: `Kunci akses undangan ini sudah mencapai batas kuota pemakaian (${matchedKeyRecord.usedCount}/${matchedKeyRecord.maxUses} kali) dan telah hangus.`,
+      };
+    }
+  } else if (spec.requireKey) {
+    return {
+      status: 'require_key',
+      allowed: false,
+      reason:
+        'Ruang ini mewajibkan Kunci Tautan Undangan (?key=). Buka melalui tautan undangan khusus yang diberikan penyelenggara.',
+    };
   }
 
   const requiresAuth = doesLinkRequireAuth(spec);
@@ -130,8 +188,8 @@ export function evaluateLinkAccess(
     }
   }
 
-  // PIN verification for PIN-protected private links
-  if (spec.visibility === 'private' && (spec.accessMode === 'pin' || spec.hasPin)) {
+  // PIN verification for PIN-protected private links (a valid unexhausted personal ?key= also satisfies PIN gate)
+  if (spec.visibility === 'private' && (spec.accessMode === 'pin' || spec.hasPin) && !matchedKeyRecord) {
     if (input.pinValid === undefined) {
       return {
         status: 'require_pin',
@@ -149,11 +207,16 @@ export function evaluateLinkAccess(
   }
 
   // Waiting Room check (host approval required before entering active stage)
-  if (spec.service === 'room' && spec.visibility === 'private' && (spec.accessMode === 'waiting_room' || spec.waitingRoomEnabled)) {
+  if (
+    spec.service === 'room' &&
+    spec.visibility === 'private' &&
+    (spec.accessMode === 'waiting_room' || spec.waitingRoomEnabled)
+  ) {
     return {
       status: 'waiting_room',
       allowed: false,
       reason: 'Menunggu persetujuan Host di Ruang Tunggu.',
+      matchedAccessKey: matchedKeyRecord?.key,
     };
   }
 
@@ -161,6 +224,7 @@ export function evaluateLinkAccess(
     status: 'allowed',
     allowed: true,
     reason: 'Akses disetujui.',
+    matchedAccessKey: matchedKeyRecord?.key,
   };
 }
 
