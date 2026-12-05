@@ -5,10 +5,12 @@ import {
   formatDurationClock,
   normalizeRoomCode,
   resolveAppRoute,
+  resolveCrossSubdomainRedirect,
   resolveRobotsMeta,
+  resolveServiceNavigationAction,
 } from './routing';
 
-test('resolveAppRoute handles 3-in-1 subdomains, short invite paths, dashboard, guide, and changelog', () => {
+test('resolveAppRoute locks dedicated subdomains to their own service and supports shared utility pages', () => {
   assert.deepEqual(resolveAppRoute('talk.vz.gay', '/'), { view: 'talk', subdomainMode: 'talk' });
   assert.deepEqual(resolveAppRoute('talk.vz.gay', '/c/panggilan-tim'), {
     view: 'talk',
@@ -25,6 +27,15 @@ test('resolveAppRoute handles 3-in-1 subdomains, short invite paths, dashboard, 
     entityCode: 'episode-satu',
     subdomainMode: 'cast',
   });
+  // Even if /talk is hit on cast.vz.gay before redirect finishes, it never renders VZ Talk on cast.vz.gay
+  assert.deepEqual(resolveAppRoute('cast.vz.gay', '/talk'), {
+    view: 'cast',
+    subdomainMode: 'cast',
+  });
+  assert.deepEqual(resolveAppRoute('cast.vz.gay', '/dashboard'), {
+    view: 'dashboard',
+    subdomainMode: 'cast',
+  });
   assert.deepEqual(resolveAppRoute('localhost', '/dashboard'), {
     view: 'dashboard',
     subdomainMode: 'hub',
@@ -37,6 +48,66 @@ test('resolveAppRoute handles 3-in-1 subdomains, short invite paths, dashboard, 
     view: 'changelog',
     subdomainMode: 'hub',
   });
+});
+
+test('resolveServiceNavigationAction redirects across dedicated subdomains on *.vz.gay and switches locally on localhost', () => {
+  // On cast.vz.gay clicking VZ Talk -> full origin redirect to https://talk.vz.gay/
+  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'talk'), {
+    mode: 'redirect',
+    href: 'https://talk.vz.gay/',
+  });
+  // On cast.vz.gay opening a Room link -> full origin redirect to https://room.vz.gay/r/rapat-tim
+  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'room', 'rapat-tim'), {
+    mode: 'redirect',
+    href: 'https://room.vz.gay/r/rapat-tim',
+  });
+  // On cast.vz.gay clicking Cast home -> stays on same origin at `/` (never `/cast`)
+  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'cast'), {
+    mode: 'local_switch',
+    path: '/',
+    view: 'cast',
+    entityCode: undefined,
+  });
+  // On cast.vz.gay opening a Cast episode -> stays on same origin at `/e/suara-vz`
+  assert.deepEqual(resolveServiceNavigationAction('cast.vz.gay', 'cast', 'suara-vz'), {
+    mode: 'local_switch',
+    path: '/e/suara-vz',
+    view: 'cast',
+    entityCode: 'suara-vz',
+  });
+  // On localhost clicking VZ Talk -> in-place SPA switch to `/talk`
+  assert.deepEqual(resolveServiceNavigationAction('localhost', 'talk'), {
+    mode: 'local_switch',
+    path: '/talk',
+    view: 'talk',
+    entityCode: undefined,
+  });
+});
+
+test('resolveCrossSubdomainRedirect catches manual cross-service sub-slash URLs on *.vz.gay', () => {
+  assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/talk'), 'https://talk.vz.gay/');
+  assert.equal(
+    resolveCrossSubdomainRedirect('cast.vz.gay', '/room/rapat-inti'),
+    'https://room.vz.gay/r/rapat-inti'
+  );
+  assert.equal(
+    resolveCrossSubdomainRedirect('room.vz.gay', '/cast/suara-vz'),
+    'https://cast.vz.gay/e/suara-vz'
+  );
+  assert.equal(
+    resolveCrossSubdomainRedirect('talk.vz.gay', '/talk/konsultasi'),
+    'https://talk.vz.gay/c/konsultasi'
+  );
+  assert.equal(
+    resolveCrossSubdomainRedirect('cast.vz.gay', '/r/rapat-salah-host'),
+    'https://room.vz.gay/r/rapat-salah-host'
+  );
+  // Valid same-subdomain paths return null (no redirect)
+  assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/'), null);
+  assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/e/episode-01'), null);
+  assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/dashboard'), null);
+  // Localhost never redirects to production
+  assert.equal(resolveCrossSubdomainRedirect('localhost', '/talk'), null);
 });
 
 test('buildCanonicalShareUrl generates proper subdomain invite URLs', () => {

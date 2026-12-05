@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { ServiceType, ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
+import { resolveServiceNavigationAction } from '../utils/routing';
 
 interface TopBarProps {
   activeView: ServiceView;
@@ -47,17 +48,27 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     };
   }, []);
 
-  // Brand wordmark shows VZ RTC on Hub/general views and focused service name on dedicated service views/subdomains
-  const brandLabel =
-    activeView === 'talk' || subdomainMode === 'talk'
-      ? 'VZ Talk'
-      : activeView === 'room' || subdomainMode === 'room'
-        ? 'VZ Room'
-        : activeView === 'cast' || subdomainMode === 'cast'
-          ? 'VZ Cast'
-          : 'VZ RTC';
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
 
-  // Focused navigation items per subdomain (with fast App Switcher for switching services)
+  // On dedicated production subdomains (talk.vz.gay, room.vz.gay, cast.vz.gay),
+  // lock the top-left brand wordmark to that subdomain's identity so it never flips
+  // to another service on the wrong origin. On Hub/localhost, reflect active service view.
+  const brandLabel =
+    subdomainMode === 'talk'
+      ? 'VZ Talk'
+      : subdomainMode === 'room'
+        ? 'VZ Room'
+        : subdomainMode === 'cast'
+          ? 'VZ Cast'
+          : activeView === 'talk'
+            ? 'VZ Talk'
+            : activeView === 'room'
+              ? 'VZ Room'
+              : activeView === 'cast'
+                ? 'VZ Cast'
+                : 'VZ RTC';
+
+  // Focused navigation items per subdomain (uses `/` root on dedicated subdomains instead of `/cast` or `/talk`)
   const navItems: { view: ServiceView; href: string; label: string }[] =
     subdomainMode === 'hub'
       ? [
@@ -70,7 +81,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
       : [
           {
             view: subdomainMode,
-            href: `/${subdomainMode}`,
+            href: '/',
             label:
               subdomainMode === 'talk'
                 ? 'VZ Talk'
@@ -127,6 +138,11 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     },
   ];
 
+  const resolveItemHref = (view: ServiceView): string => {
+    const action = resolveServiceNavigationAction(currentHost, view);
+    return action.mode === 'redirect' ? action.href : action.path;
+  };
+
   const handleLink = (e: MouseEvent<HTMLAnchorElement>, view: ServiceView) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
@@ -159,16 +175,19 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
               >
                 {appSwitcherItems.map((app) => {
                   const Icon = app.icon;
-                  const active = activeView === app.view;
+                  const isServiceItem = app.view === 'talk' || app.view === 'room' || app.view === 'cast';
+                  const active =
+                    subdomainMode !== 'hub' && isServiceItem
+                      ? subdomainMode === app.view && activeView === app.view
+                      : activeView === app.view;
+                  const targetHref = resolveItemHref(app.view);
+
                   return (
-                    <button
+                    <a
                       key={app.view}
-                      type="button"
+                      href={targetHref}
                       role="menuitem"
-                      onClick={() => {
-                        setSwitcherOpen(false);
-                        onNavigate(app.view);
-                      }}
+                      onClick={(e) => handleLink(e, app.view)}
                       className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer ${
                         active
                           ? 'bg-blue-600/10 text-blue-600 dark:text-blue-400'
@@ -184,7 +203,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                           {app.domain} · {app.desc}
                         </span>
                       </span>
-                    </button>
+                    </a>
                   );
                 })}
                 <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732]">
@@ -203,7 +222,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
           </div>
 
           <a
-            href={subdomainMode === 'hub' ? '/' : `/${subdomainMode}`}
+            href="/"
             onClick={(e) => handleLink(e, subdomainMode === 'hub' ? 'hub' : subdomainMode)}
             className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
           >
@@ -221,7 +240,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
             return (
               <a
                 key={item.view}
-                href={item.href}
+                href={resolveItemHref(item.view)}
                 onClick={(e) => handleLink(e, item.view)}
                 aria-current={isActive ? 'page' : undefined}
                 className={`relative py-1 whitespace-nowrap shrink-0 transition-colors duration-150 ${
@@ -289,7 +308,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
             return (
               <a
                 key={item.view}
-                href={item.href}
+                href={resolveItemHref(item.view)}
                 onClick={(e) => handleLink(e, item.view)}
                 className={`block px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
                   isActive
@@ -301,20 +320,24 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
               </a>
             );
           })}
-          <a
-            href="/guide"
-            onClick={(e) => handleLink(e, 'guide')}
-            className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
-          >
-            Panduan Penggunaan
-          </a>
-          <a
-            href="/changelog"
-            onClick={(e) => handleLink(e, 'changelog')}
-            className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
-          >
-            Changelog (v0.2.0-dev)
-          </a>
+          {subdomainMode === 'hub' && (
+            <>
+              <a
+                href="/guide"
+                onClick={(e) => handleLink(e, 'guide')}
+                className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
+              >
+                Panduan Penggunaan
+              </a>
+              <a
+                href="/changelog"
+                onClick={(e) => handleLink(e, 'changelog')}
+                className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
+              >
+                Changelog (v0.2.0-dev)
+              </a>
+            </>
+          )}
         </nav>
       )}
     </header>

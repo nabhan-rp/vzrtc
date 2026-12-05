@@ -11,7 +11,12 @@ import { GuideView } from './components/GuideView';
 import { ChangelogView } from './components/ChangelogView';
 import { AccountModal } from './components/AccountModal';
 import type { LinkVisibility, ServiceType, ServiceView } from './types/rtc';
-import { buildLocalLinkPath, resolveAppRoute, resolveRobotsMeta } from './utils/routing';
+import {
+  resolveAppRoute,
+  resolveCrossSubdomainRedirect,
+  resolveRobotsMeta,
+  resolveServiceNavigationAction,
+} from './utils/routing';
 
 function getPageTitle(view: ServiceView, entityCode?: string): string {
   switch (view) {
@@ -39,8 +44,28 @@ function AppShell() {
   const [activeVisibility, setActiveVisibility] = useState<LinkVisibility | undefined>(undefined);
   const [accountOpen, setAccountOpen] = useState(false);
 
+  // Client-side guard: if someone opens a cross-subdomain URL (e.g. cast.vz.gay/talk),
+  // immediately redirect to the canonical subdomain (https://talk.vz.gay/)
+  useEffect(() => {
+    const redirectUrl = resolveCrossSubdomainRedirect(
+      window.location.hostname,
+      window.location.pathname
+    );
+    if (redirectUrl) {
+      window.location.replace(redirectUrl);
+    }
+  }, []);
+
   useEffect(() => {
     const onPopState = () => {
+      const redirectUrl = resolveCrossSubdomainRedirect(
+        window.location.hostname,
+        window.location.pathname
+      );
+      if (redirectUrl) {
+        window.location.replace(redirectUrl);
+        return;
+      }
       setRoute(resolveAppRoute(window.location.hostname, window.location.pathname));
       setActiveVisibility(undefined);
     };
@@ -62,27 +87,25 @@ function AppShell() {
   }, [route.view, route.entityCode, activeVisibility]);
 
   const navigate = useCallback((view: ServiceView, entityCode?: string) => {
-    const path =
-      view === 'hub'
-        ? '/'
-        : entityCode
-          ? `/${view}/${encodeURIComponent(entityCode)}`
-          : `/${view}`;
-    if (window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
+    const action = resolveServiceNavigationAction(window.location.hostname, view, entityCode);
+    if (action.mode === 'redirect') {
+      window.location.href = action.href;
+      return;
+    }
+    if (window.location.pathname !== action.path) {
+      window.history.pushState({}, '', action.path);
     }
     setActiveVisibility(undefined);
-    setRoute(resolveAppRoute(window.location.hostname, path));
+    setRoute(resolveAppRoute(window.location.hostname, action.path));
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const handleOpenManagedLink = useCallback((service: ServiceType, slug: string) => {
-    const path = buildLocalLinkPath(service, slug);
-    window.history.pushState({}, '', path);
-    setActiveVisibility(undefined);
-    setRoute(resolveAppRoute(window.location.hostname, path));
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  const handleOpenManagedLink = useCallback(
+    (service: ServiceType, slug: string) => {
+      navigate(service, slug);
+    },
+    [navigate]
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100 transition-colors duration-200">

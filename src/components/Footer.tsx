@@ -1,5 +1,7 @@
+import type { MouseEvent } from 'react';
 import type { ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
+import { resolveServiceNavigationAction } from '../utils/routing';
 
 interface FooterProps {
   onNavigate: (view: ServiceView) => void;
@@ -7,6 +9,18 @@ interface FooterProps {
 
 export function Footer({ onNavigate }: FooterProps) {
   const { lang } = useAuth0Vz();
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+
+  const getHref = (view: ServiceView): string => {
+    const action = resolveServiceNavigationAction(currentHost, view);
+    return action.mode === 'redirect' ? action.href : action.path;
+  };
+
+  const handleClick = (e: MouseEvent<HTMLAnchorElement>, view: ServiceView) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    onNavigate(view);
+  };
 
   return (
     <footer className="border-t border-slate-200 dark:border-[#232732] bg-white dark:bg-[#101319] mt-auto">
@@ -25,41 +39,41 @@ export function Footer({ onNavigate }: FooterProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-          <button
-            type="button"
-            onClick={() => onNavigate('talk')}
+          <a
+            href={getHref('talk')}
+            onClick={(e) => handleClick(e, 'talk')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
           >
             talk.vz.gay
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('room')}
+          </a>
+          <a
+            href={getHref('room')}
+            onClick={(e) => handleClick(e, 'room')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
           >
             room.vz.gay
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('cast')}
+          </a>
+          <a
+            href={getHref('cast')}
+            onClick={(e) => handleClick(e, 'cast')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
           >
             cast.vz.gay
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('guide')}
+          </a>
+          <a
+            href={getHref('guide')}
+            onClick={(e) => handleClick(e, 'guide')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
           >
             {lang === 'id' ? 'Panduan' : 'User Guide'}
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('changelog')}
+          </a>
+          <a
+            href={getHref('changelog')}
+            onClick={(e) => handleClick(e, 'changelog')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors font-mono text-xs cursor-pointer"
           >
             v0.2.0-dev
-          </button>
+          </a>
           <a
             href="https://vz.gay/services"
             target="_blank"

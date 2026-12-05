@@ -33,6 +33,7 @@ import {
   type WorkerCastSpaceRow,
   type WorkerLinkDbRow,
 } from '../src/utils/workerMappers';
+import { resolveCrossSubdomainRedirect } from '../src/utils/routing';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -433,6 +434,14 @@ export default {
             : env.CAST_STAGE;
       const stub = binding.get(binding.idFromName(channelId));
       return stub.fetch(request);
+    }
+
+    // 1b. Cross-Subdomain Edge HTTP 302 Redirect Guard (e.g. cast.vz.gay/talk -> https://talk.vz.gay/)
+    if (request.method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/r2/')) {
+      const crossRedirect = resolveCrossSubdomainRedirect(url.hostname, url.pathname);
+      if (crossRedirect) {
+        return Response.redirect(crossRedirect, 302);
+      }
     }
 
     // 2. Runtime Public Config (caches DB_MASTER.global_config maintenance_mode for 60s in RTC_CACHE_KV)
