@@ -108,6 +108,14 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     vectorKey?: RtcAppIdentity;
   }[] = [
     {
+      view: 'hub',
+      title: 'VZ RTC',
+      domain: 'rtc.vz.gay',
+      desc: 'Beranda ekosistem',
+      icon: LayoutGrid,
+      vectorKey: 'hub',
+    },
+    {
       view: 'talk',
       title: 'VZ Talk',
       domain: 'talk.vz.gay',

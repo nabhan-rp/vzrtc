@@ -145,3 +145,38 @@ test('normalizeRoomCode preserves case-sensitivity and extractInviteKeyFromInput
   assert.equal(formatDurationClock(3661), '1:01:01');
 });
 
+test('rtc.vz.gay serves hub on / and /beranda while dedicated subdomains stay locked to their single service', () => {
+  assert.deepEqual(resolveAppRoute('rtc.vz.gay', '/'), { view: 'hub', subdomainMode: 'hub' });
+  assert.deepEqual(resolveAppRoute('rtc.vz.gay', '/beranda'), { view: 'hub', subdomainMode: 'hub' });
+  assert.deepEqual(resolveAppRoute('localhost', '/beranda'), { view: 'hub', subdomainMode: 'hub' });
+
+  // Dedicated subdomains remain strictly isolated to their own service even if /beranda is visited
+  assert.deepEqual(resolveAppRoute('talk.vz.gay', '/beranda'), { view: 'talk', subdomainMode: 'talk' });
+  assert.deepEqual(resolveAppRoute('room.vz.gay', '/beranda'), { view: 'room', subdomainMode: 'room' });
+  assert.deepEqual(resolveAppRoute('cast.vz.gay', '/beranda'), { view: 'cast', subdomainMode: 'cast' });
+
+  // App switcher navigation between dedicated subdomains and rtc.vz.gay
+  assert.deepEqual(resolveServiceNavigationAction('room.vz.gay', 'hub'), {
+    mode: 'redirect',
+    href: 'https://rtc.vz.gay/',
+  });
+  assert.deepEqual(resolveServiceNavigationAction('rtc.vz.gay', 'hub'), {
+    mode: 'local_switch',
+    path: '/',
+    view: 'hub',
+  });
+  assert.deepEqual(resolveServiceNavigationAction('rtc.vz.gay', 'room'), {
+    mode: 'redirect',
+    href: 'https://room.vz.gay/',
+  });
+
+  // Cross-subdomain redirect stays null on rtc.vz.gay/ and /beranda, redirects /room/... to room.vz.gay
+  assert.equal(resolveCrossSubdomainRedirect('rtc.vz.gay', '/'), null);
+  assert.equal(resolveCrossSubdomainRedirect('rtc.vz.gay', '/beranda'), null);
+  assert.equal(
+    resolveCrossSubdomainRedirect('rtc.vz.gay', '/room/rapat-tim'),
+    'https://room.vz.gay/r/rapat-tim'
+  );
+});
+
+

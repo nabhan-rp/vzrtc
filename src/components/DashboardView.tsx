@@ -29,14 +29,28 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import type { LinkVisibility, ManagedLink, ServiceType, ServiceView } from '../types/rtc';
+import type {
+  LinkAccessKey,
+  LinkVisibility,
+  ManagedLink,
+  ServiceType,
+  ServiceView,
+} from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import {
   buildCanonicalShareUrl,
   buildSlugSuggestionFromTitle,
   generateRandomSlug,
   normalizeRoomCode,
 } from '../utils/routing';
+
+type PendingConfirmAction =
+  | { kind: 'deactivate_link'; link: ManagedLink }
+  | { kind: 'revoke_link'; link: ManagedLink }
+  | { kind: 'rotate_link'; link: ManagedLink }
+  | { kind: 'revoke_key'; link: ManagedLink; keyItem: LinkAccessKey }
+  | { kind: 'delete_key'; link: ManagedLink; keyItem: LinkAccessKey };
 
 interface DashboardViewProps {
   onOpenLink: (service: ServiceType, slug: string) => void;
@@ -114,6 +128,16 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
   const [keyMaxUses, setKeyMaxUses] = useState<number>(1);
   const [keyLabelPrefix, setKeyLabelPrefix] = useState<string>('Undangan');
   const [keysSaving, setKeysSaving] = useState(false);
+
+  // Unified Confirmation Modal State for all destructive / access-impacting actions
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmAction | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+
+  const requestConfirm = (action: PendingConfirmAction) => {
+    setConfirmError(null);
+    setPendingConfirm(action);
+  };
 
   const loadMyLinks = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -264,33 +288,38 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     }
   };
 
-  const handleRotateSlug = async (link: ManagedLink) => {
+  const handleRotateSlug = async (link: ManagedLink): Promise<{ ok: boolean; error?: string }> => {
     setRotatingId(link.id);
     try {
       const res = await authFetch(`/api/links/${link.id}/rotate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          link?: ManagedLink;
-          previousSlug?: string;
-          newSlug?: string;
-        };
-        if (data.link) {
-          if (form.id === link.id) {
-            setForm((prev) => ({ ...prev, slug: data.link!.slug }));
-          }
-          setRotationNotice({
-            linkId: link.id,
-            service: link.service,
-            title: link.title,
-            previousSlug: data.previousSlug || link.slug,
-            newSlug: data.newSlug || data.link.slug,
-          });
-          await loadMyLinks();
-        }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || 'Gagal mengganti tautan baru.' };
       }
+      const data = (await res.json()) as {
+        link?: ManagedLink;
+        previousSlug?: string;
+        newSlug?: string;
+      };
+      if (data.link) {
+        if (form.id === link.id) {
+          setForm((prev) => ({ ...prev, slug: data.link!.slug }));
+        }
+        setRotationNotice({
+          linkId: link.id,
+          service: link.service,
+          title: link.title,
+          previousSlug: data.previousSlug || link.slug,
+          newSlug: data.newSlug || data.link.slug,
+        });
+        await loadMyLinks();
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Kendala jaringan saat mengganti tautan baru.' };
     } finally {
       setRotatingId(null);
     }
@@ -320,24 +349,41 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     }
   };
 
-  const handleToggleActive = async (link: ManagedLink) => {
-    const res = await authFetch(`/api/links/${link.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ isActive: !link.isActive }),
-    });
-    if (res.ok) {
+  const handleToggleActive = async (link: ManagedLink): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await authFetch(`/api/links/${link.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isActive: !link.isActive }),
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || 'Gagal mengubah status tautan.' };
+      }
       const data = (await res.json()) as { link?: ManagedLink };
       if (data.link) {
         setLinks((prev) => prev.map((item) => (item.id === link.id ? data.link! : item)));
       }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Kendala jaringan saat mengubah status tautan.' };
     }
   };
 
-  const handleDelete = async (link: ManagedLink) => {
-    const res = await authFetch(`/api/links/${link.id}`, { method: 'DELETE' });
-    if (res.ok) {
+  const handleDelete = async (link: ManagedLink): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await authFetch(`/api/links/${link.id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || 'Gagal mencabut permanen tautan.' };
+      }
+      if (keysModalLinkId === link.id) {
+        setKeysModalLinkId(null);
+      }
       await loadMyLinks();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Kendala jaringan saat mencabut tautan.' };
     }
   };
 
@@ -351,7 +397,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       key?: string;
       requireKey?: boolean;
     }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     setKeysSaving(true);
     try {
       const res = await authFetch(`/api/links/${linkId}/keys`, {
@@ -359,14 +405,59 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { link?: ManagedLink };
-        if (data.link) {
-          setLinks((prev) => prev.map((item) => (item.id === linkId ? data.link! : item)));
-        }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || 'Gagal memperbarui kunci undangan.' };
       }
+      const data = (await res.json()) as { link?: ManagedLink };
+      if (data.link) {
+        setLinks((prev) => prev.map((item) => (item.id === linkId ? data.link! : item)));
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Kendala jaringan saat memperbarui kunci undangan.' };
     } finally {
       setKeysSaving(false);
+    }
+  };
+
+  const executePendingConfirm = async () => {
+    if (!pendingConfirm || confirmBusy) return;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      let result: { ok: boolean; error?: string } = { ok: false, error: 'Aksi tidak dikenali.' };
+      switch (pendingConfirm.kind) {
+        case 'deactivate_link':
+          result = await handleToggleActive(pendingConfirm.link);
+          break;
+        case 'revoke_link':
+          result = await handleDelete(pendingConfirm.link);
+          break;
+        case 'rotate_link':
+          result = await handleRotateSlug(pendingConfirm.link);
+          break;
+        case 'revoke_key':
+          result = await handleManageKeysAction(pendingConfirm.link.id, {
+            action: 'revoke_key',
+            key: pendingConfirm.keyItem.key,
+          });
+          break;
+        case 'delete_key':
+          result = await handleManageKeysAction(pendingConfirm.link.id, {
+            action: 'delete_key',
+            key: pendingConfirm.keyItem.key,
+          });
+          break;
+      }
+
+      if (result.ok) {
+        setPendingConfirm(null);
+      } else {
+        setConfirmError(result.error || 'Gagal menjalankan tindakan.');
+      }
+    } finally {
+      setConfirmBusy(false);
     }
   };
 
@@ -394,11 +485,11 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             </h1>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
               Masuk dengan akun <span className="font-medium text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</span>{' '}
-              untuk membuat tautan ber-slug acak 8 karakter *case-sensitive* maupun slug kustom pada{' '}
+              untuk membuat tautan ber-slug acak 8 karakter <em>case-sensitive</em> maupun slug kustom pada{' '}
               <span className="font-mono text-xs">talk.vz.gay</span>,{' '}
               <span className="font-mono text-xs">room.vz.gay</span>, dan{' '}
-              <span className="font-mono text-xs">cast.vz.gay</span>, mencabut &amp; merotasi tautan (*tombstone*),
-              serta membuat kunci undangan sekali-pakai (`?key=`).
+              <span className="font-mono text-xs">cast.vz.gay</span>, mencabut &amp; merotasi tautan (<em>tombstone</em>
+              ), serta membuat kunci undangan sekali-pakai (<code className="font-mono text-xs">?key=</code>).
             </p>
           </div>
 
@@ -444,8 +535,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 <span>Tidak Publik (Unlisted)</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Disembunyikan dari direktori &amp; mesin pencari. Slug bawaan menggunakan kode acak 8 karakter
-                *case-sensitive* agar tidak mudah ditebak.
+                Disembunyikan dari direktori &amp; mesin pencari. Slug bawaan menggunakan kode acak 8 karakter{' '}
+                <em>case-sensitive</em> agar tidak mudah ditebak.
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] p-4 space-y-1.5">
@@ -454,8 +545,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 <span>Pribadi &amp; Kunci Undangan (?key=)</span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Kunci dengan PIN tamu, Ruang Tunggu Host, Allowlist Email SSO, atau Kunci Tautan Undangan Sekali-Pakai
-                (`?key=`).
+                Kunci dengan PIN tamu, Ruang Tunggu Host, Allowlist Email SSO, atau Kunci Tautan Undangan Sekali-Pakai (
+                <code className="font-mono text-[11px]">?key=</code>).
               </p>
             </div>
           </div>
@@ -480,8 +571,10 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             Kelola Tautan Talk, Room &amp; Cast
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Buat tautan ber-slug acak 8 karakter *case-sensitive* (`A-Z`, `a-z`, `0-9`), cabut &amp; ganti tautan baru
-            (*tombstone* anti-reuse), serta kelola kunci undangan sekali-pakai (`?key=`).
+            Buat tautan ber-slug acak 8 karakter <em>case-sensitive</em> (
+            <code className="font-mono text-xs">A-Z</code>, <code className="font-mono text-xs">a-z</code>,{' '}
+            <code className="font-mono text-xs">0-9</code>), cabut &amp; ganti tautan baru (<em>tombstone</em>{' '}
+            anti-reuse), serta kelola kunci undangan sekali-pakai (<code className="font-mono text-xs">?key=</code>).
           </p>
         </div>
 
@@ -793,8 +886,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
           <div className="space-y-1">
             <p className="text-sm font-semibold text-slate-900 dark:text-white">Belum ada tautan yang cocok</p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Buat tautan pertama Anda untuk VZ Talk, VZ Room, atau VZ Cast dengan slug acak 8 karakter *case-sensitive*
-              yang aman dari tebakan URL.
+              Buat tautan pertama Anda untuk VZ Talk, VZ Room, atau VZ Cast dengan slug acak 8 karakter{' '}
+              <em>case-sensitive</em> yang aman dari tebakan URL.
             </p>
           </div>
           <button
@@ -926,7 +1019,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   <button
                     type="button"
                     disabled={rotatingId === link.id}
-                    onClick={() => void handleRotateSlug(link)}
+                    onClick={() => requestConfirm({ kind: 'rotate_link', link })}
                     title="Cabut slug lama (tombstone 0% reuse) & buat tautan acak 8 karakter baru"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
@@ -946,17 +1039,27 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
 
                   <button
                     type="button"
-                    onClick={() => void handleToggleActive(link)}
+                    onClick={() => {
+                      if (link.isActive) {
+                        requestConfirm({ kind: 'deactivate_link', link });
+                      } else {
+                        void handleToggleActive(link);
+                      }
+                    }}
                     aria-label={link.isActive ? 'Nonaktifkan tautan' : 'Aktifkan tautan'}
                     title={link.isActive ? 'Nonaktifkan sementara' : 'Aktifkan kembali'}
-                    className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+                    className={`p-2 rounded-lg border transition-colors cursor-pointer ${
+                      link.isActive
+                        ? 'border-slate-200 dark:border-[#262B38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+                        : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20'
+                    }`}
                   >
                     <Power className="w-3.5 h-3.5" />
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => void handleDelete(link)}
+                    onClick={() => requestConfirm({ kind: 'revoke_link', link })}
                     aria-label={`Cabut permanen tautan ${link.title}`}
                     title="Cabut permanen (Tombstone Revoke — slug dikunci selamanya)"
                     className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
@@ -1155,7 +1258,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                       disabled={rotatingId === form.id}
                       onClick={() => {
                         const target = links.find((l) => l.id === form.id);
-                        if (target) void handleRotateSlug(target);
+                        if (target) requestConfirm({ kind: 'rotate_link', link: target });
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
                     >
@@ -1594,9 +1697,10 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    void handleManageKeysAction(activeKeysModalLink.id, {
-                                      action: 'revoke_key',
-                                      key: item.key,
+                                    requestConfirm({
+                                      kind: 'revoke_key',
+                                      link: activeKeysModalLink,
+                                      keyItem: item,
                                     })
                                   }
                                   className="px-2 py-1 rounded-md text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
@@ -1607,9 +1711,10 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void handleManageKeysAction(activeKeysModalLink.id, {
-                                    action: 'delete_key',
-                                    key: item.key,
+                                  requestConfirm({
+                                    kind: 'delete_key',
+                                    link: activeKeysModalLink,
+                                    keyItem: item,
                                   })
                                 }
                                 aria-label={`Hapus kunci ${item.key}`}
@@ -1629,6 +1734,110 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
           </div>
         </div>
       )}
+
+      {/* Unified Confirmation Pop-Up Modal for all sensitive actions */}
+      {pendingConfirm && (() => {
+        if (pendingConfirm.kind === 'deactivate_link') {
+          return (
+            <ConfirmActionModal
+              open
+              tone="warning"
+              title="Nonaktifkan Tautan Sementara?"
+              description="Pengunjung yang membuka tautan ini akan diblokir sementara hingga Anda mengaktifkannya kembali."
+              consequenceNote="Slug, pengaturan PIN/Allowlist, dan daftar kunci undangan ?key= Anda tetap tersimpan aman dan tidak dihapus."
+              targetTitle={pendingConfirm.link.title}
+              targetCode={buildCanonicalShareUrl(pendingConfirm.link.service, pendingConfirm.link.slug)}
+              confirmLabel="Ya, Nonaktifkan"
+              busy={confirmBusy}
+              error={confirmError}
+              onConfirm={executePendingConfirm}
+              onCancel={() => {
+                if (!confirmBusy) setPendingConfirm(null);
+              }}
+            />
+          );
+        }
+        if (pendingConfirm.kind === 'revoke_link') {
+          return (
+            <ConfirmActionModal
+              open
+              tone="danger"
+              title="Cabut Permanen Tautan Ini?"
+              description="Tautan akan segera berhenti berfungsi dan menampilkan halaman 404 netral kepada setiap pengunjung."
+              consequenceNote="Slug lama dikunci permanen sebagai tombstone (tidak dapat dipakai pengguna lain), namun tetap dapat Anda pulihkan kapan saja melalui tab Riwayat Slug Saya."
+              targetTitle={pendingConfirm.link.title}
+              targetCode={buildCanonicalShareUrl(pendingConfirm.link.service, pendingConfirm.link.slug)}
+              confirmLabel="Ya, Cabut Permanen"
+              busy={confirmBusy}
+              error={confirmError}
+              onConfirm={executePendingConfirm}
+              onCancel={() => {
+                if (!confirmBusy) setPendingConfirm(null);
+              }}
+            />
+          );
+        }
+        if (pendingConfirm.kind === 'rotate_link') {
+          return (
+            <ConfirmActionModal
+              open
+              tone="warning"
+              title="Ganti dengan Tautan Acak Baru?"
+              description="URL lama akan langsung dicabut permanen (tombstone) sehingga undangan sebelumnya tidak lagi berlaku, lalu digantikan oleh slug acak 8 karakter baru."
+              consequenceNote="Judul ruangan, kebijakan akses (PIN, Ruang Tunggu, Allowlist), dan kunci ?key= Anda tetap dipertahankan pada URL baru. Slug lama tetap dapat Anda pulihkan dari Riwayat Slug Saya."
+              targetTitle={pendingConfirm.link.title}
+              targetCode={buildCanonicalShareUrl(pendingConfirm.link.service, pendingConfirm.link.slug)}
+              confirmLabel="Ya, Ganti Tautan Baru"
+              busy={confirmBusy}
+              error={confirmError}
+              onConfirm={executePendingConfirm}
+              onCancel={() => {
+                if (!confirmBusy) setPendingConfirm(null);
+              }}
+            />
+          );
+        }
+        if (pendingConfirm.kind === 'revoke_key') {
+          return (
+            <ConfirmActionModal
+              open
+              tone="warning"
+              title="Cabut Kunci Undangan ?key= Ini?"
+              description="Siapa pun yang memegang tautan dengan kunci undangan ini tidak akan bisa lagi masuk ke ruangan."
+              consequenceNote="Riwayat kunci tetap tercatat dengan status Dicabut di daftar kunci tautan Anda."
+              targetTitle={pendingConfirm.keyItem.label}
+              targetCode={`?key=${pendingConfirm.keyItem.key}`}
+              targetMeta={`Kuota terpakai: ${pendingConfirm.keyItem.usedCount} / ${pendingConfirm.keyItem.maxUses}`}
+              confirmLabel="Ya, Cabut Kunci"
+              busy={confirmBusy}
+              error={confirmError}
+              onConfirm={executePendingConfirm}
+              onCancel={() => {
+                if (!confirmBusy) setPendingConfirm(null);
+              }}
+            />
+          );
+        }
+        return (
+          <ConfirmActionModal
+            open
+            tone="danger"
+            title="Hapus Permanen Kunci Undangan ?key=?"
+            description="Kunci undangan ini akan dihapus secara permanen dari daftar dan langsung tidak dapat digunakan lagi."
+            consequenceNote="Tindakan ini tidak dapat dibatalkan. Anda dapat membuat kunci baru kapan saja jika masih dibutuhkan."
+            targetTitle={pendingConfirm.keyItem.label}
+            targetCode={`?key=${pendingConfirm.keyItem.key}`}
+            targetMeta={`Kuota terpakai: ${pendingConfirm.keyItem.usedCount} / ${pendingConfirm.keyItem.maxUses}`}
+            confirmLabel="Ya, Hapus Kunci"
+            busy={confirmBusy}
+            error={confirmError}
+            onConfirm={executePendingConfirm}
+            onCancel={() => {
+              if (!confirmBusy) setPendingConfirm(null);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

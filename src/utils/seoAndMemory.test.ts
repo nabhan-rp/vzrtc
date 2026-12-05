@@ -136,22 +136,33 @@ test('computeRtcSeoMetadata and injectSsrSeoIntoHtml populate title, vector icon
   assert.ok(injected.includes('/pwa-icons/cast-180.png'));
 });
 
-test('buildRobotsTxt, buildMultiSubdomainSitemapXml, and buildLlmsDiscoveryText expose AI crawler rules', () => {
+test('buildRobotsTxt, buildMultiSubdomainSitemapXml, and buildLlmsDiscoveryText expose AI crawler rules & rtc.vz.gay hub', () => {
   const robots = buildRobotsTxt('cast.vz.gay');
   assert.ok(robots.includes('User-agent: GPTBot'));
   assert.ok(robots.includes('User-agent: ClaudeBot'));
   assert.ok(robots.includes('Disallow: /dashboard'));
   assert.ok(robots.includes('Disallow: /*?key=*'));
+  assert.ok(robots.includes('Sitemap: https://rtc.vz.gay/sitemap.xml'));
+
+  const hubSeo = computeRtcSeoMetadata({
+    hostname: 'rtc.vz.gay',
+    pathname: '/beranda',
+    view: 'hub',
+  });
+  assert.equal(hubSeo.canonicalUrl, 'https://rtc.vz.gay/');
+  assert.equal(hubSeo.appIdentity, 'hub');
 
   const sitemap = buildMultiSubdomainSitemapXml([
     { slug: 'ep-01', publishedAt: '2026-12-01' },
   ]);
+  assert.ok(sitemap.includes('https://rtc.vz.gay/'));
   assert.ok(sitemap.includes('https://talk.vz.gay/'));
   assert.ok(sitemap.includes('https://room.vz.gay/'));
   assert.ok(sitemap.includes('https://cast.vz.gay/e/ep-01'));
 
   const llmsConcise = buildLlmsDiscoveryText('concise', []);
   assert.ok(llmsConcise.includes('VZ RTC'));
+  assert.ok(llmsConcise.includes('https://rtc.vz.gay/'));
   const llmsFull = buildLlmsDiscoveryText('full', [
     {
       slug: 'ep-01',

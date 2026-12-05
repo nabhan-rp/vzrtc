@@ -71,8 +71,10 @@ export function computeRtcSeoMetadata(params: {
 
   const meta = getRtcAppVisualMeta(effectiveService, hostname);
   const origin = resolveCanonicalOrigin(hostname, view);
-  const cleanPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
-  const canonicalUrl = `${origin}${cleanPath === '/' ? '' : cleanPath}` || `${origin}/`;
+  const rawPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  const cleanPath =
+    view === 'hub' && (rawPath === '/beranda' || rawPath === '/home') ? '/' : rawPath;
+  const canonicalUrl = cleanPath === '/' ? `${origin}/` : `${origin}${cleanPath}`;
 
   let title = `${meta.label} — ${meta.tagline} | vz.gay`;
   let description =
@@ -459,6 +461,7 @@ export function buildRobotsTxt(hostname: string): string {
     'Disallow: /r/',
     '',
     `Sitemap: ${primaryOrigin}/sitemap.xml`,
+    'Sitemap: https://rtc.vz.gay/sitemap.xml',
     'Sitemap: https://talk.vz.gay/sitemap.xml',
     'Sitemap: https://room.vz.gay/sitemap.xml',
     'Sitemap: https://cast.vz.gay/sitemap.xml',
@@ -473,6 +476,9 @@ export function buildRobotsTxt(hostname: string): string {
 export function buildMultiSubdomainSitemapXml(publicEpisodeSlugs: Array<{ slug: string; publishedAt?: string }>): string {
   const today = new Date().toISOString().slice(0, 10);
   const coreUrls: Array<{ loc: string; priority: string; changefreq: string; lastmod: string }> = [
+    { loc: 'https://rtc.vz.gay/', priority: '1.0', changefreq: 'daily', lastmod: today },
+    { loc: 'https://rtc.vz.gay/guide', priority: '0.8', changefreq: 'weekly', lastmod: today },
+    { loc: 'https://rtc.vz.gay/changelog', priority: '0.7', changefreq: 'weekly', lastmod: today },
     { loc: 'https://talk.vz.gay/', priority: '1.0', changefreq: 'daily', lastmod: today },
     { loc: 'https://talk.vz.gay/guide', priority: '0.8', changefreq: 'weekly', lastmod: today },
     { loc: 'https://talk.vz.gay/changelog', priority: '0.7', changefreq: 'weekly', lastmod: today },
@@ -526,6 +532,7 @@ export function buildLlmsDiscoveryText(
     '> VZ RTC adalah paket komunikasi real-time 3-in-1 dari PT Galeri Langkah Bahagia Yuwana (galbay) di ekosistem vz.gay yang terdiri atas panggilan 1:1 privat (https://talk.vz.gay), konferensi video grup 100+ peserta (https://room.vz.gay), serta panggung siaran audio live dan direktori podcast publik RSS 2.0 (https://cast.vz.gay).',
     '',
     '## Subdomain Resmi & Layanan Inti',
+    '- [VZ RTC — Beranda Ekosistem Terpadu](https://rtc.vz.gay/): Portal ringkasan ekosistem komunikasi real-time (Talk, Room, Cast) dan formulir gabung cepat.',
     '- [VZ Talk — Panggilan 1:1 Privat](https://talk.vz.gay/): Telepon suara & video 1 lawan 1 berlatensi rendah (WebRTC P2P + TURN relay) dengan verifikasi dua arah wajib Auth0 SSO (`accounts.vz.gay`).',
     '- [VZ Room — Konferensi Video 100+ Peserta](https://room.vz.gay/): Ruang rapat video grup berbasis SFU simulcast dengan dukungan nama panggilan tamu (Meet/Zoom hybrid), kode PIN rapat, Ruang Tunggu Host (Waiting Room), Allowlist Email SSO, serta kunci tautan sekali-pakai (`?key=pk_...`).',
     '- [VZ Cast — Direktori Podcast & Live Audio](https://cast.vz.gay/): Panggung diskusi audio interaktif (angkat tangan, giliran bicara Host/Co-Host/Speaker) dan katalog episode podcast on-demand dengan sindikasi terbuka [Podcast RSS 2.0](https://cast.vz.gay/api/cast/rss.xml).',

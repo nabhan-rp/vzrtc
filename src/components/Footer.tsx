@@ -40,6 +40,13 @@ export function Footer({ onNavigate }: FooterProps) {
 
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
           <a
+            href={getHref('hub')}
+            onClick={(e) => handleClick(e, 'hub')}
+            className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+          >
+            rtc.vz.gay
+          </a>
+          <a
             href={getHref('talk')}
             onClick={(e) => handleClick(e, 'talk')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"

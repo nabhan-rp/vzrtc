@@ -6,6 +6,8 @@ export interface ParsedAppRoute {
   subdomainMode: 'hub' | ServiceType;
 }
 
+export const HUB_SUBDOMAIN = 'rtc.vz.gay';
+
 export const SERVICE_SUBDOMAINS: Record<ServiceType, string> = {
   talk: 'talk.vz.gay',
   room: 'room.vz.gay',
@@ -197,6 +199,9 @@ export function resolveServiceNavigationAction(
   }
 
   if (targetView === 'hub') {
+    if (isProdVz && subdomainMode !== 'hub') {
+      return { mode: 'redirect', href: `https://${HUB_SUBDOMAIN}/` };
+    }
     if (subdomainMode !== 'hub') {
       return { mode: 'local_switch', path: '/', view: subdomainMode };
     }
@@ -247,7 +252,10 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
     return { view: subdomainMode, subdomainMode };
   }
 
-  // Hub / localhost / preview mode
+  // Hub / rtc.vz.gay / localhost / preview mode
+  if (first === 'beranda' || first === 'home') {
+    return { view: 'hub', subdomainMode: 'hub' };
+  }
   if (first === 'talk' || first === 'c') {
     return { view: 'talk', entityCode: segments[1], subdomainMode: 'hub' };
   }

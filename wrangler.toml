@@ -10,6 +10,7 @@ workers_dev = true
 # Single Worker (vzrtc — Room, Talk & Cast / WebRTC) serving 3 independent subdomains
 # ==============================================================================
 routes = [
+  { pattern = "rtc.vz.gay/*", zone_name = "vz.gay" },
   { pattern = "talk.vz.gay/*", zone_name = "vz.gay" },
   { pattern = "room.vz.gay/*", zone_name = "vz.gay" },
   { pattern = "cast.vz.gay/*", zone_name = "vz.gay" }
@@ -107,6 +108,7 @@ bucket_name = "vz-rtc-media"
 # Required Secrets: CALLS_APP_SECRET, TURN_SERVICE_TOKEN
 # ==============================================================================
 [vars]
+APP_HUB_DOMAIN = "rtc.vz.gay"
 APP_TALK_DOMAIN = "talk.vz.gay"
 APP_ROOM_DOMAIN = "room.vz.gay"
 APP_CAST_DOMAIN = "cast.vz.gay"
