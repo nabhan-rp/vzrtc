@@ -62,22 +62,37 @@ new_sqlite_classes = ["TalkSignalingDO", "ConferenceRoomDO", "CastStageDO"]
 [[d1_databases]]
 binding = "DB_MASTER"
 database_name = "vz_rtc_db"
-database_id = "REPLACE_WITH_VZ_RTC_DB_ID"
+database_id = "1bc5534a-05f0-4199-bd0f-805c2b992944"
 
 [[d1_databases]]
 binding = "DB_TALK"
 database_name = "vz_talk_db"
-database_id = "REPLACE_WITH_VZ_TALK_DB_ID"
+database_id = "64f70d78-f876-4c5c-b982-5992ad17d4bf"
 
 [[d1_databases]]
 binding = "DB_ROOM"
 database_name = "vz_room_db"
-database_id = "REPLACE_WITH_VZ_ROOM_DB_ID"
+database_id = "128856d5-15cc-4d5a-9951-52d9d54100d5"
 
 [[d1_databases]]
 binding = "DB_CAST"
 database_name = "vz_cast_db"
-database_id = "REPLACE_WITH_VZ_CAST_DB_ID"
+database_id = "a89da99e-23cf-45b6-8325-998b9f57dbf5"
+
+# ==============================================================================
+# Cloudflare Workers KV (2 Dedicated Namespaces for vzrtc — Edge Cache & Links)
+# Isolated from vzmail / links.vz.gay (which uses KV_LINKS & KV_CACHE)
+# Create via:
+#   npx wrangler kv namespace create vzrtc-links-kv
+#   npx wrangler kv namespace create vzrtc-cache-kv
+# ==============================================================================
+[[kv_namespaces]]
+binding = "RTC_LINKS_KV"
+id = "31dde379665b4afb910d6cb192f189c4"
+
+[[kv_namespaces]]
+binding = "RTC_CACHE_KV"
+id = "9f5bcfe46f2d4c65b195e1482e68bcd1"
 
 # ==============================================================================
 # Cloudflare R2 Unified Media Bucket (APAC) for VZ Room & VZ Cast
@@ -99,8 +114,8 @@ APP_CAST_DOMAIN = "cast.vz.gay"
 AUTH0_DOMAIN = "accounts.vz.gay"
 AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
 AUTH0_AUDIENCE = ""
-CALLS_APP_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_REALTIME_SFU_APP_ID"
-TURN_SERVICE_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_TURN_SERVICE_ID"
+CALLS_APP_ID = "b0876267848113dc26d6ccbf540163c0"
+TURN_SERVICE_ID = "039dbd0e5b241da07305cc22db4f744a"
 RTC_R2_PUBLIC_URL = "https://rtc.vz.cdn.jajanserver.biz.id"
 MAX_WEBCAM_QUALITY_LEVEL = "480"
 COMPANY_NAME = "PT Galeri Langkah Bahagia Yuwana"

@@ -13,6 +13,7 @@ import {
   parseAllowlistEmails,
 } from './src/utils/accessPolicy';
 import { normalizeRoomCode } from './src/utils/routing';
+import { PinRateLimiter } from './src/utils/pinRateLimit';
 import type {
   AccessMode,
   CastEpisode,
@@ -59,6 +60,19 @@ interface VerifiedAuth0User {
 }
 
 const tokenCache = new Map<string, VerifiedAuth0User>();
+const pinRateLimiter = new PinRateLimiter(5, 60_000);
+
+function hashTokenKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'local';
+}
 
 async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User | null> {
   const authHeader = req.headers.authorization;
@@ -68,7 +82,8 @@ async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User
   const token = authHeader.slice(7).trim();
   if (!token || token.length < 16) return null;
 
-  const cached = tokenCache.get(token);
+  const cacheKey = `rtc:auth0:${hashTokenKey(token)}`;
+  const cached = tokenCache.get(cacheKey);
   if (cached && cached.cachedUntil > Date.now()) {
     return cached;
   }
@@ -86,7 +101,7 @@ async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User
       name: profile.name || profile.nickname || profile.email || 'Pengguna vz.gay',
       cachedUntil: Date.now() + 5 * 60 * 1000,
     };
-    tokenCache.set(token, verified);
+    tokenCache.set(cacheKey, verified);
     return verified;
   } catch {
     return null;
@@ -100,9 +115,9 @@ interface ManagedLinkInternal extends ManagedLink {
   pinHash: string | null;
 }
 
-const COVER_EDGE = '/src/assets/images/cast_cover_edge_architecture_1796452173706.jpg';
-const COVER_MIC = '/src/assets/images/cast_cover_indie_makers_1796452175197.jpg';
-const COVER_WAVE = '/src/assets/images/cast_cover_open_web_1796452175702.jpg';
+const COVER_EDGE = '/covers/cover-1.jpg';
+const COVER_MIC = '/covers/cover-2.jpg';
+const COVER_WAVE = '/covers/cover-3.jpg';
 
 const managedLinksStore: ManagedLinkInternal[] = [
   {
@@ -588,11 +603,41 @@ async function startServer() {
       });
     }
 
+    const isHost = Boolean(
+      verifiedUser && (verifiedUser.sub === found.ownerSub || verifiedUser.email === found.ownerEmail)
+    );
+    const rlKey = `rtc:pinrl:${getClientIp(req)}:${service}:${slug}`;
+
+    if (found.hasPin && !isHost) {
+      const rl = pinRateLimiter.check(rlKey);
+      if (rl.blocked) {
+        res.setHeader('Retry-After', String(rl.retryAfterSec));
+        return res.status(429).json({
+          decision: {
+            status: 'rate_limited',
+            allowed: false,
+            reason: `Terlalu banyak percobaan PIN salah. Silakan tunggu ${rl.retryAfterSec} detik sebelum mencoba lagi.`,
+          },
+          descriptor: toLinkDescriptor(found),
+          isHost: false,
+        });
+      }
+    }
+
+    const pinSubmitted = typeof pin === 'string' && pin.trim().length > 0;
     const pinValid = found.hasPin
-      ? typeof pin === 'string' && pin.trim().length > 0
+      ? pinSubmitted
         ? verifyPinHash(pin, found.pinHash)
         : undefined
       : undefined;
+
+    if (found.hasPin && !isHost && pinSubmitted) {
+      if (pinValid) {
+        pinRateLimiter.clear(rlKey);
+      } else {
+        pinRateLimiter.recordFailure(rlKey);
+      }
+    }
 
     const decision = evaluateLinkAccess(found, {
       isAuthenticated: Boolean(verifiedUser),
@@ -615,7 +660,7 @@ async function startServer() {
     return res.status(statusCode).json({
       decision,
       descriptor: toLinkDescriptor(found),
-      isHost: Boolean(verifiedUser && (verifiedUser.sub === found.ownerSub || verifiedUser.email === found.ownerEmail)),
+      isHost,
     });
   });
 

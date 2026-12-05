@@ -1,15 +1,38 @@
 /**
  * Cloudflare Worker Entry Point for VZ Talk, Room & Cast ("vzrtc" on Zone vz.gay)
  * Serves 3 independent subdomains (talk.vz.gay, room.vz.gay, cast.vz.gay) from 1 Worker Paid:
- * - 4 Dedicated D1 Databases (4 × 10 GB = 40 GB):
+ * - 4 Dedicated D1 Databases (4 × 10 GB = 40 GB, starts clean with zero demo data):
  *     DB_MASTER (vz_rtc_db)  -> Global config, Auth0 user profiles, shard registry, audit logs
  *     DB_TALK   (vz_talk_db) -> talk.vz.gay links & 1:1 sessions
  *     DB_ROOM   (vz_room_db) -> room.vz.gay links, sessions & recording metadata
  *     DB_CAST   (vz_cast_db) -> cast.vz.gay links, public/private episodes & live spaces
+ * - 2 Dedicated Workers KV Namespaces (isolated from vzmail / links.vz.gay):
+ *     RTC_LINKS_KV (vzrtc-links-kv) -> Safe public shortlink descriptor cache (TTL 300s)
+ *     RTC_CACHE_KV (vzrtc-cache-kv) -> SHA-256 Auth0 /userinfo cache (TTL 300s),
+ *                                      Public RSS 2.0 XML cache (TTL 120s),
+ *                                      PIN brute-force rate limiting (5 fails / 60s -> HTTP 429)
  * - 1 Unified APAC R2 Bucket:
  *     RTC_MEDIA (vz-rtc-media) -> Custom Domain https://rtc.vz.cdn.jajanserver.biz.id
  *       Prefixes: cast/episodes/*, cast/covers/*, room/recordings/*
  */
+
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { Buffer } from 'node:buffer';
+import type { LinkPublicDescriptor, LinkVisibility, ManagedLink, ServiceType } from '../src/types/rtc';
+import {
+  buildAdHocDescriptor,
+  mapDbRowToCastEpisode,
+  mapDbRowToCastLiveSpace,
+  mapDbRowToManagedLink,
+  mapDbRowToSafeDescriptor,
+  normalizeWorkerSlug,
+  parseAllowedEmailsInput,
+  parseAllowedEmailsJson,
+  resolveAccessMode,
+  type WorkerCastEpisodeRow,
+  type WorkerCastSpaceRow,
+  type WorkerLinkDbRow,
+} from '../src/utils/workerMappers';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -20,6 +43,12 @@ interface DurableObjectNamespaceBinding {
 
 interface R2BucketBinding {
   get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>;
+}
+
+interface KVNamespaceBinding {
+  get(key: string, type?: 'text' | 'json'): Promise<unknown>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
 }
 
 interface D1PreparedStatement {
@@ -43,6 +72,8 @@ export interface Env {
   DB_TALK: D1DatabaseBinding;
   DB_ROOM: D1DatabaseBinding;
   DB_CAST: D1DatabaseBinding;
+  RTC_LINKS_KV?: KVNamespaceBinding;
+  RTC_CACHE_KV?: KVNamespaceBinding;
   TALK_SIGNALING: DurableObjectNamespaceBinding;
   ROOM_CONFERENCE: DurableObjectNamespaceBinding;
   CAST_STAGE: DurableObjectNamespaceBinding;
@@ -56,6 +87,146 @@ export interface Env {
   TURN_SERVICE_TOKEN: string;
   RTC_R2_PUBLIC_URL: string;
   CAST_R2_PUBLIC_URL?: string;
+}
+
+interface VerifiedAuth0Profile {
+  sub: string;
+  email: string;
+  name: string;
+  picture?: string;
+}
+
+interface PinRateLimitRecord {
+  count: number;
+  resetAt: number;
+}
+
+const KV_LINK_TTL_SEC = 300;
+const KV_AUTH0_TTL_SEC = 300;
+const KV_RSS_TTL_SEC = 120;
+const KV_PIN_RL_TTL_SEC = 60;
+const PIN_RATE_LIMIT_MAX_ATTEMPTS = 5;
+const KV_CAST_RSS_KEY = 'rtc:cast:rss:v1';
+
+function buildLinkKvKey(service: ServiceType, slug: string): string {
+  return `rtc:link:${service}:${slug}`;
+}
+
+function buildPinRateLimitKvKey(clientIp: string, service: ServiceType, slug: string): string {
+  return `rtc:pinrl:${clientIp}:${service}:${slug}`;
+}
+
+function getServiceDb(env: Env, service: ServiceType): { db: D1DatabaseBinding | undefined; table: string } {
+  if (service === 'talk') return { db: env.DB_TALK, table: 'talk_links' };
+  if (service === 'room') return { db: env.DB_ROOM, table: 'room_links' };
+  return { db: env.DB_CAST, table: 'cast_links' };
+}
+
+function getClientIp(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (cfIp && cfIp.trim()) return cfIp.trim();
+  const forwarded = request.headers.get('X-Forwarded-For');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return 'unknown';
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hashPinScrypt(pin: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const derived = scryptSync(pin.trim(), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPinScrypt(pin: string, storedHash: string | null | undefined): boolean {
+  if (!storedHash || !pin) return false;
+  const [salt, expectedHex] = storedHash.split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = scryptSync(pin.trim(), salt, 32);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+function createId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+}
+
+export async function purgeLinkDescriptorCache(
+  env: Env,
+  service: ServiceType,
+  slug: string
+): Promise<void> {
+  if (!env.RTC_LINKS_KV) return;
+  try {
+    await env.RTC_LINKS_KV.delete(buildLinkKvKey(service, slug));
+  } catch {
+    // Non-fatal cache invalidation error
+  }
+}
+
+export async function purgeCastRssCache(env: Env): Promise<void> {
+  if (!env.RTC_CACHE_KV) return;
+  try {
+    await env.RTC_CACHE_KV.delete(KV_CAST_RSS_KEY);
+  } catch {
+    // Non-fatal cache invalidation error
+  }
+}
+
+/**
+ * Syncs authenticated Auth0 user profile into DB_MASTER.users and appends a structured
+ * audit log entry to DB_MASTER.audit_logs. Non-blocking so transient master errors never
+ * break primary service operations.
+ */
+async function syncMasterUserAndAudit(
+  env: Env,
+  user: VerifiedAuth0Profile,
+  service: 'master' | ServiceType,
+  action: string,
+  targetId: string,
+  detail: Record<string, unknown> = {}
+): Promise<void> {
+  if (!env.DB_MASTER) return;
+  try {
+    await env.DB_MASTER.prepare(
+      `INSERT INTO users (auth0_sub, email, display_name, avatar_url, last_seen_at)
+       VALUES (?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(auth0_sub) DO UPDATE SET
+         email = excluded.email,
+         display_name = excluded.display_name,
+         avatar_url = COALESCE(excluded.avatar_url, users.avatar_url),
+         last_seen_at = datetime('now')`
+    )
+      .bind(user.sub, user.email || `${user.sub}@users.vz.gay`, user.name, user.picture || null)
+      .run();
+
+    await env.DB_MASTER.prepare(
+      `INSERT INTO audit_logs (id, actor_sub, actor_email, service, action, target_id, detail_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        createId('aud'),
+        user.sub,
+        user.email,
+        service,
+        action,
+        targetId,
+        JSON.stringify(detail).slice(0, 1000)
+      )
+      .run();
+  } catch {
+    // Non-fatal if DB_MASTER schema has not been migrated yet
+  }
 }
 
 function escapeXml(str: string): string {
@@ -77,12 +248,28 @@ function resolveR2BaseUrl(env: Env): string {
 
 async function verifyAuth0Bearer(
   request: Request,
-  domain: string
-): Promise<{ sub: string; email: string; name: string } | null> {
+  domain: string,
+  cacheKv?: KVNamespaceBinding
+): Promise<VerifiedAuth0Profile | null> {
   const header = request.headers.get('Authorization') || '';
   if (!header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
-  if (!token) return null;
+  if (!token || token.length < 16) return null;
+
+  let kvKey: string | null = null;
+  if (cacheKv) {
+    try {
+      const tokenHash = await sha256Hex(token);
+      kvKey = `rtc:auth0:${tokenHash}`;
+      const cached = (await cacheKv.get(kvKey, 'json')) as VerifiedAuth0Profile | null;
+      if (cached && cached.sub) {
+        return cached;
+      }
+    } catch {
+      // Fall through to live /userinfo check
+    }
+  }
+
   try {
     const res = await fetch(`https://${domain}/userinfo`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -93,16 +280,113 @@ async function verifyAuth0Bearer(
       email?: string;
       name?: string;
       nickname?: string;
+      picture?: string;
     };
     if (!data.sub) return null;
-    return {
+    const profile: VerifiedAuth0Profile = {
       sub: data.sub,
       email: (data.email || '').toLowerCase(),
       name: data.name || data.nickname || data.email || 'Pengguna vz.gay',
+      picture: typeof data.picture === 'string' ? data.picture : undefined,
     };
+
+    if (cacheKv && kvKey) {
+      try {
+        await cacheKv.put(kvKey, JSON.stringify(profile), {
+          expirationTtl: KV_AUTH0_TTL_SEC,
+        });
+      } catch {
+        // Non-fatal cache write failure
+      }
+    }
+
+    return profile;
   } catch {
     return null;
   }
+}
+
+async function checkPinRateLimit(
+  cacheKv: KVNamespaceBinding | undefined,
+  clientIp: string,
+  service: ServiceType,
+  slug: string
+): Promise<{ blocked: boolean; retryAfterSec: number; currentCount: number; resetAt: number }> {
+  const now = Date.now();
+  if (!cacheKv) {
+    return { blocked: false, retryAfterSec: 0, currentCount: 0, resetAt: now + KV_PIN_RL_TTL_SEC * 1000 };
+  }
+  try {
+    const key = buildPinRateLimitKvKey(clientIp, service, slug);
+    const existing = (await cacheKv.get(key, 'json')) as PinRateLimitRecord | null;
+    if (!existing || now >= existing.resetAt) {
+      return { blocked: false, retryAfterSec: 0, currentCount: 0, resetAt: now + KV_PIN_RL_TTL_SEC * 1000 };
+    }
+    if (existing.count >= PIN_RATE_LIMIT_MAX_ATTEMPTS) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      return { blocked: true, retryAfterSec, currentCount: existing.count, resetAt: existing.resetAt };
+    }
+    return { blocked: false, retryAfterSec: 0, currentCount: existing.count, resetAt: existing.resetAt };
+  } catch {
+    return { blocked: false, retryAfterSec: 0, currentCount: 0, resetAt: now + KV_PIN_RL_TTL_SEC * 1000 };
+  }
+}
+
+async function recordFailedPinAttempt(
+  cacheKv: KVNamespaceBinding | undefined,
+  clientIp: string,
+  service: ServiceType,
+  slug: string,
+  currentCount: number,
+  resetAt: number
+): Promise<void> {
+  if (!cacheKv) return;
+  try {
+    const key = buildPinRateLimitKvKey(clientIp, service, slug);
+    const remainingSec = Math.max(60, Math.ceil((resetAt - Date.now()) / 1000));
+    await cacheKv.put(
+      key,
+      JSON.stringify({ count: currentCount + 1, resetAt } satisfies PinRateLimitRecord),
+      { expirationTtl: remainingSec }
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function clearPinRateLimit(
+  cacheKv: KVNamespaceBinding | undefined,
+  clientIp: string,
+  service: ServiceType,
+  slug: string
+): Promise<void> {
+  if (!cacheKv) return;
+  try {
+    await cacheKv.delete(buildPinRateLimitKvKey(clientIp, service, slug));
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function findLinkByIdAcrossDbs(
+  env: Env,
+  id: string
+): Promise<{ service: ServiceType; table: string; db: D1DatabaseBinding; row: WorkerLinkDbRow } | null> {
+  const candidates: Array<{ service: ServiceType; table: string; db: D1DatabaseBinding | undefined }> = [
+    { service: 'room', table: 'room_links', db: env.DB_ROOM },
+    { service: 'talk', table: 'talk_links', db: env.DB_TALK },
+    { service: 'cast', table: 'cast_links', db: env.DB_CAST },
+  ];
+
+  const results = await Promise.all(
+    candidates.map(async (c) => {
+      if (!c.db) return null;
+      const row = await c.db.prepare(`SELECT * FROM ${c.table} WHERE id = ? LIMIT 1`).bind(id).first<WorkerLinkDbRow>();
+      return row ? { service: c.service, table: c.table, db: c.db, row } : null;
+    })
+  );
+
+  return results.find((item) => item !== null) ?? null;
 }
 
 export default {
@@ -125,7 +409,7 @@ export default {
     }
 
     // 2. Runtime Public Config (reads global overrides from DB_MASTER if available)
-    if (url.pathname === '/api/config') {
+    if (url.pathname === '/api/config' && request.method === 'GET') {
       let maintenanceMode = false;
       if (env.DB_MASTER) {
         try {
@@ -149,64 +433,945 @@ export default {
       });
     }
 
-    // 3. Managed Links — Parallel Cross-Service Aggregation across DB_TALK, DB_ROOM, DB_CAST
-    if (url.pathname === '/api/links/mine' && request.method === 'GET') {
-      const user = await verifyAuth0Bearer(request, auth0Domain);
-      if (!user) return Response.json({ error: 'Unauthorized' }, { status: 401 });
-
-      const queryServiceLinks = async (
-        db: D1DatabaseBinding | undefined,
-        service: 'talk' | 'room' | 'cast',
-        table: string,
-        hasPinCol: boolean,
-        hasWaitingCol: boolean
-      ) => {
-        if (!db) return [] as Array<Record<string, unknown>>;
-        const pinExpr = hasPinCol ? 'CASE WHEN pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin' : '0 AS has_pin';
-        const waitExpr = hasWaitingCol ? 'waiting_room_enabled' : '0 AS waiting_room_enabled';
+    // 3. Managed Links — Public Directory (Strictly visibility = 'public' AND is_active = 1)
+    if (url.pathname === '/api/links/public' && request.method === 'GET') {
+      const serviceParam = url.searchParams.get('service');
+      const queryPublic = async (db: D1DatabaseBinding | undefined, service: 'room' | 'cast', table: string) => {
+        if (!db) return [] as LinkPublicDescriptor[];
         const { results } = await db
           .prepare(
-            `SELECT id, '${service}' AS service, slug, title, description, visibility, access_mode,
-                    ${pinExpr}, ${waitExpr}, allowed_emails_json, owner_sub, owner_name, owner_email,
-                    is_active, expires_at, created_at, visit_count
-             FROM ${table}
+            `SELECT * FROM ${table}
+             WHERE visibility = 'public' AND is_active = 1
+             ORDER BY created_at DESC
+             LIMIT 50`
+          )
+          .all<WorkerLinkDbRow>();
+        return results
+          .map((row) => mapDbRowToSafeDescriptor(service, row))
+          .filter((desc) => !desc.isExpired);
+      };
+
+      if (serviceParam === 'talk') {
+        return Response.json({ links: [] });
+      }
+      if (serviceParam === 'room') {
+        return Response.json({ links: await queryPublic(env.DB_ROOM, 'room', 'room_links') });
+      }
+      if (serviceParam === 'cast') {
+        return Response.json({ links: await queryPublic(env.DB_CAST, 'cast', 'cast_links') });
+      }
+
+      const [roomLinks, castLinks] = await Promise.all([
+        queryPublic(env.DB_ROOM, 'room', 'room_links'),
+        queryPublic(env.DB_CAST, 'cast', 'cast_links'),
+      ]);
+      return Response.json({ links: [...roomLinks, ...castLinks] });
+    }
+
+    // 4. Managed Links — Authenticated Owner Listing (3-DB Parallel Merge -> camelCase ManagedLink[])
+    if (url.pathname === '/api/links/mine' && request.method === 'GET') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Silakan masuk dengan akun vz.gay (Auth0 SSO) untuk mengelola tautan.' },
+          { status: 401 }
+        );
+      }
+
+      const queryOwned = async (db: D1DatabaseBinding | undefined, service: ServiceType, table: string) => {
+        if (!db) return [] as ManagedLink[];
+        const { results } = await db
+          .prepare(
+            `SELECT * FROM ${table}
              WHERE owner_sub = ? OR owner_email = ?
              ORDER BY created_at DESC`
           )
           .bind(user.sub, user.email)
-          .all();
-        return results;
+          .all<WorkerLinkDbRow>();
+        return results.map((row) => mapDbRowToManagedLink(service, row));
       };
 
-      const [talkRows, roomRows, castRows] = await Promise.all([
-        queryServiceLinks(env.DB_TALK, 'talk', 'talk_links', false, false),
-        queryServiceLinks(env.DB_ROOM, 'room', 'room_links', true, true),
-        queryServiceLinks(env.DB_CAST, 'cast', 'cast_links', true, false),
+      const [talkLinks, roomLinks, castLinks] = await Promise.all([
+        queryOwned(env.DB_TALK, 'talk', 'talk_links'),
+        queryOwned(env.DB_ROOM, 'room', 'room_links'),
+        queryOwned(env.DB_CAST, 'cast', 'cast_links'),
       ]);
 
-      const merged = [...talkRows, ...roomRows, ...castRows].sort((a, b) =>
-        String(b.created_at || '').localeCompare(String(a.created_at || ''))
+      const merged = [...talkLinks, ...roomLinks, ...castLinks].sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
       );
       return Response.json({ links: merged });
     }
 
-    // 4. Managed Links — Service-Scoped Resolver (Direct 1-DB Lookup)
-    const resolveMatch = url.pathname.match(/^\/api\/links\/resolve\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
-    if (resolveMatch && request.method === 'GET') {
-      const [, service, slug] = resolveMatch;
-      const db = service === 'talk' ? env.DB_TALK : service === 'room' ? env.DB_ROOM : env.DB_CAST;
-      const table = service === 'talk' ? 'talk_links' : service === 'room' ? 'room_links' : 'cast_links';
-      if (db) {
-        const row = await db.prepare(`SELECT * FROM ${table} WHERE slug = ? LIMIT 1`).bind(slug).first();
-        if (row) {
-          return Response.json({ found: true, service, row });
-        }
+    // 5. Managed Links — Create New Link (Auth0 SSO -> Dedicated Service D1 + KV Purge + DB_MASTER Audit)
+    if (url.pathname === '/api/links' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk membuat tautan baru.' }, { status: 401 });
       }
-      return Response.json({ found: false, service, slug });
+
+      const body = (await request.json().catch(() => ({}))) as {
+        service?: ServiceType;
+        slug?: string;
+        title?: string;
+        description?: string;
+        visibility?: LinkVisibility;
+        pin?: string;
+        waitingRoomEnabled?: boolean;
+        allowedEmails?: string | string[];
+        expiresAt?: string | null;
+      };
+
+      const service: ServiceType =
+        body.service === 'talk' || body.service === 'room' || body.service === 'cast'
+          ? body.service
+          : 'room';
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+      if (title.length < 3) {
+        return Response.json({ error: 'Judul tautan minimal 3 karakter.' }, { status: 400 });
+      }
+
+      const rawSlug = typeof body.slug === 'string' && body.slug.trim() ? body.slug : title;
+      const slug = normalizeWorkerSlug(rawSlug);
+      if (slug.length < 3) {
+        return Response.json({ error: 'Slug tautan minimal 3 karakter huruf/angka.' }, { status: 400 });
+      }
+
+      const { db, table } = getServiceDb(env, service);
+      if (!db) {
+        return Response.json({ error: 'Database layanan belum terhubung.' }, { status: 503 });
+      }
+
+      const existing = await db.prepare(`SELECT id FROM ${table} WHERE slug = ? LIMIT 1`).bind(slug).first();
+      if (existing) {
+        return Response.json({ error: `Slug "${slug}" sudah dipakai pada layanan ini.` }, { status: 409 });
+      }
+
+      let visibility: LinkVisibility =
+        body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private'
+          ? body.visibility
+          : 'unlisted';
+      if (service === 'talk' && visibility === 'public') {
+        visibility = 'unlisted';
+      }
+
+      const rawPin = typeof body.pin === 'string' ? body.pin.trim() : '';
+      if (service !== 'talk' && visibility === 'private' && rawPin && (rawPin.length < 4 || rawPin.length > 16)) {
+        return Response.json({ error: 'PIN harus terdiri dari 4 hingga 16 karakter.' }, { status: 400 });
+      }
+
+      const allowedEmails = visibility === 'private' ? parseAllowedEmailsInput(body.allowedEmails) : [];
+      const hasPin = Boolean(service !== 'talk' && visibility === 'private' && rawPin);
+      const pinHash = hasPin ? hashPinScrypt(rawPin) : null;
+      const waitingRoomEnabled = Boolean(service === 'room' && visibility === 'private' && body.waitingRoomEnabled);
+      const accessMode = resolveAccessMode(visibility, hasPin, waitingRoomEnabled, allowedEmails);
+      const description = typeof body.description === 'string' ? body.description.trim().slice(0, 280) : '';
+      const expiresAt = typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt.trim() : null;
+      const id = createId('lnk');
+      const createdAt = new Date().toISOString();
+
+      if (service === 'talk') {
+        await db
+          .prepare(
+            `INSERT INTO talk_links
+              (id, slug, title, description, visibility, access_mode, allowed_emails_json,
+               owner_sub, owner_name, owner_email, is_active, expires_at, visit_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?)`
+          )
+          .bind(
+            id,
+            slug,
+            title,
+            description,
+            visibility,
+            accessMode === 'pin' || accessMode === 'waiting_room' ? 'sso_only' : accessMode,
+            JSON.stringify(allowedEmails),
+            user.sub,
+            user.name,
+            user.email,
+            expiresAt,
+            createdAt
+          )
+          .run();
+      } else if (service === 'room') {
+        await db
+          .prepare(
+            `INSERT INTO room_links
+              (id, slug, title, description, visibility, access_mode, pin_hash, waiting_room_enabled,
+               allowed_emails_json, owner_sub, owner_name, owner_email, is_active, expires_at, visit_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?)`
+          )
+          .bind(
+            id,
+            slug,
+            title,
+            description,
+            visibility,
+            accessMode,
+            pinHash,
+            waitingRoomEnabled ? 1 : 0,
+            JSON.stringify(allowedEmails),
+            user.sub,
+            user.name,
+            user.email,
+            expiresAt,
+            createdAt
+          )
+          .run();
+      } else {
+        await db
+          .prepare(
+            `INSERT INTO cast_links
+              (id, slug, title, description, visibility, access_mode, pin_hash,
+               allowed_emails_json, owner_sub, owner_name, owner_email, is_active, expires_at, visit_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?)`
+          )
+          .bind(
+            id,
+            slug,
+            title,
+            description,
+            visibility,
+            accessMode === 'waiting_room' ? 'sso_only' : accessMode,
+            pinHash,
+            JSON.stringify(allowedEmails),
+            user.sub,
+            user.name,
+            user.email,
+            expiresAt,
+            createdAt
+          )
+          .run();
+      }
+
+      await Promise.all([
+        purgeLinkDescriptorCache(env, service, slug),
+        syncMasterUserAndAudit(env, user, service, 'link.create', id, { slug, visibility, accessMode }),
+      ]);
+
+      const inserted = await db
+        .prepare(`SELECT * FROM ${table} WHERE id = ? LIMIT 1`)
+        .bind(id)
+        .first<WorkerLinkDbRow>();
+      return Response.json(
+        { link: inserted ? mapDbRowToManagedLink(service, inserted) : null },
+        { status: 201 }
+      );
     }
 
-    // 5. VZ Cast Public RSS 2.0 Feed (Queries DB_CAST public episodes -> R2 Custom Domain CDN)
-    if (url.pathname === '/api/cast/rss.xml' && env.DB_CAST) {
+    // 6. Managed Links — Update or Delete by ID (Auth0 SSO + Strict Ownership Check + KV Purge + DB_MASTER Audit)
+    const linkIdMatch = url.pathname.match(/^\/api\/links\/([a-zA-Z0-9_-]{3,80})$/);
+    if (linkIdMatch && (request.method === 'PATCH' || request.method === 'DELETE')) {
+      const linkId = linkIdMatch[1];
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          {
+            error:
+              request.method === 'DELETE'
+                ? 'Wajib login Auth0 SSO untuk menghapus tautan.'
+                : 'Wajib login Auth0 SSO untuk mengubah tautan.',
+          },
+          { status: 401 }
+        );
+      }
+
+      const found = await findLinkByIdAcrossDbs(env, linkId);
+      if (!found) {
+        return Response.json({ error: 'Tautan tidak ditemukan.' }, { status: 404 });
+      }
+      if (found.row.owner_sub !== user.sub && found.row.owner_email.toLowerCase() !== user.email) {
+        return Response.json({ error: 'Anda tidak memiliki izin mengubah tautan ini.' }, { status: 403 });
+      }
+
+      if (request.method === 'DELETE') {
+        await found.db.prepare(`DELETE FROM ${found.table} WHERE id = ?`).bind(linkId).run();
+        await Promise.all([
+          purgeLinkDescriptorCache(env, found.service, found.row.slug),
+          syncMasterUserAndAudit(env, user, found.service, 'link.delete', linkId, { slug: found.row.slug }),
+        ]);
+        return Response.json({ deleted: true, id: linkId });
+      }
+
+      // PATCH
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: string;
+        description?: string;
+        visibility?: LinkVisibility;
+        pin?: string;
+        clearPin?: boolean;
+        waitingRoomEnabled?: boolean;
+        allowedEmails?: string | string[];
+        isActive?: boolean;
+        expiresAt?: string | null;
+      };
+
+      const nextTitle =
+        typeof body.title === 'string' && body.title.trim().length >= 3
+          ? body.title.trim().slice(0, 120)
+          : found.row.title;
+      const nextDescription =
+        typeof body.description === 'string'
+          ? body.description.trim().slice(0, 280)
+          : found.row.description || '';
+      const nextIsActive = typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : found.row.is_active;
+
+      let nextVisibility: LinkVisibility =
+        body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private'
+          ? body.visibility
+          : found.row.visibility;
+      if (found.service === 'talk' && nextVisibility === 'public') {
+        nextVisibility = 'unlisted';
+      }
+
+      let nextPinHash: string | null = found.row.pin_hash ?? null;
+      if (body.clearPin || found.service === 'talk') {
+        nextPinHash = null;
+      } else if (typeof body.pin === 'string' && body.pin.trim()) {
+        const cleanPin = body.pin.trim();
+        if (cleanPin.length < 4 || cleanPin.length > 16) {
+          return Response.json({ error: 'PIN harus 4–16 karakter.' }, { status: 400 });
+        }
+        nextPinHash = hashPinScrypt(cleanPin);
+      }
+
+      let nextWaiting =
+        found.service === 'room'
+          ? typeof body.waitingRoomEnabled === 'boolean'
+            ? body.waitingRoomEnabled
+            : Boolean(found.row.waiting_room_enabled)
+          : false;
+
+      let nextAllowedEmails =
+        body.allowedEmails !== undefined
+          ? parseAllowedEmailsInput(body.allowedEmails)
+          : parseAllowedEmailsJson(found.row.allowed_emails_json);
+
+      const nextExpiresAt =
+        body.expiresAt !== undefined
+          ? body.expiresAt && body.expiresAt.trim()
+            ? body.expiresAt.trim()
+            : null
+          : found.row.expires_at ?? null;
+
+      if (nextVisibility !== 'private') {
+        nextPinHash = null;
+        nextWaiting = false;
+        nextAllowedEmails = [];
+      }
+
+      const nextAccessMode = resolveAccessMode(
+        nextVisibility,
+        Boolean(nextPinHash),
+        nextWaiting,
+        nextAllowedEmails
+      );
+
+      if (found.service === 'talk') {
+        await found.db
+          .prepare(
+            `UPDATE talk_links
+             SET title = ?, description = ?, visibility = ?, access_mode = ?,
+                 allowed_emails_json = ?, is_active = ?, expires_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            nextTitle,
+            nextDescription,
+            nextVisibility,
+            nextAccessMode === 'pin' || nextAccessMode === 'waiting_room' ? 'sso_only' : nextAccessMode,
+            JSON.stringify(nextAllowedEmails),
+            nextIsActive,
+            nextExpiresAt,
+            linkId
+          )
+          .run();
+      } else if (found.service === 'room') {
+        await found.db
+          .prepare(
+            `UPDATE room_links
+             SET title = ?, description = ?, visibility = ?, access_mode = ?,
+                 pin_hash = ?, waiting_room_enabled = ?, allowed_emails_json = ?,
+                 is_active = ?, expires_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            nextTitle,
+            nextDescription,
+            nextVisibility,
+            nextAccessMode,
+            nextPinHash,
+            nextWaiting ? 1 : 0,
+            JSON.stringify(nextAllowedEmails),
+            nextIsActive,
+            nextExpiresAt,
+            linkId
+          )
+          .run();
+      } else {
+        await found.db
+          .prepare(
+            `UPDATE cast_links
+             SET title = ?, description = ?, visibility = ?, access_mode = ?,
+                 pin_hash = ?, allowed_emails_json = ?, is_active = ?, expires_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            nextTitle,
+            nextDescription,
+            nextVisibility,
+            nextAccessMode === 'waiting_room' ? 'sso_only' : nextAccessMode,
+            nextPinHash,
+            JSON.stringify(nextAllowedEmails),
+            nextIsActive,
+            nextExpiresAt,
+            linkId
+          )
+          .run();
+      }
+
+      await Promise.all([
+        purgeLinkDescriptorCache(env, found.service, found.row.slug),
+        syncMasterUserAndAudit(env, user, found.service, 'link.update', linkId, {
+          slug: found.row.slug,
+          visibility: nextVisibility,
+          accessMode: nextAccessMode,
+          isActive: nextIsActive === 1,
+        }),
+      ]);
+
+      const updated = await found.db
+        .prepare(`SELECT * FROM ${found.table} WHERE id = ? LIMIT 1`)
+        .bind(linkId)
+        .first<WorkerLinkDbRow>();
+      return Response.json({ link: updated ? mapDbRowToManagedLink(found.service, updated) : null });
+    }
+
+    // 7. Managed Links — Service-Scoped Resolver (RTC_LINKS_KV Edge Fast Path -> D1 Fallback -> Ad-hoc Descriptor)
+    const resolveMatch = url.pathname.match(/^\/api\/links\/resolve\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
+    if (resolveMatch && request.method === 'GET') {
+      const service = resolveMatch[1] as ServiceType;
+      const slug = normalizeWorkerSlug(resolveMatch[2]);
+      const kvKey = buildLinkKvKey(service, slug);
+
+      if (env.RTC_LINKS_KV) {
+        try {
+          const cached = (await env.RTC_LINKS_KV.get(kvKey, 'json')) as LinkPublicDescriptor | null;
+          if (cached && cached.slug) {
+            return Response.json(
+              { found: true, descriptor: cached },
+              { headers: { 'X-Cache': 'HIT' } }
+            );
+          }
+        } catch {
+          // Fall back to D1
+        }
+      }
+
+      const { db, table } = getServiceDb(env, service);
+      if (db) {
+        const row = await db
+          .prepare(`SELECT * FROM ${table} WHERE slug = ? LIMIT 1`)
+          .bind(slug)
+          .first<WorkerLinkDbRow>();
+        if (row) {
+          const descriptor = mapDbRowToSafeDescriptor(service, row);
+          if (env.RTC_LINKS_KV) {
+            try {
+              await env.RTC_LINKS_KV.put(kvKey, JSON.stringify(descriptor), {
+                expirationTtl: KV_LINK_TTL_SEC,
+              });
+            } catch {
+              // Non-fatal KV put error
+            }
+          }
+          return Response.json(
+            { found: true, descriptor },
+            { headers: { 'X-Cache': 'MISS' } }
+          );
+        }
+      }
+
+      return Response.json(
+        { found: false, descriptor: buildAdHocDescriptor(service, slug) },
+        { headers: { 'X-Cache': 'MISS' } }
+      );
+    }
+
+    // 8. Managed Links — Authoritative Verification (D1 + RTC_CACHE_KV PIN Rate Limiting)
+    const verifyMatch = url.pathname.match(/^\/api\/links\/verify\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
+    if (verifyMatch && request.method === 'POST') {
+      const service = verifyMatch[1] as ServiceType;
+      const slug = normalizeWorkerSlug(verifyMatch[2]);
+      const body = (await request.json().catch(() => ({}))) as {
+        pin?: string;
+        guestNickname?: string;
+      };
+      const verifiedUser = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const { db, table } = getServiceDb(env, service);
+
+      const row = db
+        ? await db.prepare(`SELECT * FROM ${table} WHERE slug = ? LIMIT 1`).bind(slug).first<WorkerLinkDbRow>()
+        : null;
+
+      if (!row) {
+        if (service === 'talk' && !verifiedUser) {
+          return Response.json(
+            {
+              decision: {
+                status: 'require_auth',
+                allowed: false,
+                reason: 'VZ Talk mewajibkan login akun vz.gay (Auth0 SSO) untuk panggilan 1:1.',
+              },
+            },
+            { status: 401 }
+          );
+        }
+        const nick = typeof body.guestNickname === 'string' ? body.guestNickname.trim() : '';
+        if (service === 'room' && !verifiedUser && nick.length < 2) {
+          return Response.json(
+            {
+              decision: {
+                status: 'require_nickname',
+                allowed: false,
+                reason: 'Masukkan nama panggilan minimal 2 karakter untuk bergabung sebagai tamu.',
+              },
+            },
+            { status: 403 }
+          );
+        }
+        return Response.json({
+          decision: { status: 'allowed', allowed: true, reason: 'Sesi instan siap dibuka.' },
+          descriptor: buildAdHocDescriptor(service, slug),
+          isHost: false,
+        });
+      }
+
+      const descriptor = mapDbRowToSafeDescriptor(service, row);
+      const isHost = Boolean(
+        verifiedUser &&
+          (verifiedUser.sub === row.owner_sub || verifiedUser.email === row.owner_email.toLowerCase())
+      );
+
+      if (!descriptor.isActive || descriptor.isExpired) {
+        return Response.json(
+          {
+            decision: {
+              status: descriptor.isExpired ? 'expired' : 'disabled',
+              allowed: false,
+              reason: descriptor.isExpired
+                ? 'Masa berlaku tautan ini telah berakhir.'
+                : 'Tautan ini sedang dinonaktifkan oleh pemiliknya.',
+            },
+            descriptor,
+            isHost,
+          },
+          { status: 403 }
+        );
+      }
+
+      if (descriptor.requiresAuth && !verifiedUser) {
+        return Response.json(
+          {
+            decision: {
+              status: 'require_auth',
+              allowed: false,
+              reason: 'Silakan masuk menggunakan akun vz.gay (Auth0 SSO) terlebih dahulu.',
+            },
+            descriptor,
+            isHost: false,
+          },
+          { status: 401 }
+        );
+      }
+
+      if (descriptor.allowlistEnabled) {
+        const allowlist = parseAllowedEmailsJson(row.allowed_emails_json);
+        const userEmail = verifiedUser?.email.toLowerCase() || '';
+        if (!isHost && !allowlist.includes(userEmail)) {
+          return Response.json(
+            {
+              decision: {
+                status: 'forbidden_allowlist',
+                allowed: false,
+                reason: 'Alamat email akun Anda tidak terdaftar pada daftar undangan ruang ini.',
+              },
+              descriptor,
+              isHost: false,
+            },
+            { status: 403 }
+          );
+        }
+      }
+
+      if (descriptor.hasPin && !isHost) {
+        const clientIp = getClientIp(request);
+        const rl = await checkPinRateLimit(env.RTC_CACHE_KV, clientIp, service, slug);
+        if (rl.blocked) {
+          return Response.json(
+            {
+              decision: {
+                status: 'rate_limited',
+                allowed: false,
+                reason: `Terlalu banyak percobaan PIN salah. Silakan tunggu ${rl.retryAfterSec} detik sebelum mencoba lagi.`,
+              },
+              descriptor,
+              isHost: false,
+            },
+            {
+              status: 429,
+              headers: { 'Retry-After': String(rl.retryAfterSec) },
+            }
+          );
+        }
+
+        const submittedPin = typeof body.pin === 'string' ? body.pin.trim() : '';
+        if (!submittedPin) {
+          return Response.json(
+            {
+              decision: {
+                status: 'require_pin',
+                allowed: false,
+                reason: 'Masukkan kode PIN akses yang diberikan oleh penyelenggara.',
+              },
+              descriptor,
+              isHost: false,
+            },
+            { status: 403 }
+          );
+        }
+
+        const pinOk = verifyPinScrypt(submittedPin, row.pin_hash);
+        if (!pinOk) {
+          await recordFailedPinAttempt(env.RTC_CACHE_KV, clientIp, service, slug, rl.currentCount, rl.resetAt);
+          return Response.json(
+            {
+              decision: {
+                status: 'invalid_pin',
+                allowed: false,
+                reason: 'Kode PIN yang dimasukkan tidak sesuai. Periksa kembali kode dari penyelenggara.',
+              },
+              descriptor,
+              isHost: false,
+            },
+            { status: 403 }
+          );
+        }
+
+        await clearPinRateLimit(env.RTC_CACHE_KV, clientIp, service, slug);
+      }
+
+      if (descriptor.waitingRoomEnabled && !isHost) {
+        return Response.json({
+          decision: {
+            status: 'waiting_room',
+            allowed: false,
+            reason: 'Anda masuk ke Ruang Tunggu. Menunggu persetujuan Host.',
+          },
+          descriptor,
+          isHost: false,
+        });
+      }
+
+      if (db) {
+        try {
+          await db.prepare(`UPDATE ${table} SET visit_count = visit_count + 1 WHERE id = ?`).bind(row.id).run();
+        } catch {
+          // Non-fatal counter update
+        }
+      }
+
+      return Response.json({
+        decision: { status: 'allowed', allowed: true, reason: 'Akses disetujui.' },
+        descriptor,
+        isHost,
+      });
+    }
+
+    // 9. VZ Cast — Public Episodes Directory & Authenticated Episode Publishing (DB_CAST)
+    if (url.pathname === '/api/cast/episodes' && request.method === 'GET') {
+      if (!env.DB_CAST) return Response.json({ episodes: [] });
+      const r2Base = resolveR2BaseUrl(env);
+      const { results } = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_episodes
+         WHERE visibility = 'public'
+         ORDER BY published_at DESC
+         LIMIT 100`
+      ).all<WorkerCastEpisodeRow>();
+      return Response.json({
+        episodes: results.map((row, idx) => mapDbRowToCastEpisode(row, r2Base, idx)),
+      });
+    }
+
+    if (url.pathname === '/api/cast/episodes' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat menerbitkan episode podcast.' },
+          { status: 401 }
+        );
+      }
+      if (!env.DB_CAST) {
+        return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: string;
+        showName?: string;
+        description?: string;
+        category?: string;
+        durationSec?: number;
+        format?: string;
+        fileSizeMb?: number;
+        visibility?: LinkVisibility;
+      };
+
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
+      if (title.length < 3) {
+        return Response.json({ error: 'Judul episode minimal 3 karakter.' }, { status: 400 });
+      }
+
+      const baseSlug = normalizeWorkerSlug(title) || `episode-${Date.now().toString(36)}`;
+      const existingEp = await env.DB_CAST.prepare(`SELECT episode_id FROM cast_episodes WHERE slug = ? LIMIT 1`)
+        .bind(baseSlug)
+        .first();
+      const slug = existingEp ? `${baseSlug}-${randomBytes(2).toString('hex')}` : baseSlug;
+
+      const format: 'OPUS' | 'M4A' | 'MP3' =
+        body.format === 'M4A' || body.format === 'MP3' || body.format === 'OPUS' ? body.format : 'OPUS';
+      const visibility: LinkVisibility =
+        body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private'
+          ? body.visibility
+          : 'public';
+
+      const showName =
+        typeof body.showName === 'string' && body.showName.trim()
+          ? body.showName.trim().slice(0, 100)
+          : 'Studio VZ Cast';
+      const description =
+        typeof body.description === 'string' && body.description.trim()
+          ? body.description.trim().slice(0, 500)
+          : 'Episode audio yang diterbitkan melalui VZ Cast.';
+      const category =
+        typeof body.category === 'string' && body.category.trim()
+          ? body.category.trim().slice(0, 60)
+          : 'Produk & Desain';
+      const durationSec = Number.isFinite(Number(body.durationSec))
+        ? Math.max(60, Math.round(Number(body.durationSec)))
+        : 1200;
+      const fileSizeMb = Number.isFinite(Number(body.fileSizeMb)) ? Math.max(1, Number(body.fileSizeMb)) : 14.5;
+      const fileSizeBytes = Math.round(fileSizeMb * 1024 * 1024);
+      const r2ObjectKey = `cast/episodes/${slug}.${format.toLowerCase()}`;
+      const episodeId = createId('ep');
+      const publishedAt = new Date().toISOString();
+
+      await env.DB_CAST.prepare(
+        `INSERT INTO cast_episodes
+          (episode_id, slug, show_name, title, host_name, owner_sub, description, category,
+           visibility, r2_object_key, cover_object_key, audio_format, file_size_bytes,
+           duration_sec, play_count, published_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?)`
+      )
+        .bind(
+          episodeId,
+          slug,
+          showName,
+          title,
+          user.name,
+          user.sub,
+          description,
+          category,
+          visibility,
+          r2ObjectKey,
+          format,
+          fileSizeBytes,
+          durationSec,
+          publishedAt
+        )
+        .run();
+
+      // Register companion entry in cast_links so owner can manage visibility/access from Dashboard
+      await env.DB_CAST.prepare(
+        `INSERT OR IGNORE INTO cast_links
+          (id, slug, title, description, visibility, access_mode, pin_hash, allowed_emails_json,
+           owner_sub, owner_name, owner_email, is_active, expires_at, visit_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 1, NULL, 0, ?)`
+      )
+        .bind(
+          `lnk-${episodeId}`,
+          slug,
+          title,
+          description.slice(0, 280),
+          visibility,
+          visibility === 'private' ? 'sso_only' : 'open',
+          user.sub,
+          user.name,
+          user.email,
+          publishedAt
+        )
+        .run();
+
+      await Promise.all([
+        visibility === 'public' ? purgeCastRssCache(env) : Promise.resolve(),
+        purgeLinkDescriptorCache(env, 'cast', slug),
+        syncMasterUserAndAudit(env, user, 'cast', 'episode.publish', episodeId, { slug, visibility, format }),
+      ]);
+
+      const inserted = await env.DB_CAST.prepare(`SELECT * FROM cast_episodes WHERE episode_id = ? LIMIT 1`)
+        .bind(episodeId)
+        .first<WorkerCastEpisodeRow>();
+      return Response.json(
+        { episode: inserted ? mapDbRowToCastEpisode(inserted, resolveR2BaseUrl(env), 0) : null },
+        { status: 201 }
+      );
+    }
+
+    // 10. VZ Cast — Increment Episode Play Count
+    const epPlayMatch = url.pathname.match(/^\/api\/cast\/episodes\/([a-zA-Z0-9_-]{2,80})\/play$/);
+    if (epPlayMatch && request.method === 'POST') {
+      const epId = epPlayMatch[1];
+      if (!env.DB_CAST) return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+
+      await env.DB_CAST.prepare(
+        `UPDATE cast_episodes SET play_count = play_count + 1 WHERE episode_id = ? OR slug = ?`
+      )
+        .bind(epId, epId)
+        .run();
+
+      const row = await env.DB_CAST.prepare(
+        `SELECT episode_id, play_count FROM cast_episodes WHERE episode_id = ? OR slug = ? LIMIT 1`
+      )
+        .bind(epId, epId)
+        .first<{ episode_id: string; play_count: number }>();
+
+      if (!row) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
+      return Response.json({ id: row.episode_id, plays: row.play_count });
+    }
+
+    // 11. VZ Cast — Direct Episode Lookup by Slug or ID (Supports Unlisted Direct Links)
+    const epSlugMatch = url.pathname.match(/^\/api\/cast\/episodes\/([a-zA-Z0-9_-]{2,80})$/);
+    if (epSlugMatch && request.method === 'GET') {
+      if (!env.DB_CAST) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
+      const rawKey = epSlugMatch[1];
+      const normalized = normalizeWorkerSlug(rawKey);
+      const row = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_episodes WHERE slug = ? OR episode_id = ? LIMIT 1`
+      )
+        .bind(normalized, rawKey)
+        .first<WorkerCastEpisodeRow>();
+      if (!row) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
+      return Response.json({ episode: mapDbRowToCastEpisode(row, resolveR2BaseUrl(env), 0) });
+    }
+
+    // 12. VZ Cast — Public Live Spaces & Authenticated Live Broadcast Start (DB_CAST)
+    if (url.pathname === '/api/cast/spaces' && request.method === 'GET') {
+      if (!env.DB_CAST) return Response.json({ spaces: [] });
+      const { results } = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_live_spaces
+         WHERE visibility = 'public' AND status = 'live'
+         ORDER BY started_at DESC
+         LIMIT 50`
+      ).all<WorkerCastSpaceRow>();
+      return Response.json({ spaces: results.map(mapDbRowToCastLiveSpace) });
+    }
+
+    if (url.pathname === '/api/cast/spaces' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat memulai siaran podcast live.' },
+          { status: 401 }
+        );
+      }
+      if (!env.DB_CAST) {
+        return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: string;
+        topic?: string;
+        isRecording?: boolean;
+        visibility?: LinkVisibility;
+      };
+
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+      if (title.length < 3) {
+        return Response.json({ error: 'Judul ruang siaran minimal 3 karakter.' }, { status: 400 });
+      }
+
+      const visibility: LinkVisibility =
+        body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private'
+          ? body.visibility
+          : 'public';
+      const topic =
+        typeof body.topic === 'string' && body.topic.trim()
+          ? body.topic.trim().slice(0, 140)
+          : 'Diskusi Terbuka · VZ Cast';
+      const baseSlug = normalizeWorkerSlug(title) || `siaran-${Date.now().toString(36)}`;
+      const existingSpace = await env.DB_CAST.prepare(
+        `SELECT space_id FROM cast_live_spaces WHERE slug = ? LIMIT 1`
+      )
+        .bind(baseSlug)
+        .first();
+      const slug = existingSpace ? `${baseSlug}-${randomBytes(2).toString('hex')}` : baseSlug;
+
+      const spaceId = createId('space');
+      const startedAt = new Date().toISOString();
+      const isRecording = Boolean(body.isRecording);
+
+      await env.DB_CAST.prepare(
+        `INSERT INTO cast_live_spaces
+          (space_id, slug, title, topic, host_name, owner_sub, visibility,
+           is_recording_r2, status, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)`
+      )
+        .bind(
+          spaceId,
+          slug,
+          title,
+          topic,
+          user.name,
+          user.sub,
+          visibility,
+          isRecording ? 1 : 0,
+          startedAt
+        )
+        .run();
+
+      await syncMasterUserAndAudit(env, user, 'cast', 'space.create', spaceId, {
+        slug,
+        visibility,
+        isRecording,
+      });
+
+      const inserted = await env.DB_CAST.prepare(`SELECT * FROM cast_live_spaces WHERE space_id = ? LIMIT 1`)
+        .bind(spaceId)
+        .first<WorkerCastSpaceRow>();
+      return Response.json(
+        { space: inserted ? mapDbRowToCastLiveSpace(inserted) : null },
+        { status: 201 }
+      );
+    }
+
+    // 13. VZ Cast Public RSS 2.0 Feed (RTC_CACHE_KV Edge Cache -> DB_CAST Fallback -> R2 Custom Domain CDN)
+    if (url.pathname === '/api/cast/rss.xml' && request.method === 'GET' && env.DB_CAST) {
+      if (env.RTC_CACHE_KV) {
+        try {
+          const cachedXml = (await env.RTC_CACHE_KV.get(KV_CAST_RSS_KEY, 'text')) as string | null;
+          if (cachedXml) {
+            return new Response(cachedXml, {
+              headers: {
+                'Content-Type': 'application/rss+xml; charset=utf-8',
+                'Cache-Control': 'public, max-age=120',
+                'X-Cache': 'HIT',
+              },
+            });
+          }
+        } catch {
+          // Fall through to DB_CAST query
+        }
+      }
+
       const r2Base = resolveR2BaseUrl(env);
       const { results } = await env.DB_CAST.prepare(
         `SELECT episode_id, slug, title, description, host_name, duration_sec,
@@ -261,12 +1426,27 @@ export default {
 ${itemsXml}
   </channel>
 </rss>`;
+
+      if (env.RTC_CACHE_KV) {
+        try {
+          await env.RTC_CACHE_KV.put(KV_CAST_RSS_KEY, xml, {
+            expirationTtl: KV_RSS_TTL_SEC,
+          });
+        } catch {
+          // Non-fatal cache write error
+        }
+      }
+
       return new Response(xml, {
-        headers: { 'Content-Type': 'application/rss+xml; charset=utf-8' },
+        headers: {
+          'Content-Type': 'application/rss+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=120',
+          'X-Cache': 'MISS',
+        },
       });
     }
 
-    // 6. Cloudflare Realtime TURN Ephemeral ICE Credentials
+    // 14. Cloudflare Realtime TURN Ephemeral ICE Credentials
     if (url.pathname === '/api/rtc/turn-credentials' && request.method === 'POST') {
       if (env.TURN_SERVICE_ID && env.TURN_SERVICE_TOKEN) {
         const cfRes = await fetch(
@@ -289,7 +1469,7 @@ ${itemsXml}
       });
     }
 
-    // 7. Cloudflare Realtime SFU Proxy (room.vz.gay & cast.vz.gay Live Spaces)
+    // 15. Cloudflare Realtime Serverless SFU Proxy (room.vz.gay & cast.vz.gay Live Spaces)
     if (url.pathname.startsWith('/api/rtc/sfu/') && env.CALLS_APP_ID && env.CALLS_APP_SECRET) {
       const sfuPath = url.pathname.replace('/api/rtc/sfu', '');
       const upstream = `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(env.CALLS_APP_ID)}${sfuPath}`;
@@ -303,9 +1483,12 @@ ${itemsXml}
       });
     }
 
-    // 8. Cloudflare R2 Media Streaming Proxy (Unified Bucket: vz-rtc-media)
+    // 16. Cloudflare R2 Media Streaming Proxy (Unified Bucket: vz-rtc-media)
     if (url.pathname.startsWith('/r2/')) {
       const objectKey = url.pathname.replace(/^\/r2\//, '');
+      if (!objectKey || objectKey.includes('..') || objectKey.startsWith('/')) {
+        return new Response('Invalid media key', { status: 400 });
+      }
       const obj = await env.RTC_MEDIA.get(objectKey);
       if (!obj) return new Response('Media not found', { status: 404 });
       return new Response(obj.body, {
@@ -316,7 +1499,12 @@ ${itemsXml}
       });
     }
 
-    // 9. Serve React SPA Assets
+    // 17. Clean JSON 404 for Unknown /api/* Endpoints (Prevents SPA HTML Fallback on API Misses)
+    if (url.pathname.startsWith('/api/')) {
+      return Response.json({ error: 'Endpoint API tidak ditemukan.' }, { status: 404 });
+    }
+
+    // 18. Serve React SPA Assets
     return env.ASSETS.fetch(request);
   },
 };
