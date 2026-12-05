@@ -1,5 +1,5 @@
 #:schema node_modules/wrangler/config-schema.json
-name = "vztalk"
+name = "vzrtc"
 main = "cloudflare/worker-rtc.ts"
 compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
@@ -7,7 +7,7 @@ workers_dev = true
 
 # ==============================================================================
 # Canonical 3-in-1 Production Subdomain Routes on Zone "vz.gay"
-# Specific routes take precedence over catch-all *.vz.gay/* on vz-wildcard-proxy
+# Single Worker (vzrtc — Room, Talk & Cast / WebRTC) serving 3 independent subdomains
 # ==============================================================================
 routes = [
   { pattern = "talk.vz.gay/*", zone_name = "vz.gay" },
@@ -22,6 +22,7 @@ not_found_handling = "single-page-application"
 run_worker_first = [
   "/api/*",
   "/ws/*",
+  "/r2/*",
   "!/assets/*",
   "!/favicon.svg"
 ]
@@ -54,17 +55,38 @@ tag = "v1"
 new_sqlite_classes = ["TalkSignalingDO", "ConferenceRoomDO", "CastStageDO"]
 
 # ==============================================================================
-# Cloudflare D1 (Unified User/Room/Episode Metadata) & R2 (Zero-Egress Cast Audio)
-# Replace placeholder database_id before running `npx wrangler deploy`
+# Cloudflare D1 Multi-Database Bindings (4 × 10 GB = 40 GB Capacity, APAC)
+# 1 Master DB (cross-service global config & users) + 3 Service-Isolated DBs
+# Replace placeholder database_id values after running `wrangler d1 create`
 # ==============================================================================
 [[d1_databases]]
-binding = "DB"
-database_name = "vz-rtc-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+binding = "DB_MASTER"
+database_name = "vz_rtc_db"
+database_id = "REPLACE_WITH_VZ_RTC_DB_ID"
 
+[[d1_databases]]
+binding = "DB_TALK"
+database_name = "vz_talk_db"
+database_id = "REPLACE_WITH_VZ_TALK_DB_ID"
+
+[[d1_databases]]
+binding = "DB_ROOM"
+database_name = "vz_room_db"
+database_id = "REPLACE_WITH_VZ_ROOM_DB_ID"
+
+[[d1_databases]]
+binding = "DB_CAST"
+database_name = "vz_cast_db"
+database_id = "REPLACE_WITH_VZ_CAST_DB_ID"
+
+# ==============================================================================
+# Cloudflare R2 Unified Media Bucket (APAC) for VZ Room & VZ Cast
+# Custom Domain CDN: https://rtc.vz.cdn.jajanserver.biz.id (Public Dev URL: Disabled)
+# Object Prefixes: cast/episodes/* · cast/covers/* · room/recordings/*
+# ==============================================================================
 [[r2_buckets]]
-binding = "CAST_MEDIA"
-bucket_name = "vz-cast-media"
+binding = "RTC_MEDIA"
+bucket_name = "vz-rtc-media"
 
 # ==============================================================================
 # Public Environment Variables (Secrets stored via `npx wrangler secret put`)
@@ -79,7 +101,7 @@ AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
 AUTH0_AUDIENCE = ""
 CALLS_APP_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_REALTIME_SFU_APP_ID"
 TURN_SERVICE_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_TURN_SERVICE_ID"
-CAST_R2_PUBLIC_URL = "https://media.cast.vz.gay"
+RTC_R2_PUBLIC_URL = "https://rtc.vz.cdn.jajanserver.biz.id"
 MAX_WEBCAM_QUALITY_LEVEL = "480"
 COMPANY_NAME = "PT Galeri Langkah Bahagia Yuwana"
 COMPANY_BRAND = "vz.gay"

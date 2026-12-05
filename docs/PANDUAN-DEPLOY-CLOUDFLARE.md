@@ -1,62 +1,93 @@
-# Panduan Deploy Produksi (Cloudflare Workers Paid, D1, R2 & Realtime)
+# Panduan Deploy Produksi — `vzrtc` (Cloudflare Workers Paid, Multi-D1 40 GB, R2 APAC & Realtime)
 
-> **Catatan**: Berkas ini hanya untuk maintainer di repositori Git dan **tidak ditampilkan** pada antarmuka web publik.
+> **Catatan**: Berkas ini hanya untuk maintainer di repositori `github.com/nabhan-rp/vzrtc` dan **tidak ditampilkan** pada antarmuka web publik.
 
-Aplikasi **VZ Talk, Room & Cast** menjalankan 3 subdomain sekaligus (`talk.vz.gay`, `room.vz.gay`, `cast.vz.gay`) menggunakan satu proyek frontend SPA + satu Worker backend dengan Durable Objects, D1, R2, dan Cloudflare Realtime.
+Worker tunggal **`vzrtc`** (singkatan **R**oom, **T**alk, **C**ast & WebRTC) melayani 3 subdomain terpisah (`talk.vz.gay`, `room.vz.gay`, `cast.vz.gay`) dengan **4 database Cloudflare D1** (4 × 10 GB = **40 GB** kapasitas awal) dan **1 bucket R2 APAC terpadu** (`vz-rtc-media`) menggunakan Custom Domain CDN **`rtc.vz.cdn.jajanserver.biz.id`**.
 
 ## 1. Prasyarat
-- Akun Cloudflare dengan paket **Workers Paid** (diperlukan untuk Durable Objects).
-- Node.js 20+ dan Wrangler CLI (`npm i -g wrangler` atau `npx wrangler`).
-- Domain `vz.gay` aktif pada Cloudflare DNS.
+- Akun Cloudflare dengan paket **Workers Paid** (mendukung Durable Objects dan multi-binding D1).
+- Node.js 20+ dan Wrangler CLI (`npx wrangler`).
+- Zone DNS `vz.gay` dan `jajanserver.biz.id` aktif pada akun Cloudflare Anda.
 - Konfigurasi Auth0 SSO sudah diperbarui (lihat `docs/AUTH0-SSO-SETUP.md`).
 
-## 2. Buat Resource Cloudflare (D1, R2, Realtime TURN)
+## 2. Buat 4 Database Cloudflare D1 (Total 40 GB · Lokasi APAC)
+
+Satu Worker pada Workers Paid dapat mengikat beberapa database D1 sekaligus. Pemisahan 4 database ini mengantisipasi batas 10 GB per database D1 sekaligus mengisolasi beban tiap sub-layanan:
 
 ```bash
 # 1. Login ke Cloudflare CLI
 npx wrangler login
 
-# 2. Buat database D1 untuk tautan, episode, dan metadata siaran
-npx wrangler d1 create vz_rtc_db
-# Catat database_id yang muncul, lalu tempelkan ke wrangler.toml
-
-# 3. Jalankan migrasi skema D1
-npx wrangler d1 execute vz_rtc_db --remote --file=./cloudflare/schema.sql
-
-# 4. Buat bucket R2 untuk media rekaman VZ Cast (MP3/M4A/OPUS)
-npx wrangler r2 bucket create vz-cast-media
+# 2. Buat 4 database D1 di wilayah Asia-Pacific (APAC)
+npx wrangler d1 create vz_rtc_db  --location=apac
+npx wrangler d1 create vz_talk_db --location=apac
+npx wrangler d1 create vz_room_db --location=apac
+npx wrangler d1 create vz_cast_db --location=apac
 ```
 
-### Aktifkan Custom Domain R2 (Opsional, Direkomendasikan)
-Di Cloudflare Dashboard → **R2** → `vz-cast-media` → **Settings** → **Public access**, hubungkan custom domain `media.cast.vz.gay` agar berkas podcast dapat dialirkan langsung tanpa biaya egress.
+Salin masing-masing `database_id` yang dikembalikan CLI ke `wrangler.toml`:
+- `DB_MASTER` → `vz_rtc_db` (konfigurasi global, profil pengguna, registrasi shard, audit log)
+- `DB_TALK` → `vz_talk_db` (khusus `talk.vz.gay`)
+- `DB_ROOM` → `vz_room_db` (khusus `room.vz.gay`)
+- `DB_CAST` → `vz_cast_db` (khusus `cast.vz.gay`)
 
-### Buat Kunci Cloudflare Realtime STUN/TURN & SFU
-1. Buka Cloudflare Dashboard → **Calls / Realtime**.
-2. Buat TURN Key baru dan catat `TURN_SERVICE_ID` serta `TURN_SERVICE_TOKEN`.
-3. (Opsional untuk SFU konferensi 100+ produksi) Buat Realtime App dan catat `REALTIME_APP_ID` serta `REALTIME_APP_SECRET`.
-
-## 3. Atur Secret Worker
-
-Jangan pernah menulis kredensial ke dalam `wrangler.toml` atau git. Gunakan `wrangler secret`:
+Jalankan migrasi keempat skema SQL terpisah:
 
 ```bash
-npx wrangler secret put TURN_SERVICE_ID
-npx wrangler secret put TURN_SERVICE_TOKEN
-npx wrangler secret put REALTIME_APP_ID
-npx wrangler secret put REALTIME_APP_SECRET
+npx wrangler d1 execute vz_rtc_db  --remote --file=./cloudflare/schema-master.sql
+npx wrangler d1 execute vz_talk_db --remote --file=./cloudflare/schema-talk.sql
+npx wrangler d1 execute vz_room_db --remote --file=./cloudflare/schema-room.sql
+npx wrangler d1 execute vz_cast_db --remote --file=./cloudflare/schema-cast.sql
 ```
 
-## 4. Periksa Konfigurasi Subdomain di `wrangler.toml`
+## 3. Buat Bucket R2 Terpadu (`vz-rtc-media`) di Wilayah APAC & Custom Domain CDN
 
-Pastikan bagian `routes` dan `vars` di `wrangler.toml` sudah sesuai:
-- `talk.vz.gay/*`
-- `room.vz.gay/*`
-- `cast.vz.gay/*`
+Mengikuti standar bucket R2 lain pada akun Anda (`desk.vz.cdn.jajanserver.biz.id` dan `games.vz.cdn.jajanserver.biz.id`):
+
+```bash
+npx wrangler r2 bucket create vz-rtc-media --location=apac
+```
+
+### Pasang Custom Domain & Matikan Public Development URL
+1. Buka Cloudflare Dashboard → **R2 Object Storage** → **`vz-rtc-media`** → **Settings**.
+2. Pada bagian **Custom Domains**, klik **+ Add** dan masukkan:
+   ```text
+   rtc.vz.cdn.jajanserver.biz.id
+   ```
+3. Pastikan **Public Development URL** tetap **Disabled** (nonaktif) agar akses publik hanya melalui Custom Domain CDN resmi.
+
+### Struktur Prefix Objek di `vz-rtc-media`
+| Prefix Objek | Layanan | Kegunaan |
+| :--- | :--- | :--- |
+| `cast/episodes/<slug>.<ext>` | VZ Cast (`cast.vz.gay`) | File audio episode on-demand & URL `<enclosure>` RSS 2.0 |
+| `cast/covers/<slug>.jpg` | VZ Cast (`cast.vz.gay`) | Sampul acara & episode podcast |
+| `room/recordings/<slug>/<id>` | VZ Room (`room.vz.gay`) | Arsip rekaman rapat & lampiran sesi |
+
+## 4. Buat Kunci Cloudflare Realtime STUN/TURN & SFU
+
+1. Buka Cloudflare Dashboard → **Realtime** (Calls / TURN).
+2. Buat TURN Key baru dan catat `TURN_SERVICE_ID` + `TURN_SERVICE_TOKEN`.
+3. Buat Realtime SFU App baru dan catat `CALLS_APP_ID` + `CALLS_APP_SECRET`.
+
+Atur secret Worker melalui Wrangler (jangan pernah commit secret ke git):
+
+```bash
+npx wrangler secret put TURN_SERVICE_TOKEN
+npx wrangler secret put CALLS_APP_SECRET
+```
+
+## 5. Periksa Konfigurasi di `wrangler.toml`
+
+Pastikan variabel berikut sudah terisi dengan ID asli akun Anda:
+- `name = "vzrtc"`
+- Routes: `talk.vz.gay/*`, `room.vz.gay/*`, `cast.vz.gay/*`
+- 4 D1 bindings (`DB_MASTER`, `DB_TALK`, `DB_ROOM`, `DB_CAST`) dengan `database_id` masing-masing
+- 1 R2 binding (`RTC_MEDIA` → `vz-rtc-media`)
 - `AUTH0_DOMAIN = "accounts.vz.gay"`
 - `AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"`
-- `CAST_R2_PUBLIC_URL = "https://media.cast.vz.gay"`
+- `RTC_R2_PUBLIC_URL = "https://rtc.vz.cdn.jajanserver.biz.id"`
 
-## 5. Build Frontend & Deploy
+## 6. Build Frontend & Deploy
 
 ```bash
 # Install dependensi
@@ -68,12 +99,9 @@ npx tsx --test src/utils/*.test.ts
 # Build SPA frontend
 npm run build
 
-# Deploy Worker & aset statis ke Cloudflare
+# Deploy Worker vzrtc & aset statis ke Cloudflare
 npx wrangler deploy
 ```
 
-## 6. Verifikasi Pasca-Deploy
-1. Buka `https://talk.vz.gay` → Pastikan prompt login Auth0 muncul sebelum panggilan 1:1 dan browser **tidak** meminta izin kamera/mikrofon otomatis.
-2. Buka `https://room.vz.gay/r/diskusi-komunitas-vz` → Pastikan tamu dapat masuk dengan Nama Panggilan tanpa login.
-3. Buka `https://cast.vz.gay` → Pastikan Direktori Publik & `/api/cast/rss.xml` hanya menampilkan episode berstatus `public`, sementara tombol *Terbitkan Episode* / *Mulai Siaran Live* mewajibkan login Auth0.
-4. Buka `https://room.vz.gay/dashboard` → Login melalui `accounts.vz.gay` dan uji pembuatan tautan Publik, Tidak Publik, PIN, Ruang Tunggu, dan Allowlist.
+## 7. Ekspansi Kapasitas >40 GB di Masa Depan
+Jika salah satu layanan mendekati batas 10 GB pada database D1-nya (misalnya `vz_cast_db`), cukup buat shard D1 baru (`vz_cast_db_2`), tambahkan blok `[[d1_databases]]` baru di `wrangler.toml`, dan daftarkan shard tersebut ke tabel `db_shards` pada `vz_rtc_db` (`DB_MASTER`).

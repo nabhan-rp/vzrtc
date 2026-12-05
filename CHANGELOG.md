@@ -17,7 +17,7 @@ Semua perubahan penting pada proyek **VZ Talk, Room & Cast** (`talk.vz.gay`, `ro
 - **Privasi Kamera & Mikrofon Opt-In Penuh (`useOptInMedia`)**: Browser tidak pernah meminta izin kamera atau mikrofon saat halaman dibuka atau saat bergabung ke ruang—izin hanya diminta ketika tombol **Aktifkan Mikrofon** / **Aktifkan Kamera** ditekan.
 - **Navigasi Fokus Per Subdomain + App Switcher**: Wordmark dinamis sesuai subdomain (`talk.vz.gay`, `room.vz.gay`, `cast.vz.gay`) dengan menu pengalih layanan cepat.
 - **Halaman Panduan Penggunaan (`/guide`)** dan **Changelog In-App (`/changelog`)** bagi pengguna akhir.
-- **Dokumentasi Khusus Repo (`/docs/`)**: Panduan deploy Cloudflare, pengaturan Auth0 SSO multi-subdomain, dan cetak biru arsitektur internal (tidak ditampilkan di antarmuka publik).
+- **Dokumentasi Khusus Repo (`/docs/`)**: Panduan deploy Cloudflare untuk Worker `vzrtc` dengan **4 database D1 terpisah** (`vz_rtc_db` master, `vz_talk_db`, `vz_room_db`, `vz_cast_db` · kapasitas 40 GB) dan **bucket R2 APAC terpadu** (`vz-rtc-media` pada Custom Domain CDN `rtc.vz.cdn.jajanserver.biz.id`), pengaturan Auth0 SSO multi-subdomain, serta cetak biru arsitektur internal (tidak ditampilkan di antarmuka publik).
 
 ### Diubah & Dihapus
 - Menghapus seluruh teks teknis/infrastruktur internal (biaya Cloudflare Workers Paid, kuota 1.000 GB, R2 Rp 0 Egress, SFU/TURN, Durable Objects, halaman Arsitektur publik) dari UI yang terlihat oleh pengguna akhir.

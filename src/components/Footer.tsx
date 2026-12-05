@@ -13,7 +13,7 @@ export function Footer({ onNavigate }: FooterProps) {
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-8 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-display font-bold text-slate-900 dark:text-white">vz.gay</span>
+            <span className="font-display font-bold text-slate-900 dark:text-white">VZ RTC</span>
             <span aria-hidden="true">·</span>
             <span>PT Galeri Langkah Bahagia Yuwana (galbay)</span>
           </div>

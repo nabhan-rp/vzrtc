@@ -7,6 +7,7 @@ import {
   Menu,
   PhoneCall,
   Radio,
+  UserCircle2,
   Video,
   X,
 } from 'lucide-react';
@@ -46,15 +47,15 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     };
   }, []);
 
-  // Brand wordmark adapts cleanly to active subdomain or active service view
+  // Brand wordmark shows VZ RTC on Hub/general views and focused service name on dedicated service views/subdomains
   const brandLabel =
     activeView === 'talk' || subdomainMode === 'talk'
-      ? 'talk.vz.gay'
+      ? 'VZ Talk'
       : activeView === 'room' || subdomainMode === 'room'
-        ? 'room.vz.gay'
+        ? 'VZ Room'
         : activeView === 'cast' || subdomainMode === 'cast'
-          ? 'cast.vz.gay'
-          : 'vz.gay';
+          ? 'VZ Cast'
+          : 'VZ RTC';
 
   // Focused navigation items per subdomain (with fast App Switcher for switching services)
   const navItems: { view: ServiceView; href: string; label: string }[] =
@@ -246,11 +247,23 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
           <button
             type="button"
             onClick={onOpenAccount}
-            aria-label={isAuthenticated && user ? `MyAccount (${user.name})` : 'Masuk dengan MyAccount'}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            aria-label={
+              isAuthenticated && user
+                ? `Akun (${user.name})`
+                : lang === 'id'
+                  ? 'Masuk ke VZ RTC'
+                  : 'Sign in to VZ RTC'
+            }
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>{isAuthenticated && user ? user.avatarInitials : 'MyAccount'}</span>
-            <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
+            <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              {isAuthenticated && user
+                ? user.avatarInitials
+                : lang === 'id'
+                  ? 'Masuk'
+                  : 'Sign in'}
+            </span>
           </button>
 
           <button

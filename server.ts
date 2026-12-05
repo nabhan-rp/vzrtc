@@ -909,7 +909,11 @@ async function startServer() {
 
   // 7. VZ Cast Podcast 2.0 RSS XML Feed (Strictly PUBLIC episodes only)
   app.get('/api/cast/rss.xml', (_req, res) => {
-    const r2Base = process.env.CAST_R2_PUBLIC_URL || 'https://media.cast.vz.gay';
+    const r2Base = (
+      process.env.RTC_R2_PUBLIC_URL ||
+      process.env.CAST_R2_PUBLIC_URL ||
+      'https://rtc.vz.cdn.jajanserver.biz.id'
+    ).replace(/\/+$/, '');
     const publicEpisodes = filterPublicDirectoryItems(episodesStore);
     const itemsXml = publicEpisodes
       .map(
@@ -921,7 +925,7 @@ async function startServer() {
       <description>${escapeXml(ep.description)}</description>
       <itunes:author>${escapeXml(ep.hostName)}</itunes:author>
       <itunes:duration>${ep.durationSec}</itunes:duration>
-      <enclosure url="${escapeXml(`${r2Base}/episodes/${ep.slug}.${ep.format.toLowerCase()}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
+      <enclosure url="${escapeXml(`${r2Base}/cast/episodes/${ep.slug}.${ep.format.toLowerCase()}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
     </item>`
       )
       .join('\n');
