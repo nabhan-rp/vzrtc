@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { detachMediaElement, rtcMemoryCollector } from '../utils/memoryManager';
 
 export type MediaDeviceStatus = 'idle' | 'requesting' | 'active' | 'muted' | 'denied' | 'unavailable';
 
@@ -38,7 +39,7 @@ export function useOptInMedia(): OptInMediaController {
     if (stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)) {
       el.srcObject = stream;
     } else {
-      el.srcObject = null;
+      detachMediaElement(el);
     }
   }, []);
 
@@ -51,9 +52,9 @@ export function useOptInMedia(): OptInMediaController {
   );
 
   const stopAllDevices = useCallback(() => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
+    rtcMemoryCollector.releaseMediaStream(streamRef.current);
     streamRef.current = null;
-    if (videoElRef.current) videoElRef.current.srcObject = null;
+    detachMediaElement(videoElRef.current);
     setMicStatus('idle');
     setCamStatus('idle');
     setNotice(null);
@@ -61,8 +62,9 @@ export function useOptInMedia(): OptInMediaController {
 
   useEffect(() => {
     return () => {
-      streamRef.current?.getTracks().forEach((t) => t.stop());
+      rtcMemoryCollector.releaseMediaStream(streamRef.current);
       streamRef.current = null;
+      detachMediaElement(videoElRef.current);
     };
   }, []);
 
@@ -91,9 +93,10 @@ export function useOptInMedia(): OptInMediaController {
         return false;
       }
       if (!streamRef.current) {
-        streamRef.current = new MediaStream([track]);
+        streamRef.current = rtcMemoryCollector.registerMediaStream(new MediaStream([track]));
       } else {
         streamRef.current.addTrack(track);
+        rtcMemoryCollector.registerMediaStream(streamRef.current);
       }
       setMicStatus('active');
       return true;
@@ -149,9 +152,10 @@ export function useOptInMedia(): OptInMediaController {
         return false;
       }
       if (!streamRef.current) {
-        streamRef.current = new MediaStream([track]);
+        streamRef.current = rtcMemoryCollector.registerMediaStream(new MediaStream([track]));
       } else {
         streamRef.current.addTrack(track);
+        rtcMemoryCollector.registerMediaStream(streamRef.current);
       }
       setCamStatus('active');
       syncVideoElement();

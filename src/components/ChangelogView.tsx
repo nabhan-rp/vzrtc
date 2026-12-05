@@ -7,9 +7,24 @@ interface ChangelogViewProps {
 
 const RELEASES = [
   {
-    version: 'v0.2.0-dev',
+    version: 'v0.3.0-dev',
     date: 'Desember 2026',
     status: 'Versi Pengembangan Aktif',
+    summary:
+      'Ikon vektor asli per subdomain (Talk, Room, Cast & Hub), paket penuh SSR SEO + JSON-LD + indeksasi AI Crawler (llms.txt & llvm.txt), pertahanan Auth0 SSO di memori, serta manajemen pembebasan RAM browser adaptif.',
+    changes: [
+      'Ikon vektor asli (favicon tab browser, apple-touch-icon maskable, manifest PWA per subdomain, dan kartu OpenGraph 1200×630) di atas gradien warna khas talk.vz.gay, room.vz.gay, cast.vz.gay, dan rtc.vz.gay.',
+      'Optimasi SSR SEO & Schema.org JSON-LD (SoftwareApplication, BreadcrumbList, PodcastSeries, PodcastEpisode) beserta hreflang id-ID/en-US, sitemap.xml lintas subdomain, dan X-Robots-Tag.',
+      'Dukungan penuh AI Crawler Indexing melalui robots.txt terarah serta endpoint /llms.txt, /llms-full.txt, /llvm.txt, dan /llvm-full.txt.',
+      'Penguatan pertahanan Auth0 SSO: token akses disimpan di memori runtime (memoryTokenRef), sanitasi ketat returnTo same-origin anti open-redirect, normalisasi email SSO, dan pembersihan transaksi PKCE kedaluwarsa.',
+      'Manajemen RAM & Garbage Collection adaptif: deteksi otomatis kapasitas perangkat (LRU cache 2–10 item) serta pelepasan deterministik MediaStreamTrack, RTCPeerConnection, AudioContext, dan ObjectURL saat berpindah tab atau menutup sesi.',
+      'Proteksi anti-reuse slug (tombstone) dengan pemulihan khusus pemilik asli terverifikasi SSO di tab Riwayat Slug Saya (Recycle Bin) dan respons 404 netral untuk tautan yang dicabut.',
+    ],
+  },
+  {
+    version: 'v0.2.0-dev',
+    date: 'Desember 2026',
+    status: 'Rilis Sebelumnya',
     summary:
       'Pembaruan menyeluruh autentikasi Auth0 SSO resmi, Dashboard Manajemen Tautan & Kontrol Akses Hybrid, privasi kamera/mikrofon opt-in, serta perapian navigasi per subdomain.',
     changes: [

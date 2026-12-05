@@ -11,18 +11,16 @@ const AUTH0_CLIENT_ID = (
 ).trim();
 const AUTH0_AUDIENCE = (import.meta.env.VITE_AUTH0_AUDIENCE || '').trim();
 
+import { pruneStaleAuth0Transactions, sanitizeSsoReturnTo } from './utils/ssoSecurity';
+
 /**
  * Sanitizes post-login returnTo targets strictly to same-origin relative paths
- * while stripping OAuth callback parameters (mirrors vzgreen/src/main.tsx).
+ * while stripping OAuth callback parameters (mirrors vzdesk & vzgreen).
  */
 function sanitizeSafeReturnTarget(rawReturnTo: unknown): string {
-  if (typeof rawReturnTo !== 'string') return window.location.pathname || '/';
-  const trimmed = rawReturnTo.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
-    return '/';
-  }
+  const safeBase = sanitizeSsoReturnTo(rawReturnTo);
   try {
-    const parsed = new URL(trimmed, window.location.origin);
+    const parsed = new URL(safeBase, window.location.origin);
     if (parsed.origin !== window.location.origin) return '/';
     parsed.searchParams.delete('code');
     parsed.searchParams.delete('state');
@@ -36,6 +34,7 @@ function sanitizeSafeReturnTarget(rawReturnTo: unknown): string {
 }
 
 function handleAuth0RedirectCallback(appState?: AppState) {
+  pruneStaleAuth0Transactions();
   const safeTarget = sanitizeSafeReturnTarget(appState?.returnTo);
   window.history.replaceState({}, document.title, safeTarget);
 }

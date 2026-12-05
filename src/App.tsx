@@ -11,31 +11,14 @@ import { GuideView } from './components/GuideView';
 import { ChangelogView } from './components/ChangelogView';
 import { AccountModal } from './components/AccountModal';
 import type { LinkVisibility, ServiceType, ServiceView } from './types/rtc';
+import { vzAudioEngine } from './utils/audioSynth';
+import { rtcMemoryCollector } from './utils/memoryManager';
 import {
   resolveAppRoute,
   resolveCrossSubdomainRedirect,
-  resolveRobotsMeta,
   resolveServiceNavigationAction,
 } from './utils/routing';
-
-function getPageTitle(view: ServiceView, entityCode?: string): string {
-  switch (view) {
-    case 'talk':
-      return entityCode ? `${entityCode} — VZ Talk (talk.vz.gay)` : 'VZ Talk — Panggilan 1:1 Privat (talk.vz.gay)';
-    case 'room':
-      return entityCode ? `${entityCode} — VZ Room (room.vz.gay)` : 'VZ Room — Konferensi Video 100+ (room.vz.gay)';
-    case 'cast':
-      return entityCode ? `${entityCode} — VZ Cast (cast.vz.gay)` : 'VZ Cast — Direktori Podcast & Live Audio (cast.vz.gay)';
-    case 'dashboard':
-      return 'Dashboard Kelola Tautan — VZ Talk, Room & Cast';
-    case 'guide':
-      return 'Panduan Penggunaan — VZ Talk, Room & Cast';
-    case 'changelog':
-      return 'Changelog v0.2.0-dev — VZ Talk, Room & Cast';
-    default:
-      return 'VZ Talk, Room & Cast — Ekosistem Komunikasi Terpadu vz.gay';
-  }
-}
+import { applyClientSeoMetadata, computeRtcSeoMetadata } from './utils/seoManager';
 
 function AppShell() {
   const [route, setRoute] = useState(() =>
@@ -66,6 +49,8 @@ function AppShell() {
         window.location.replace(redirectUrl);
         return;
       }
+      rtcMemoryCollector.runPassiveMemorySweep();
+      vzAudioEngine.releaseIdleAudioContext();
       setRoute(resolveAppRoute(window.location.hostname, window.location.pathname));
       setActiveVisibility(undefined);
     };
@@ -73,28 +58,51 @@ function AppShell() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Dynamically synchronize document <title> and <meta name="robots"> (noindex for unlisted/private/talk/dashboard)
+  // Automatic RAM & media garbage collection when tab becomes passive or closes
   useEffect(() => {
-    document.title = getPageTitle(route.view, route.entityCode);
-    const robotsValue = resolveRobotsMeta(route.view, activeVisibility);
-    let meta = document.querySelector('meta[name="robots"]');
-    if (!meta) {
-      meta = document.createElement('meta');
-      meta.setAttribute('name', 'robots');
-      document.head.appendChild(meta);
-    }
-    meta.setAttribute('content', robotsValue);
-  }, [route.view, route.entityCode, activeVisibility]);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        rtcMemoryCollector.runPassiveMemorySweep();
+        vzAudioEngine.releaseIdleAudioContext();
+      }
+    };
+    const onPageHide = () => {
+      rtcMemoryCollector.releaseAllMediaResources();
+      vzAudioEngine.stopPodcastLoop();
+      vzAudioEngine.releaseIdleAudioContext();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, []);
+
+  // Dynamically synchronize full SEO head metadata, vector subdomain favicon, PWA manifest, OpenGraph card & JSON-LD
+  useEffect(() => {
+    const seo = computeRtcSeoMetadata({
+      hostname: window.location.hostname,
+      pathname: window.location.pathname,
+      view: route.view,
+      entityCode: route.entityCode,
+      activeVisibility,
+    });
+    applyClientSeoMetadata(seo);
+  }, [route.view, route.subdomainMode, route.entityCode, activeVisibility]);
 
   const navigate = useCallback((view: ServiceView, entityCode?: string) => {
     const action = resolveServiceNavigationAction(window.location.hostname, view, entityCode);
     if (action.mode === 'redirect') {
+      rtcMemoryCollector.releaseAllMediaResources();
       window.location.href = action.href;
       return;
     }
     if (window.location.pathname !== action.path) {
       window.history.pushState({}, '', action.path);
     }
+    rtcMemoryCollector.runPassiveMemorySweep();
+    vzAudioEngine.releaseIdleAudioContext();
     setActiveVisibility(undefined);
     setRoute(resolveAppRoute(window.location.hostname, action.path));
     window.scrollTo({ top: 0, behavior: 'smooth' });

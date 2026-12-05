@@ -46,6 +46,11 @@ import {
   normalizeRoomCode,
 } from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
+import { AdaptiveLruCache, rtcMemoryCollector } from '../utils/memoryManager';
+import { applyClientSeoMetadata, computeRtcSeoMetadata } from '../utils/seoManager';
+
+const castEpisodeLruCache = new AdaptiveLruCache<string, CastEpisode>();
+rtcMemoryCollector.registerCache(castEpisodeLruCache);
 
 interface VzCastViewProps {
   initialSlug?: string;
@@ -130,13 +135,17 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       fetch('/api/cast/spaces').then((r) => (r.ok ? r.json() : { spaces: [] })),
     ])
       .then(([epData, spData]) => {
-        setEpisodes((epData as { episodes: CastEpisode[] }).episodes || []);
+        const fetchedEpisodes = (epData as { episodes: CastEpisode[] }).episodes || [];
+        fetchedEpisodes.forEach((ep) => castEpisodeLruCache.set(ep.slug, ep));
+        setEpisodes(fetchedEpisodes);
         setSpaces((spData as { spaces: CastLiveSpace[] }).spaces || []);
       })
       .finally(() => setLoadingEpisodes(false));
 
     return () => {
       vzAudioEngine.stopPodcastLoop();
+      vzAudioEngine.releaseIdleAudioContext();
+      rtcMemoryCollector.runPassiveMemorySweep();
       wsRef.current?.close();
     };
   }, []);
@@ -149,12 +158,32 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       return;
     }
     const clean = normalizeRoomCode(initialSlug);
+    const applyDirectEpisode = (ep: CastEpisode) => {
+      castEpisodeLruCache.set(ep.slug, ep);
+      setDirectEpisode(ep);
+      onVisibilityChange?.(ep.visibility);
+      const seo = computeRtcSeoMetadata({
+        hostname: window.location.hostname,
+        pathname: window.location.pathname,
+        view: 'cast',
+        entityCode: ep.slug,
+        activeVisibility: ep.visibility,
+        episode: ep,
+      });
+      applyClientSeoMetadata(seo);
+    };
+
+    const cached = castEpisodeLruCache.get(clean);
+    if (cached) {
+      applyDirectEpisode(cached);
+      return;
+    }
+
     fetch(`/api/cast/episodes/${encodeURIComponent(clean)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { episode?: CastEpisode } | null) => {
         if (data?.episode) {
-          setDirectEpisode(data.episode);
-          onVisibilityChange?.(data.episode.visibility);
+          applyDirectEpisode(data.episode);
         }
       })
       .catch(() => {});

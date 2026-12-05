@@ -1,3 +1,5 @@
+import { rtcMemoryCollector } from './memoryManager';
+
 /**
  * Real Web Audio API broadcast synthesizer & acoustic engine for VZ Cast & VZ Talk.
  * Provides authentic, pleasant ambient broadcast playback for on-demand R2 podcast previews
@@ -14,10 +16,10 @@ class VzAudioEngine {
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
-    if (!this.ctx) {
+    if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
-      this.ctx = new AudioCtx();
+      this.ctx = rtcMemoryCollector.registerAudioContext(new AudioCtx());
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.volume * 0.14;
       this.masterGain.connect(this.ctx.destination);
@@ -30,7 +32,7 @@ class VzAudioEngine {
 
   public setVolume(v: number): void {
     this.volume = Math.min(1, Math.max(0, v));
-    if (this.masterGain && this.ctx) {
+    if (this.masterGain && this.ctx && this.ctx.state !== 'closed') {
       this.masterGain.gain.setTargetAtTime(this.volume * 0.14, this.ctx.currentTime, 0.05);
     }
   }
@@ -60,7 +62,7 @@ class VzAudioEngine {
     let step = 0;
 
     const triggerTone = () => {
-      if (!this.ctx || !this.masterGain || !this.isPlaying) return;
+      if (!this.ctx || !this.masterGain || !this.isPlaying || this.ctx.state === 'closed') return;
       const now = this.ctx.currentTime;
       const osc = this.ctx.createOscillator();
       const noteGain = this.ctx.createGain();
@@ -97,6 +99,17 @@ class VzAudioEngine {
       window.clearInterval(this.intervalId);
       this.intervalId = null;
     }
+  }
+
+  /**
+   * Releases the underlying hardware AudioContext when no podcast loop is playing,
+   * freeing browser audio threads and memory on tab switch or route unmount.
+   */
+  public releaseIdleAudioContext(): void {
+    if (this.isPlaying || !this.ctx) return;
+    rtcMemoryCollector.releaseAudioContext(this.ctx);
+    this.ctx = null;
+    this.masterGain = null;
   }
 
   public playChime(type: 'join' | 'leave' | 'hand'): void {

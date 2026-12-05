@@ -48,6 +48,7 @@ import {
   normalizeRoomCode,
 } from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
+import { rtcMemoryCollector } from '../utils/memoryManager';
 import { AccessGate, type AccessGrantedPayload } from './AccessGate';
 
 interface VzRoomViewProps {
@@ -135,6 +136,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     wsRef.current?.close();
     wsRef.current = null;
     media.stopAllDevices();
+    rtcMemoryCollector.releaseAllMediaResources();
     setSession(null);
     setPendingSlug(null);
     setPendingAccessKey(undefined);
@@ -150,6 +152,8 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   useEffect(() => {
     return () => {
       wsRef.current?.close();
+      rtcMemoryCollector.releaseAllMediaResources();
+      vzAudioEngine.releaseIdleAudioContext();
     };
   }, []);
 

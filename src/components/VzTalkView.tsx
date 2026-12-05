@@ -29,6 +29,7 @@ import {
   normalizeRoomCode,
 } from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
+import { detachMediaElement, rtcMemoryCollector } from '../utils/memoryManager';
 import { AccessGate, type AccessGrantedPayload } from './AccessGate';
 
 interface VzTalkViewProps {
@@ -78,13 +79,15 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
   const cleanupCall = useCallback(() => {
     wsRef.current?.close();
     wsRef.current = null;
-    pcRef.current?.close();
+    rtcMemoryCollector.releasePeerConnection(pcRef.current);
     pcRef.current = null;
-    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    rtcMemoryCollector.releaseMediaStream(screenStreamRef.current);
     screenStreamRef.current = null;
+    detachMediaElement(remoteVideoRef.current);
     setScreenSharing(false);
     setPeerName(null);
     media.stopAllDevices();
+    vzAudioEngine.releaseIdleAudioContext();
   }, [media]);
 
   useEffect(() => {
@@ -150,7 +153,7 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
         // fallback STUN
       }
 
-      const pc = new RTCPeerConnection({ iceServers });
+      const pc = rtcMemoryCollector.registerPeerConnection(new RTCPeerConnection({ iceServers }));
       pcRef.current = pc;
 
       pc.ontrack = (ev) => {
@@ -202,7 +205,7 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
           } else if (msg.type === 'peer-left') {
             setPeerName(null);
             setConnectionLabel('Lawan bicara meninggalkan panggilan.');
-            if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
+            detachMediaElement(remoteVideoRef.current);
           } else if (msg.type === 'offer' && msg.sdp) {
             await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit));
             const answer = await pc.createAnswer();
@@ -244,14 +247,16 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
 
   const handleToggleScreen = async () => {
     if (screenSharing) {
-      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      rtcMemoryCollector.releaseMediaStream(screenStreamRef.current);
       screenStreamRef.current = null;
       setScreenSharing(false);
       return;
     }
     if (!navigator.mediaDevices?.getDisplayMedia) return;
     try {
-      const display = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const display = rtcMemoryCollector.registerMediaStream(
+        await navigator.mediaDevices.getDisplayMedia({ video: true })
+      );
       screenStreamRef.current = display;
       setScreenSharing(true);
       const track = display.getVideoTracks()[0];
@@ -259,6 +264,7 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
         pcRef.current.addTrack(track, display);
       }
       track?.addEventListener('ended', () => {
+        rtcMemoryCollector.releaseMediaStream(screenStreamRef.current);
         setScreenSharing(false);
         screenStreamRef.current = null;
       });

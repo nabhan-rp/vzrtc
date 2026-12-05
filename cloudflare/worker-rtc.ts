@@ -39,7 +39,22 @@ import {
   type WorkerCastSpaceRow,
   type WorkerLinkDbRow,
 } from '../src/utils/workerMappers';
-import { resolveCrossSubdomainRedirect } from '../src/utils/routing';
+import {
+   resolveAppRoute,
+  resolveCrossSubdomainRedirect,
+} from '../src/utils/routing';
+import {
+  buildSubdomainWebManifest,
+  renderAppIconSvg,
+  renderOgCardSvg,
+} from '../src/utils/ogSvgGenerator';
+import {
+  buildLlmsDiscoveryText,
+  buildMultiSubdomainSitemapXml,
+  buildRobotsTxt,
+  computeRtcSeoMetadata,
+  injectSsrSeoIntoHtml,
+} from '../src/utils/seoManager';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -509,6 +524,136 @@ export default {
       if (crossRedirect) {
         return Response.redirect(crossRedirect, 302);
       }
+    }
+
+    // 1c. Dynamic Vector App Icons (Favicon, Mobile Tab Icon, PWA Icon) & 1200x630 OpenGraph Card SVG
+    if (
+      (url.pathname === '/api/app-icon.svg' ||
+        url.pathname === '/icon.svg' ||
+        url.pathname === '/favicon.svg' ||
+        url.pathname === '/favicon.ico' ||
+        url.pathname === '/apple-touch-icon.png') &&
+      request.method === 'GET'
+    ) {
+      const appKey = url.searchParams.get('app');
+      const maskable = url.searchParams.get('maskable') === '1' || url.pathname === '/apple-touch-icon.png';
+      const svg = renderAppIconSvg(appKey, { maskable, hostname: url.hostname });
+      return new Response(svg, {
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+          'Vary': 'Host',
+        },
+      });
+    }
+
+    if (url.pathname === '/api/og-card.svg' && request.method === 'GET') {
+      const svg = renderOgCardSvg({
+        app: url.searchParams.get('app'),
+        hostname: url.hostname,
+        title: url.searchParams.get('title'),
+        subtitle: url.searchParams.get('subtitle'),
+      });
+      return new Response(svg, {
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+          'Vary': 'Host',
+        },
+      });
+    }
+
+    // 1d. Dynamic Per-Subdomain Web App Manifest (`/manifest.webmanifest`)
+    if ((url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json') && request.method === 'GET') {
+      const manifest = buildSubdomainWebManifest(url.hostname, url.searchParams.get('app'));
+      return new Response(JSON.stringify(manifest, null, 2), {
+        headers: {
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+          'Cache-Control': 'public, max-age=1800',
+          'Vary': 'Host',
+        },
+      });
+    }
+
+    // 1e. Search Engine & AI Crawler Discovery (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llvm.txt`)
+    if (url.pathname === '/robots.txt' && request.method === 'GET') {
+      return new Response(buildRobotsTxt(url.hostname), {
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
+    }
+
+    if (url.pathname === '/sitemap.xml' && request.method === 'GET') {
+      let publicEpisodeSlugs: Array<{ slug: string; publishedAt?: string }> = [];
+      if (env.DB_CAST) {
+        try {
+          const { results } = await env.DB_CAST.prepare(
+            `SELECT slug, published_at FROM cast_episodes WHERE visibility = 'public' ORDER BY published_at DESC LIMIT 200`
+          ).all<{ slug: string; published_at: string }>();
+          publicEpisodeSlugs = results.map((r) => ({ slug: r.slug, publishedAt: r.published_at }));
+        } catch {
+          // Non-fatal if table not created yet
+        }
+      }
+      const xml = buildMultiSubdomainSitemapXml(publicEpisodeSlugs);
+      return new Response(xml, {
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=900',
+        },
+      });
+    }
+
+    if (
+      (url.pathname === '/llms.txt' ||
+        url.pathname === '/llms-full.txt' ||
+        url.pathname === '/llvm.txt' ||
+        url.pathname === '/llvm-full.txt') &&
+      request.method === 'GET'
+    ) {
+      const isFull = url.pathname.endsWith('-full.txt');
+      let publicEpisodes: Array<{
+        slug: string;
+        title: string;
+        showName: string;
+        hostName: string;
+        description: string;
+      }> = [];
+      if (env.DB_CAST) {
+        try {
+          const { results } = await env.DB_CAST.prepare(
+            `SELECT slug, title, show_name, host_name, description
+             FROM cast_episodes
+             WHERE visibility = 'public'
+             ORDER BY published_at DESC
+             LIMIT 50`
+          ).all<{
+            slug: string;
+            title: string;
+            show_name: string;
+            host_name: string;
+            description: string;
+          }>();
+          publicEpisodes = results.map((r) => ({
+            slug: r.slug,
+            title: r.title,
+            showName: r.show_name || 'VZ Cast',
+            hostName: r.host_name || 'Host vz.gay',
+            description: r.description || '',
+          }));
+        } catch {
+          // ignore
+        }
+      }
+      const text = buildLlmsDiscoveryText(isFull ? 'full' : 'concise', publicEpisodes);
+      return new Response(text, {
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=1800',
+        },
+      });
     }
 
     // 2. Runtime Public Config (caches DB_MASTER.global_config maintenance_mode for 60s in RTC_CACHE_KV)
@@ -2127,7 +2272,71 @@ ${itemsXml}
       return Response.json({ error: 'Endpoint API tidak ditemukan.' }, { status: 404 });
     }
 
-    // 18. Serve React SPA Assets
-    return env.ASSETS.fetch(request);
+    // 18. Serve React SPA Assets with SSR Per-Subdomain SEO Head, Vector Icons, JSON-LD & X-Robots-Tag Guard
+    const assetRes = await env.ASSETS.fetch(request);
+    const contentType = assetRes.headers.get('content-type') || '';
+    if (request.method === 'GET' && contentType.includes('text/html')) {
+      try {
+        const route = resolveAppRoute(url.hostname, url.pathname);
+        let episodeForSeo = null;
+        let activeVisibility: LinkVisibility | undefined;
+
+        if (route.view === 'cast' && route.entityCode && env.DB_CAST) {
+          try {
+            const epRow = await env.DB_CAST.prepare(
+              `SELECT * FROM cast_episodes WHERE slug = ? OR episode_id = ? LIMIT 1`
+            )
+              .bind(normalizeWorkerSlug(route.entityCode), route.entityCode)
+              .first<WorkerCastEpisodeRow>();
+            if (epRow) {
+              episodeForSeo = mapDbRowToCastEpisode(epRow, resolveR2BaseUrl(env), 0);
+              activeVisibility = episodeForSeo.visibility;
+            }
+          } catch {
+            // ignore
+          }
+        } else if ((route.view === 'room' || route.view === 'talk') && route.entityCode) {
+          const { db, table } = getServiceDb(env, route.view);
+          if (db) {
+            try {
+              await ensureLinkTableColumns(db, table);
+              const linkRow = await db
+                .prepare(`SELECT visibility, is_revoked FROM ${table} WHERE slug = ? LIMIT 1`)
+                .bind(normalizeWorkerSlug(route.entityCode))
+                .first<{ visibility?: LinkVisibility; is_revoked?: number }>();
+              if (linkRow) {
+                activeVisibility = linkRow.is_revoked === 1 ? 'private' : linkRow.visibility;
+              } else {
+                activeVisibility = 'unlisted';
+              }
+            } catch {
+              activeVisibility = 'unlisted';
+            }
+          }
+        }
+
+        const seo = computeRtcSeoMetadata({
+          hostname: url.hostname,
+          pathname: url.pathname,
+          view: route.view,
+          entityCode: route.entityCode,
+          activeVisibility,
+          episode: episodeForSeo,
+        });
+        const rawHtml = await assetRes.text();
+        const injectedHtml = injectSsrSeoIntoHtml(rawHtml, seo);
+        const headers = new Headers(assetRes.headers);
+        headers.set('Content-Type', 'text/html; charset=utf-8');
+        headers.set('X-Robots-Tag', seo.robots);
+        headers.set('Vary', 'Host');
+        return new Response(injectedHtml, {
+          status: assetRes.status,
+          headers,
+        });
+      } catch {
+        return assetRes;
+      }
+    }
+    return assetRes;
   },
 };

@@ -4,11 +4,13 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { useAuth0 } from '@auth0/auth0-react';
 import type { Auth0RuntimeConfig, Language, ThemePreference, VzAuthUser } from '../types/rtc';
+import { normalizeSsoEmail, pruneStaleAuth0Transactions, sanitizeSsoReturnTo } from '../utils/ssoSecurity';
 
 interface Auth0BridgeValue {
   user: VzAuthUser | null;
@@ -60,6 +62,9 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
   const [config, setConfig] = useState<Auth0RuntimeConfig>(DEFAULT_CONFIG);
   const [loadingTimedOut, setLoadingTimedOut] = useState(false);
 
+  // Hold verified access token strictly in volatile runtime memory (never written to custom storage/URL)
+  const memoryTokenRef = useRef<{ token: string; expiresAt: number } | null>(null);
+
   const [theme, setThemeState] = useState<ThemePreference>(() => {
     try {
       const saved = localStorage.getItem('vz_theme');
@@ -86,9 +91,18 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
       setLoadingTimedOut(false);
       return;
     }
-    const timer = window.setTimeout(() => setLoadingTimedOut(true), 6000);
+    const timer = window.setTimeout(() => {
+      setLoadingTimedOut(true);
+      pruneStaleAuth0Transactions();
+    }, 6000);
     return () => window.clearTimeout(timer);
   }, [isLoading]);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      memoryTokenRef.current = null;
+    }
+  }, [isAuthenticated, rawAuth0User?.sub]);
 
   useEffect(() => {
     fetch('/api/config')
@@ -128,8 +142,9 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
   const setLang = useCallback((next: Language) => setLangState(next), []);
 
   const login = useCallback(async () => {
+    const safeReturnTo = sanitizeSsoReturnTo(`${window.location.pathname}${window.location.search}`);
     await loginWithRedirect({
-      appState: { returnTo: `${window.location.pathname}${window.location.search}` },
+      appState: { returnTo: safeReturnTo },
       authorizationParams: {
         redirect_uri: window.location.origin,
         scope: 'openid profile email',
@@ -139,8 +154,9 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
   }, [config.audience, loginWithRedirect]);
 
   const signup = useCallback(async () => {
+    const safeReturnTo = sanitizeSsoReturnTo(`${window.location.pathname}${window.location.search}`);
     await loginWithRedirect({
-      appState: { returnTo: `${window.location.pathname}${window.location.search}` },
+      appState: { returnTo: safeReturnTo },
       authorizationParams: {
         redirect_uri: window.location.origin,
         scope: 'openid profile email',
@@ -151,6 +167,8 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
   }, [config.audience, loginWithRedirect]);
 
   const logout = useCallback(() => {
+    memoryTokenRef.current = null;
+    pruneStaleAuth0Transactions();
     auth0Logout({
       logoutParams: { returnTo: window.location.origin },
     });
@@ -158,6 +176,10 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
     if (!isAuthenticated) return null;
+    const cached = memoryTokenRef.current;
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.token;
+    }
     try {
       const token = await getAccessTokenSilently({
         authorizationParams: {
@@ -165,8 +187,15 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
           ...(config.audience ? { audience: config.audience } : {}),
         },
       });
+      if (token) {
+        memoryTokenRef.current = {
+          token,
+          expiresAt: Date.now() + 2 * 60 * 1000,
+        };
+      }
       return token || null;
     } catch {
+      memoryTokenRef.current = null;
       return null;
     }
   }, [config.audience, getAccessTokenSilently, isAuthenticated]);
@@ -185,12 +214,13 @@ export function Auth0VzBridgeProvider({ children }: { children: ReactNode }) {
 
   const mappedUser = useMemo<VzAuthUser | null>(() => {
     if (!isAuthenticated || !rawAuth0User?.sub) return null;
-    const displayName = rawAuth0User.name || rawAuth0User.nickname || rawAuth0User.email || 'Pengguna vz.gay';
+    const cleanEmail = normalizeSsoEmail(rawAuth0User.email);
+    const displayName = rawAuth0User.name || rawAuth0User.nickname || cleanEmail || 'Pengguna vz.gay';
     return {
       sub: rawAuth0User.sub,
       name: displayName,
       nickname: rawAuth0User.nickname,
-      email: rawAuth0User.email || '',
+      email: cleanEmail,
       email_verified: rawAuth0User.email_verified,
       picture: rawAuth0User.picture,
       avatarInitials: computeInitials(displayName),

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import {
   ArrowUpRight,
   BookOpen,
+  Download,
   LayoutGrid,
   Link2,
   Menu,
@@ -13,7 +14,13 @@ import {
 } from 'lucide-react';
 import type { ServiceType, ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
+import type { RtcAppIdentity } from '../utils/ogSvgGenerator';
 import { resolveServiceNavigationAction } from '../utils/routing';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
 
 interface TopBarProps {
   activeView: ServiceView;
@@ -26,6 +33,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
   const { lang, user, isAuthenticated } = useAuth0Vz();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -40,33 +48,40 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
         setMobileMenuOpen(false);
       }
     };
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e as BeforeInstallPromptEvent);
+    };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     return () => {
       document.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     };
   }, []);
 
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
 
+  const activeBrandKey: RtcAppIdentity =
+    subdomainMode === 'talk' || subdomainMode === 'room' || subdomainMode === 'cast'
+      ? subdomainMode
+      : activeView === 'talk' || activeView === 'room' || activeView === 'cast'
+        ? activeView
+        : 'hub';
+
   // On dedicated production subdomains (talk.vz.gay, room.vz.gay, cast.vz.gay),
   // lock the top-left brand wordmark to that subdomain's identity so it never flips
   // to another service on the wrong origin. On Hub/localhost, reflect active service view.
   const brandLabel =
-    subdomainMode === 'talk'
+    activeBrandKey === 'talk'
       ? 'VZ Talk'
-      : subdomainMode === 'room'
+      : activeBrandKey === 'room'
         ? 'VZ Room'
-        : subdomainMode === 'cast'
+        : activeBrandKey === 'cast'
           ? 'VZ Cast'
-          : activeView === 'talk'
-            ? 'VZ Talk'
-            : activeView === 'room'
-              ? 'VZ Room'
-              : activeView === 'cast'
-                ? 'VZ Cast'
-                : 'VZ RTC';
+          : 'VZ RTC';
 
   // Focused navigation items per subdomain (uses `/` root on dedicated subdomains instead of `/cast` or `/talk`)
   const navItems: { view: ServiceView; href: string; label: string }[] =
@@ -100,6 +115,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     domain: string;
     desc: string;
     icon: typeof PhoneCall;
+    vectorKey?: RtcAppIdentity;
   }[] = [
     {
       view: 'talk',
@@ -107,6 +123,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
       domain: 'talk.vz.gay',
       desc: 'Panggilan 1:1 privat',
       icon: PhoneCall,
+      vectorKey: 'talk',
     },
     {
       view: 'room',
@@ -114,6 +131,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
       domain: 'room.vz.gay',
       desc: 'Konferensi video 100+',
       icon: Video,
+      vectorKey: 'room',
     },
     {
       view: 'cast',
@@ -121,6 +139,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
       domain: 'cast.vz.gay',
       desc: 'Podcast live & direktori',
       icon: Radio,
+      vectorKey: 'cast',
     },
     {
       view: 'dashboard',
@@ -151,10 +170,18 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
     onNavigate(view);
   };
 
+  const handleInstallPwa = async () => {
+    if (!deferredInstallPrompt) return;
+    await deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    setDeferredInstallPrompt(null);
+    setSwitcherOpen(false);
+  };
+
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-[#232732] bg-white/95 dark:bg-[#0B0D11]/95 backdrop-blur-md">
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-        {/* Zone 1: Focused Brand Wordmark + Fast App Switcher */}
+        {/* Zone 1: Focused Brand Wordmark + Per-Subdomain Vector Icon + Fast App Switcher */}
         <div className="flex items-center gap-3 shrink-0" ref={switcherRef}>
           <div className="relative">
             <button
@@ -194,9 +221,18 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                           : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#181C26]'
                       }`}
                     >
-                      <span className="w-8 h-8 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] flex items-center justify-center shrink-0">
-                        <Icon className="w-4 h-4" />
-                      </span>
+                      {app.vectorKey ? (
+                        <img
+                          src={`/api/app-icon.svg?app=${app.vectorKey}&v=2`}
+                          alt=""
+                          aria-hidden="true"
+                          className="w-8 h-8 rounded-lg shrink-0"
+                        />
+                      ) : (
+                        <span className="w-8 h-8 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] flex items-center justify-center shrink-0">
+                          <Icon className="w-4 h-4" />
+                        </span>
+                      )}
                       <span className="min-w-0">
                         <span className="block text-xs font-semibold truncate">{app.title}</span>
                         <span className="block text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -206,6 +242,16 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                     </a>
                   );
                 })}
+                {deferredInstallPrompt && (
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallPwa()}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/10 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>Pasang Aplikasi {brandLabel} (PWA)</span>
+                  </button>
+                )}
                 <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732]">
                   <a
                     href="https://vz.gay/services"
@@ -224,9 +270,14 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
           <a
             href="/"
             onClick={(e) => handleLink(e, subdomainMode === 'hub' ? 'hub' : subdomainMode)}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
           >
-            {brandLabel}
+            <img
+              src={`/api/app-icon.svg?app=${activeBrandKey}&v=2`}
+              alt={`Ikon ${brandLabel}`}
+              className="w-7 h-7 rounded-lg shrink-0"
+            />
+            <span>{brandLabel}</span>
           </a>
         </div>
 

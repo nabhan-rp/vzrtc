@@ -97,6 +97,8 @@ export function detectSubdomainMode(hostname: string): 'hub' | ServiceType {
   return 'hub';
 }
 
+export const resolveSubdomainMode = detectSubdomainMode;
+
 export function isProductionVzHost(hostname: string): boolean {
   const host = hostname.toLowerCase().trim().split(':')[0];
   return (

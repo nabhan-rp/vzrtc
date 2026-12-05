@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,7 +13,23 @@ import {
   filterPublicDirectoryItems,
   parseAllowlistEmails,
 } from './src/utils/accessPolicy';
-import { generateRandomSlug, normalizeRoomCode } from './src/utils/routing';
+import {
+  buildSubdomainWebManifest,
+  renderAppIconSvg,
+  renderOgCardSvg,
+} from './src/utils/ogSvgGenerator';
+import {
+  generateRandomSlug,
+  normalizeRoomCode,
+  resolveAppRoute,
+} from './src/utils/routing';
+import {
+  buildLlmsDiscoveryText,
+  buildMultiSubdomainSitemapXml,
+  buildRobotsTxt,
+  computeRtcSeoMetadata,
+  injectSsrSeoIntoHtml,
+} from './src/utils/seoManager';
 import {
   canOwnerReclaimTombstone,
   generatePersonalAccessKeys,
@@ -1402,6 +1419,74 @@ ${itemsXml}
     return res.status(201).json({ space: created });
   });
 
+  // ============================================================================
+  // Vector Brand Icons, OpenGraph 1200x630 Card, PWA Manifest & AI Crawler SEO
+  // ============================================================================
+  app.get(
+    ['/api/app-icon.svg', '/icon.svg', '/favicon.svg', '/favicon.ico', '/apple-touch-icon.png'],
+    (req: Request, res: Response) => {
+      const requestedApp = typeof req.query.app === 'string' ? req.query.app : null;
+      const maskable = req.query.maskable === '1' || req.path === '/apple-touch-icon.png';
+      const svg = renderAppIconSvg(requestedApp, { maskable, hostname: req.hostname });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.status(200).send(svg);
+    }
+  );
+
+  app.get('/api/og-card.svg', (req: Request, res: Response) => {
+    const requestedApp = typeof req.query.app === 'string' ? req.query.app : null;
+    const title = typeof req.query.title === 'string' ? req.query.title : undefined;
+    const subtitle = typeof req.query.subtitle === 'string' ? req.query.subtitle : undefined;
+    const svg = renderOgCardSvg({
+      app: requestedApp,
+      hostname: req.hostname,
+      title,
+      subtitle,
+    });
+    res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(svg);
+  });
+
+  app.get(['/manifest.webmanifest', '/manifest.json'], (req: Request, res: Response) => {
+    const requestedApp = typeof req.query.app === 'string' ? req.query.app : null;
+    const manifestObj = buildSubdomainWebManifest(req.hostname, requestedApp);
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(JSON.stringify(manifestObj, null, 2));
+  });
+
+  app.get('/robots.txt', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(buildRobotsTxt(req.hostname));
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    const publicEps = filterPublicDirectoryItems(episodesStore).map((ep) => ({
+      slug: ep.slug,
+      publishedAt: ep.publishedAt,
+    }));
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).send(buildMultiSubdomainSitemapXml(publicEps));
+  });
+
+  app.get(['/llms.txt', '/llms-full.txt', '/llvm.txt', '/llvm-full.txt'], (req: Request, res: Response) => {
+    const isFull = req.path === '/llms-full.txt' || req.path === '/llvm-full.txt';
+    const publicEps = filterPublicDirectoryItems(episodesStore).map((ep) => ({
+      slug: ep.slug,
+      title: ep.title,
+      showName: ep.showName,
+      hostName: ep.hostName,
+      description: ep.description,
+    }));
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).send(buildLlmsDiscoveryText(isFull ? 'full' : 'concise', publicEps));
+  });
+
   // Mount Vite dev middleware or production static assets
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -1412,9 +1497,30 @@ ${itemsXml}
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const rawIndexHtml = fs.existsSync(indexHtmlPath) ? fs.readFileSync(indexHtmlPath, 'utf-8') : '';
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req: Request, res: Response) => {
+      if (!rawIndexHtml) {
+        return res.sendFile(indexHtmlPath);
+      }
+      const route = resolveAppRoute(req.hostname, req.path);
+      let episodeMeta: CastEpisode | null = null;
+      if (route.view === 'cast' && route.entityCode) {
+        const cleanSlug = normalizeRoomCode(route.entityCode);
+        episodeMeta = episodesStore.find((ep) => ep.slug === cleanSlug || ep.id === cleanSlug) || null;
+      }
+      const seo = computeRtcSeoMetadata({
+        hostname: req.hostname,
+        pathname: req.path,
+        view: route.view,
+        entityCode: route.entityCode,
+        activeVisibility: episodeMeta?.visibility,
+        episode: episodeMeta,
+      });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', seo.robots);
+      return res.status(200).send(injectSsrSeoIntoHtml(rawIndexHtml, seo));
     });
   }
 
