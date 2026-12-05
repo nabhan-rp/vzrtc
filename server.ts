@@ -42,6 +42,7 @@ import {
   canExposeInPublicSsrMeta,
   computeRoomRecordingExpiry,
   evaluateDirectCastAccess,
+  evaluateSharedRecordingAccess,
   filterSynchronizedPublicCastItems,
   formatRemainingRetention,
   isRecordingExpired,
@@ -169,7 +170,10 @@ interface LocalRoomRecordingInternal {
   id: string;
   roomSlug: string;
   ownerSub: string;
+  ownerName: string;
   title: string;
+  visibility: 'private' | 'unlisted';
+  pinHash: string | null;
   mimeType: string;
   fileSizeBytes: number;
   durationSec: number;
@@ -179,7 +183,6 @@ interface LocalRoomRecordingInternal {
 }
 
 const localMediaBlobs = new Map<string, StoredMediaBlob>();
-const localRoomRecordings: LocalRoomRecordingInternal[] = [];
 const LOCAL_GRANT_SECRET = `${AUTH0_CLIENT_ID}:local-vz-rtc-grant`;
 
 function issueLocalCastGrant(slug: string, ttlSec = 7200): string {
@@ -203,6 +206,121 @@ function verifyLocalCastGrant(slug: string, rawGrant: string | null | undefined)
     return false;
   }
 }
+
+function issueLocalRecordingGrant(recordingId: string, ttlSec = 7200): string {
+  return issueLocalCastGrant(`rec:${recordingId}`, ttlSec);
+}
+
+function verifyLocalRecordingGrant(recordingId: string, rawGrant: string | null | undefined): boolean {
+  return verifyLocalCastGrant(`rec:${recordingId}`, rawGrant);
+}
+
+// Create a small valid WAV tone buffer for local dev recording streaming/download testing
+function createSampleWavBuffer(durationSec = 2): Buffer {
+  const sampleRate = 8000;
+  const numSamples = sampleRate * durationSec;
+  const buf = Buffer.alloc(44 + numSamples);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + numSamples, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate, 28);
+  buf.writeUInt16LE(1, 32);
+  buf.writeUInt16LE(8, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(numSamples, 40);
+  for (let i = 0; i < numSamples; i += 1) {
+    const val = Math.round(128 + 40 * Math.sin((2 * Math.PI * 440 * i) / sampleRate));
+    buf[44 + i] = Math.max(0, Math.min(255, val));
+  }
+  return buf;
+}
+
+const sampleRecBuffer = createSampleWavBuffer(3);
+localMediaBlobs.set('room/recordings/local/rec-shared-pin-2026.webm', {
+  buffer: sampleRecBuffer,
+  mimeType: 'audio/wav',
+});
+localMediaBlobs.set('room/recordings/local/rec-shared-open.webm', {
+  buffer: sampleRecBuffer,
+  mimeType: 'audio/wav',
+});
+localMediaBlobs.set('room/recordings/local/rec-private-owner.webm', {
+  buffer: sampleRecBuffer,
+  mimeType: 'audio/wav',
+});
+localMediaBlobs.set('room/recordings/local/rec-expired-7d.webm', {
+  buffer: sampleRecBuffer,
+  mimeType: 'audio/wav',
+});
+
+const nowBaseIso = new Date().toISOString();
+const localRoomRecordings: LocalRoomRecordingInternal[] = [
+  {
+    id: 'rec-shared-pin-2026',
+    roomSlug: 'rapat-pin-tim',
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    title: 'Rekaman Rapat Sinkronisasi Produk (Tautan Berbagi 7 Hari · PIN 2026)',
+    visibility: 'unlisted',
+    pinHash: hashPin('2026'),
+    mimeType: 'audio/wav',
+    fileSizeBytes: 2_450_000,
+    durationSec: 185,
+    r2ObjectKey: 'room/recordings/local/rec-shared-pin-2026.webm',
+    createdAt: nowBaseIso,
+    expiresAt: computeRoomRecordingExpiry(nowBaseIso),
+  },
+  {
+    id: 'rec-shared-open',
+    roomSlug: 'diskusi-komunitas-vz',
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Tim vz.gay',
+    title: 'Rekaman Diskusi Komunitas vz.gay (Tautan Berbagi 7 Hari Tanpa PIN)',
+    visibility: 'unlisted',
+    pinHash: null,
+    mimeType: 'audio/wav',
+    fileSizeBytes: 1_840_000,
+    durationSec: 140,
+    r2ObjectKey: 'room/recordings/local/rec-shared-open.webm',
+    createdAt: nowBaseIso,
+    expiresAt: computeRoomRecordingExpiry(nowBaseIso),
+  },
+  {
+    id: 'rec-private-owner',
+    roomSlug: 'rapat-pin-tim',
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    title: 'Rekaman Internal Pribadi (Hanya Pemilik)',
+    visibility: 'private',
+    pinHash: null,
+    mimeType: 'audio/wav',
+    fileSizeBytes: 3_120_000,
+    durationSec: 210,
+    r2ObjectKey: 'room/recordings/local/rec-private-owner.webm',
+    createdAt: nowBaseIso,
+    expiresAt: computeRoomRecordingExpiry(nowBaseIso),
+  },
+  {
+    id: 'rec-expired-7d',
+    roomSlug: 'rapat-pin-tim',
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    title: 'Rekaman Lama > 7 Hari (Otomatis 404)',
+    visibility: 'unlisted',
+    pinHash: null,
+    mimeType: 'audio/wav',
+    fileSizeBytes: 1_500_000,
+    durationSec: 95,
+    r2ObjectKey: 'room/recordings/local/rec-expired-7d.webm',
+    createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    expiresAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+  },
+];
 
 const COVER_EDGE = '/covers/cover-1.jpg';
 const COVER_MIC = '/covers/cover-2.jpg';
@@ -1895,11 +2013,16 @@ ${itemsXml}
       id: rec.id,
       roomSlug: rec.roomSlug,
       ownerSub: rec.ownerSub,
+      ownerName: rec.ownerName,
       title: rec.title,
+      visibility: rec.visibility,
+      hasPin: Boolean(rec.pinHash),
       mimeType: rec.mimeType,
       fileSizeBytes: rec.fileSizeBytes,
       durationSec: rec.durationSec,
       downloadUrl: `/api/room/recordings/${encodeURIComponent(rec.id)}/download`,
+      shareUrl:
+        rec.visibility === 'unlisted' ? `https://room.vz.gay/rec/${encodeURIComponent(rec.id)}` : undefined,
       createdAt: rec.createdAt,
       expiresAt: rec.expiresAt,
       remainingLabel: formatRemainingRetention(rec.expiresAt),
@@ -1924,7 +2047,7 @@ ${itemsXml}
     async (req: Request, res: Response) => {
       const verifiedUser = await resolveVerifiedAuth0User(req);
       if (!verifiedUser) {
-        return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menyimpan rekaman rapat.' });
+        return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menyimpan rekaman rapat ke Cloud 7 Hari.' });
       }
       const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       const rawMime = String(req.headers['content-type'] || 'video/webm');
@@ -1935,6 +2058,14 @@ ${itemsXml}
       const roomSlug = normalizeRoomCode(String(req.query.roomSlug || 'rapat')) || 'rapat';
       const title = String(req.query.title || '').trim().slice(0, 140) || `Rekaman Rapat ${roomSlug}`;
       const durationSec = Math.max(0, Math.round(Number(req.query.durationSec || 0)));
+      const rawVis = String(req.query.visibility || 'private').trim();
+      const visibility: 'private' | 'unlisted' = rawVis === 'unlisted' ? 'unlisted' : 'private';
+      const rawPin = String(req.query.pin || req.headers['x-vz-recording-pin'] || '').trim();
+      if (visibility === 'unlisted' && rawPin && (rawPin.length < 4 || rawPin.length > 16)) {
+        return res.status(400).json({ error: 'Kode PIN tautan berbagi rekaman harus 4 hingga 16 karakter.' });
+      }
+      const pinHash = visibility === 'unlisted' && rawPin ? hashPin(rawPin) : null;
+
       const id = `rec-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
       const r2ObjectKey = `room/recordings/local/${id}.${validation.extension}`;
       const createdAt = new Date().toISOString();
@@ -1945,7 +2076,10 @@ ${itemsXml}
         id,
         roomSlug,
         ownerSub: verifiedUser.sub,
+        ownerName: verifiedUser.name,
         title,
+        visibility,
+        pinHash,
         mimeType: validation.normalizedMime,
         fileSizeBytes: rawBuf.byteLength,
         durationSec,
@@ -1954,33 +2088,263 @@ ${itemsXml}
         expiresAt,
       };
       localRoomRecordings.unshift(rec);
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
       return res.status(201).json({ recording: toPublicRoomRecording(rec) });
     }
   );
 
-  app.get('/api/room/recordings/:id/download', async (req: Request, res: Response) => {
+  // Resolve 7-day shared recording (/api/room/recordings/:id/resolve) — Auto 404 on expiry or private non-owner
+  app.get('/api/room/recordings/:id/resolve', async (req: Request, res: Response) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+
+    const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({
+        notFound: true,
+        error: 'Rekaman tidak ditemukan atau telah kedaluwarsa setelah 7 hari (404).',
+      });
+    }
+    const rec = localRoomRecordings[idx];
+    if (isRecordingExpired(rec.expiresAt)) {
+      localMediaBlobs.delete(rec.r2ObjectKey);
+      localRoomRecordings.splice(idx, 1);
+      return res.status(404).json({
+        notFound: true,
+        isExpired: true,
+        error: 'Tautan rekaman ini telah melewati masa simpan 7 hari dan berkas telah dihapus otomatis (404).',
+      });
+    }
+
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const hasValidPinGrant = verifyLocalRecordingGrant(rec.id, rawGrant);
+
+    const decision = evaluateSharedRecordingAccess(
+      {
+        ownerSub: rec.ownerSub,
+        visibility: rec.visibility,
+        hasPin: Boolean(rec.pinHash),
+        expiresAt: rec.expiresAt,
+      },
+      verifiedUser?.sub,
+      { hasValidPinGrant }
+    );
+
+    if (decision.status === 'not_found') {
+      return res.status(404).json({
+        notFound: true,
+        error: decision.reason || 'Rekaman tidak ditemukan (404).',
+      });
+    }
+
+    const effectiveGrant =
+      decision.allowed && (rec.pinHash || rec.visibility === 'private')
+        ? rawGrant && hasValidPinGrant
+          ? rawGrant
+          : issueLocalRecordingGrant(rec.id)
+        : undefined;
+    const grantQuery = effectiveGrant ? `?grant=${encodeURIComponent(effectiveGrant)}` : '';
+
+    return res.status(decision.httpStatus).json({
+      status: decision.status,
+      allowed: decision.allowed,
+      isOwner: decision.isOwner,
+      mediaGrant: effectiveGrant,
+      recording: {
+        id: rec.id,
+        roomSlug: rec.roomSlug,
+        ownerName: rec.ownerName,
+        title: rec.title,
+        visibility: rec.visibility,
+        hasPin: Boolean(rec.pinHash),
+        mimeType: rec.mimeType,
+        fileSizeBytes: rec.fileSizeBytes,
+        durationSec: rec.durationSec,
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+        remainingLabel: formatRemainingRetention(rec.expiresAt),
+        isExpired: false,
+        requiresPin: decision.status === 'requires_pin',
+        streamUrl: decision.allowed
+          ? `/api/room/recordings/${encodeURIComponent(rec.id)}/stream${grantQuery}`
+          : undefined,
+        downloadUrl: decision.allowed
+          ? `/api/room/recordings/${encodeURIComponent(rec.id)}/download${grantQuery}`
+          : undefined,
+      },
+    });
+  });
+
+  // Verify PIN for 7-day shared recording (/api/room/recordings/:id/verify)
+  app.post('/api/room/recordings/:id/verify', async (req: Request, res: Response) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+
+    const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ notFound: true, error: 'Rekaman tidak ditemukan (404).' });
+    }
+    const rec = localRoomRecordings[idx];
+    if (isRecordingExpired(rec.expiresAt)) {
+      localMediaBlobs.delete(rec.r2ObjectKey);
+      localRoomRecordings.splice(idx, 1);
+      return res.status(404).json({
+        notFound: true,
+        isExpired: true,
+        error: 'Rekaman telah melewati masa simpan 7 hari (404).',
+      });
+    }
+
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const isOwner = Boolean(verifiedUser && verifiedUser.sub === rec.ownerSub);
+    if (rec.visibility === 'private' && !isOwner) {
+      return res.status(404).json({ notFound: true, error: 'Rekaman tidak ditemukan (404).' });
+    }
+
+    const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    if (rec.pinHash && !isOwner) {
+      const rlKey = `rtc:pinrl:${getClientIp(req)}:room:rec-${rec.id}`;
+      const rl = pinRateLimiter.check(rlKey);
+      if (rl.blocked) {
+        res.setHeader('Retry-After', String(rl.retryAfterSec));
+        return res.status(429).json({
+          error: `Terlalu banyak percobaan PIN salah. Tunggu ${rl.retryAfterSec} detik.`,
+        });
+      }
+      if (!verifyPinHash(rawPin, rec.pinHash)) {
+        pinRateLimiter.recordFailure(rlKey);
+        return res.status(403).json({
+          error: 'Kode PIN rekaman tidak sesuai. Periksa kembali PIN dari penyelenggara.',
+        });
+      }
+      pinRateLimiter.clear(rlKey);
+    }
+
+    const mediaGrant = issueLocalRecordingGrant(rec.id);
+    const grantQuery = `?grant=${encodeURIComponent(mediaGrant)}`;
+    return res.json({
+      allowed: true,
+      mediaGrant,
+      streamUrl: `/api/room/recordings/${encodeURIComponent(rec.id)}/stream${grantQuery}`,
+      downloadUrl: `/api/room/recordings/${encodeURIComponent(rec.id)}/download${grantQuery}`,
+    });
+  });
+
+  // Stream & Download 7-day recording with HTTP Range support & strict 404 expiry
+  app.get('/api/room/recordings/:id/:mode(stream|download)', async (req: Request, res: Response) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+
+    const mode = req.params.mode === 'stream' ? 'stream' : 'download';
+    const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ notFound: true, error: 'Rekaman rapat tidak ditemukan (404).' });
+    const rec = localRoomRecordings[idx];
+    if (isRecordingExpired(rec.expiresAt)) {
+      localMediaBlobs.delete(rec.r2ObjectKey);
+      localRoomRecordings.splice(idx, 1);
+      return res.status(404).json({
+        notFound: true,
+        isExpired: true,
+        error: 'Masa simpan 7 hari telah berakhir dan rekaman telah dihapus otomatis (404).',
+      });
+    }
+
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const hasValidPinGrant = verifyLocalRecordingGrant(rec.id, rawGrant);
+
+    const decision = evaluateSharedRecordingAccess(
+      {
+        ownerSub: rec.ownerSub,
+        visibility: rec.visibility,
+        hasPin: Boolean(rec.pinHash),
+        expiresAt: rec.expiresAt,
+      },
+      verifiedUser?.sub,
+      { hasValidPinGrant }
+    );
+
+    if (!decision.allowed) {
+      return res.status(decision.httpStatus).json({ error: decision.reason || 'Akses rekaman ditolak.' });
+    }
+
+    const blob = localMediaBlobs.get(rec.r2ObjectKey);
+    if (!blob) return res.status(404).json({ notFound: true, error: 'Berkas rekaman tidak ditemukan (404).' });
+    const ext = rec.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const total = blob.buffer.byteLength;
+
+    res.setHeader('Content-Type', rec.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (mode === 'download') {
+      res.setHeader('Content-Disposition', `attachment; filename="${rec.roomSlug}-${rec.id}.${ext}"`);
+    }
+
+    const rangeHeader = req.headers.range;
+    if (mode === 'stream' && rangeHeader) {
+      const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        if (start < total && start <= end) {
+          const chunk = blob.buffer.subarray(start, end + 1);
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(chunk.byteLength));
+          return res.send(chunk);
+        }
+      }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    return res.send(blob.buffer);
+  });
+
+  app.patch('/api/room/recordings/:id', async (req: Request, res: Response) => {
     const verifiedUser = await resolveVerifiedAuth0User(req);
     if (!verifiedUser) {
-      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengunduh rekaman rapat.' });
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengubah pengaturan rekaman.' });
     }
     const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Rekaman rapat tidak ditemukan.' });
+    if (idx === -1) return res.status(404).json({ error: 'Rekaman tidak ditemukan (404).' });
     const rec = localRoomRecordings[idx];
     if (rec.ownerSub !== verifiedUser.sub) {
-      return res.status(403).json({ error: 'Anda tidak memiliki izin mengunduh rekaman ini.' });
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah rekaman ini.' });
     }
     if (isRecordingExpired(rec.expiresAt)) {
       localMediaBlobs.delete(rec.r2ObjectKey);
       localRoomRecordings.splice(idx, 1);
-      return res.status(410).json({ error: 'Masa simpan 7 hari telah berakhir dan rekaman telah dihapus.' });
+      return res.status(404).json({ error: 'Rekaman telah melewati masa simpan 7 hari (404).' });
     }
-    const blob = localMediaBlobs.get(rec.r2ObjectKey);
-    if (!blob) return res.status(404).json({ error: 'Berkas rekaman tidak ditemukan.' });
-    const ext = rec.mimeType.includes('mp4') ? 'mp4' : 'webm';
-    res.setHeader('Content-Type', rec.mimeType);
-    res.setHeader('Content-Disposition', `attachment; filename="${rec.roomSlug}-${rec.id}.${ext}"`);
-    res.setHeader('Cache-Control', 'private, no-store');
-    return res.send(blob.buffer);
+
+    const body = (req.body ?? {}) as {
+      visibility?: 'private' | 'unlisted';
+      pin?: string | null;
+      clearPin?: boolean;
+    };
+    if (body.visibility === 'unlisted' || body.visibility === 'private') {
+      rec.visibility = body.visibility;
+    }
+    if (rec.visibility === 'private' || body.clearPin) {
+      rec.pinHash = null;
+    } else if (typeof body.pin === 'string' && body.pin.trim()) {
+      const trimmedPin = body.pin.trim();
+      if (trimmedPin.length < 4 || trimmedPin.length > 16) {
+        return res.status(400).json({ error: 'Kode PIN rekaman harus 4 hingga 16 karakter.' });
+      }
+      rec.pinHash = hashPin(trimmedPin);
+    }
+    return res.json({ recording: toPublicRoomRecording(rec) });
   });
 
   app.delete('/api/room/recordings/:id', async (req: Request, res: Response) => {

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCanonicalRecordingShareUrl,
   buildCanonicalShareUrl,
+  buildLocalRecordingSharePath,
   buildSlugSuggestionFromTitle,
   extractInviteKeyFromInput,
   formatDurationClock,
@@ -24,6 +26,16 @@ test('resolveAppRoute locks dedicated subdomains to their own service and suppor
     view: 'room',
     entityCode: '8kLm2Xq9',
     subdomainMode: 'room',
+  });
+  assert.deepEqual(resolveAppRoute('room.vz.gay', '/rec/rec-7d-xyz'), {
+    view: 'room',
+    recordingId: 'rec-7d-xyz',
+    subdomainMode: 'room',
+  });
+  assert.deepEqual(resolveAppRoute('localhost', '/room/rec/rec-7d-xyz'), {
+    view: 'room',
+    recordingId: 'rec-7d-xyz',
+    subdomainMode: 'hub',
   });
   assert.deepEqual(resolveAppRoute('cast.vz.gay', '/e/episode-satu'), {
     view: 'cast',
@@ -100,6 +112,10 @@ test('resolveCrossSubdomainRedirect catches manual cross-service sub-slash URLs 
     resolveCrossSubdomainRedirect('cast.vz.gay', '/r/rapat-salah-host'),
     'https://room.vz.gay/r/rapat-salah-host'
   );
+  assert.equal(
+    resolveCrossSubdomainRedirect('cast.vz.gay', '/rec/rec-123'),
+    'https://room.vz.gay/rec/rec-123'
+  );
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/'), null);
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/e/episode-01'), null);
   assert.equal(resolveCrossSubdomainRedirect('cast.vz.gay', '/dashboard'), null);
@@ -114,6 +130,9 @@ test('buildCanonicalShareUrl generates proper subdomain invite URLs and concise 
     'https://room.vz.gay/r/8kLm2Xq9?key=pk_Abc123XYZ789'
   );
   assert.equal(buildCanonicalShareUrl('cast', 'suara-komunitas'), 'https://cast.vz.gay/e/suara-komunitas');
+  assert.equal(buildCanonicalRecordingShareUrl('rec-7d-xyz'), 'https://room.vz.gay/rec/rec-7d-xyz');
+  assert.equal(buildLocalRecordingSharePath('rec-7d-xyz', 'localhost'), '/room/rec/rec-7d-xyz');
+  assert.equal(buildLocalRecordingSharePath('rec-7d-xyz', 'room.vz.gay'), '/rec/rec-7d-xyz');
 });
 
 test('generateRandomSlug produces 8-char case-sensitive alphanumeric code and buildSlugSuggestionFromTitle creates hyphenated suggestion', () => {
@@ -178,5 +197,6 @@ test('rtc.vz.gay serves hub on / and /beranda while dedicated subdomains stay lo
     'https://room.vz.gay/r/rapat-tim'
   );
 });
+
 
 

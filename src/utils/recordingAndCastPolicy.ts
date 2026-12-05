@@ -331,3 +331,130 @@ export function canExposeInPublicSsrMeta(
   if (companionLink.visibility && companionLink.visibility !== 'public') return false;
   return true;
 }
+
+export interface SharedRecordingAccessDecision {
+  status: 'allowed' | 'requires_pin' | 'not_found';
+  allowed: boolean;
+  isOwner: boolean;
+  isExpired: boolean;
+  httpStatus: 200 | 403 | 404;
+  robotsHeader: 'noindex, nofollow';
+  reason?: string;
+}
+
+/**
+ * Evaluates access to a 7-day temporary cloud recording (/rec/:recordingId).
+ * - If expired (>= 7 days), ALWAYS returns 404 File Not Found (and triggers R2/D1 cleanup).
+ * - If visibility === 'private', ONLY the authenticated owner (matching ownerSub) can access;
+ *   everyone else receives 404 File Not Found so private recordings cannot be enumerated.
+ * - If visibility === 'unlisted' (shared link), ALWAYS enforces `noindex, nofollow`.
+ *   If hasPin is true and caller is neither owner nor holds a verified PIN grant, returns 403 `requires_pin`.
+ */
+export function evaluateSharedRecordingAccess(
+  recording: {
+    ownerSub: string;
+    visibility: 'private' | 'unlisted' | 'public';
+    hasPin: boolean;
+    expiresAt: string | null | undefined;
+  } | null | undefined,
+  verifiedUserSub?: string | null,
+  options?: {
+    hasValidPinGrant?: boolean;
+    nowMs?: number;
+  }
+): SharedRecordingAccessDecision {
+  const robotsHeader = 'noindex, nofollow' as const;
+  if (!recording) {
+    return {
+      status: 'not_found',
+      allowed: false,
+      isOwner: false,
+      isExpired: false,
+      httpStatus: 404,
+      robotsHeader,
+      reason: 'Rekaman tidak ditemukan atau telah melewati batas penyimpanan 7 hari (404).',
+    };
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  if (isRecordingExpired(recording.expiresAt, nowMs)) {
+    return {
+      status: 'not_found',
+      allowed: false,
+      isOwner: false,
+      isExpired: true,
+      httpStatus: 404,
+      robotsHeader,
+      reason: 'Rekaman ini telah melewati masa simpan 7 hari dan otomatis dihapus dari server (404).',
+    };
+  }
+
+  const callerSub = (verifiedUserSub || '').trim();
+  const isOwner = Boolean(callerSub && recording.ownerSub && callerSub === recording.ownerSub.trim());
+
+  if (recording.visibility === 'private') {
+    if (isOwner) {
+      return {
+        status: 'allowed',
+        allowed: true,
+        isOwner: true,
+        isExpired: false,
+        httpStatus: 200,
+        robotsHeader,
+      };
+    }
+    return {
+      status: 'not_found',
+      allowed: false,
+      isOwner: false,
+      isExpired: false,
+      httpStatus: 404,
+      robotsHeader,
+      reason: 'Rekaman ini bersifat pribadi atau tidak ditemukan (404).',
+    };
+  }
+
+  // visibility === 'unlisted' (shared link with noindex, nofollow)
+  if (recording.hasPin && !isOwner && !options?.hasValidPinGrant) {
+    return {
+      status: 'requires_pin',
+      allowed: false,
+      isOwner: false,
+      isExpired: false,
+      httpStatus: 403,
+      robotsHeader,
+      reason: 'Masukkan Kode PIN dari penyelenggara untuk membuka atau mengunduh rekaman 7 hari ini.',
+    };
+  }
+
+  return {
+    status: 'allowed',
+    allowed: true,
+    isOwner,
+    isExpired: false,
+    httpStatus: 200,
+    robotsHeader,
+  };
+}
+
+/**
+ * Builds a clean download filename for a local or 7-day cloud recording.
+ */
+export function buildRecordingFilename(
+  slugOrTitle: string,
+  mimeType: string,
+  captureMode: 'audio_only' | 'screen_video' = 'audio_only'
+): string {
+  const safeBase =
+    (slugOrTitle || 'rekaman-vz')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 48) || 'rekaman-vz';
+  const ext = (mimeType || '').toLowerCase().includes('mp4') ? 'mp4' : 'webm';
+  const suffix = captureMode === 'screen_video' || (mimeType || '').startsWith('video/') ? 'layar' : 'audio';
+  return `${safeBase}-rekaman-${suffix}.${ext}`;
+}
+

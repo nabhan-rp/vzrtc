@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   MAX_MEDIA_UPLOAD_BYTES,
   ROOM_RECORDING_RETENTION_DAYS,
+  buildRecordingFilename,
   canExposeInPublicSsrMeta,
   computeRoomRecordingExpiry,
   evaluateDirectCastAccess,
+  evaluateSharedRecordingAccess,
   filterSynchronizedPublicCastItems,
   formatRemainingRetention,
   isRecordingExpired,
@@ -142,3 +144,76 @@ test('validateMediaUploadMeta accepts valid audio/video MIME types and rejects e
   assert.equal(validateMediaUploadMeta('cast_audio', 'application/javascript', 500).valid, false);
   assert.equal(validateMediaUploadMeta('room_recording', 'text/html', 500).valid, false);
 });
+
+test('evaluateSharedRecordingAccess enforces private 404, unlisted PIN gate, noindex/nofollow, and automatic 404 after 7 days', () => {
+  const created = '2026-06-01T00:00:00.000Z';
+  const expiresAt = computeRoomRecordingExpiry(created);
+  const validNow = Date.parse('2026-06-04T00:00:00.000Z');
+  const expiredNow = Date.parse('2026-06-08T00:00:01.000Z');
+
+  // 1. Private recording -> 404 for anonymous/other users, 200 for owner
+  const privateRec = {
+    ownerSub: 'auth0|owner-1',
+    visibility: 'private' as const,
+    hasPin: false,
+    expiresAt,
+  };
+  const anonOnPrivate = evaluateSharedRecordingAccess(privateRec, null, { nowMs: validNow });
+  assert.equal(anonOnPrivate.httpStatus, 404);
+  assert.equal(anonOnPrivate.status, 'not_found');
+  assert.equal(anonOnPrivate.robotsHeader, 'noindex, nofollow');
+
+  const ownerOnPrivate = evaluateSharedRecordingAccess(privateRec, 'auth0|owner-1', { nowMs: validNow });
+  assert.equal(ownerOnPrivate.httpStatus, 200);
+  assert.equal(ownerOnPrivate.allowed, true);
+  assert.equal(ownerOnPrivate.isOwner, true);
+
+  // 2. Shared (unlisted) recording without PIN -> 200 for anyone within 7 days, always noindex, nofollow
+  const sharedNoPin = {
+    ownerSub: 'auth0|owner-1',
+    visibility: 'unlisted' as const,
+    hasPin: false,
+    expiresAt,
+  };
+  const visitorNoPin = evaluateSharedRecordingAccess(sharedNoPin, null, { nowMs: validNow });
+  assert.equal(visitorNoPin.httpStatus, 200);
+  assert.equal(visitorNoPin.allowed, true);
+  assert.equal(visitorNoPin.robotsHeader, 'noindex, nofollow');
+
+  // 3. Shared (unlisted) recording with PIN -> 403 requires_pin until grant verified
+  const sharedWithPin = {
+    ownerSub: 'auth0|owner-1',
+    visibility: 'unlisted' as const,
+    hasPin: true,
+    expiresAt,
+  };
+  const visitorNeedPin = evaluateSharedRecordingAccess(sharedWithPin, null, { nowMs: validNow });
+  assert.equal(visitorNeedPin.httpStatus, 403);
+  assert.equal(visitorNeedPin.status, 'requires_pin');
+
+  const visitorUnlockedPin = evaluateSharedRecordingAccess(sharedWithPin, null, {
+    nowMs: validNow,
+    hasValidPinGrant: true,
+  });
+  assert.equal(visitorUnlockedPin.httpStatus, 200);
+  assert.equal(visitorUnlockedPin.allowed, true);
+
+  // 4. After 7 days -> ALWAYS 404 File Not Found even for owner or unlocked grant
+  const expiredDecision = evaluateSharedRecordingAccess(sharedWithPin, 'auth0|owner-1', {
+    nowMs: expiredNow,
+    hasValidPinGrant: true,
+  });
+  assert.equal(expiredDecision.httpStatus, 404);
+  assert.equal(expiredDecision.status, 'not_found');
+  assert.equal(expiredDecision.isExpired, true);
+
+  assert.equal(
+    buildRecordingFilename('Rapat Tim Produk', 'video/webm;codecs=vp8,opus', 'screen_video'),
+    'rapat-tim-produk-rekaman-layar.webm'
+  );
+  assert.equal(
+    buildRecordingFilename('diskusi-cast', 'audio/mp4', 'audio_only'),
+    'diskusi-cast-rekaman-audio.mp4'
+  );
+});
+

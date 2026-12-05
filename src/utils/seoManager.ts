@@ -402,6 +402,8 @@ export function buildRobotsTxt(hostname: string): string {
     'Disallow: /dashboard',
     'Disallow: /c/',
     'Disallow: /r/',
+    'Disallow: /rec/',
+    'Disallow: /room/rec/',
     'Disallow: /*?key=*',
     'Disallow: /*&key=*',
     'Disallow: /api/links/',

@@ -7,6 +7,7 @@ import { HubOverview } from './components/HubOverview';
 import { VzTalkView } from './components/VzTalkView';
 import { VzRoomView } from './components/VzRoomView';
 import { VzCastView } from './components/VzCastView';
+import { SharedRecordingView } from './components/SharedRecordingView';
 import { DashboardView } from './components/DashboardView';
 import { GuideView } from './components/GuideView';
 import { ChangelogView } from './components/ChangelogView';
@@ -90,10 +91,10 @@ function AppShell() {
       pathname: window.location.pathname,
       view: route.view,
       entityCode: route.entityCode,
-      activeVisibility,
+      activeVisibility: route.recordingId ? 'unlisted' : activeVisibility,
     });
     applyClientSeoMetadata(seo);
-  }, [route.view, route.subdomainMode, route.entityCode, activeVisibility]);
+  }, [route.view, route.subdomainMode, route.entityCode, route.recordingId, activeVisibility]);
 
   const navigate = useCallback((view: ServiceView, entityCode?: string) => {
     const action = resolveServiceNavigationAction(window.location.hostname, view, entityCode);
@@ -149,7 +150,13 @@ function AppShell() {
         {route.view === 'talk' && (
           <VzTalkView initialCallCode={route.entityCode} onNavigate={(v) => navigate(v)} />
         )}
-        {route.view === 'room' && (
+        {route.view === 'room' && route.recordingId && (
+          <SharedRecordingView
+            recordingId={route.recordingId}
+            onBack={() => navigate('room')}
+          />
+        )}
+        {route.view === 'room' && !route.recordingId && (
           <VzRoomView
             initialRoomCode={route.entityCode}
             onDescriptorChange={(desc) => setActiveVisibility(desc?.visibility)}

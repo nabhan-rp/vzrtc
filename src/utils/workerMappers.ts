@@ -50,8 +50,10 @@ export interface WorkerRoomRecordingRow {
   room_slug: string;
   session_id?: string | null;
   owner_sub: string;
+  owner_name?: string | null;
   title: string;
   visibility: LinkVisibility;
+  pin_hash?: string | null;
   r2_object_key: string;
   mime_type?: string | null;
   file_size_bytes: number;
@@ -440,15 +442,21 @@ export function mapDbRowToRoomRecording(
   nowMs = Date.now()
 ): RoomRecording {
   const expiresAt = row.expires_at || computeRoomRecordingExpiry(row.created_at);
+  const visibility: 'private' | 'unlisted' = row.visibility === 'unlisted' ? 'unlisted' : 'private';
   return {
     id: row.recording_id,
     roomSlug: row.room_slug,
     ownerSub: row.owner_sub,
+    ownerName: row.owner_name || 'Penyelenggara vz.gay',
     title: row.title,
+    visibility,
+    hasPin: Boolean(row.pin_hash),
     mimeType: row.mime_type || 'video/webm',
     fileSizeBytes: Number(row.file_size_bytes || 0),
     durationSec: Number(row.duration_sec || 0),
     downloadUrl: `/api/room/recordings/${encodeURIComponent(row.recording_id)}/download`,
+    shareUrl:
+      visibility === 'unlisted' ? `https://room.vz.gay/rec/${encodeURIComponent(row.recording_id)}` : undefined,
     createdAt: row.created_at,
     expiresAt,
     remainingLabel: formatRemainingRetention(expiresAt, nowMs),

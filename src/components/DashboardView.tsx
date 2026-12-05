@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  EyeOff,
   Globe,
   HardDrive,
   History,
@@ -42,7 +43,9 @@ import type {
 import { useAuth0Vz } from '../context/Auth0Context';
 import { ConfirmActionModal } from './ConfirmActionModal';
 import {
+  buildCanonicalRecordingShareUrl,
   buildCanonicalShareUrl,
+  buildLocalRecordingSharePath,
   buildSlugSuggestionFromTitle,
   formatDurationClock,
   generateRandomSlug,
@@ -100,6 +103,11 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
   const [revokedLinks, setRevokedLinks] = useState<ManagedLink[]>([]);
   const [roomRecordings, setRoomRecordings] = useState<RoomRecording[]>([]);
   const [downloadingRecId, setDownloadingRecId] = useState<string | null>(null);
+  const [updatingRecId, setUpdatingRecId] = useState<string | null>(null);
+  const [copiedRecShareId, setCopiedRecShareId] = useState<string | null>(null);
+  const [editingRecAccessId, setEditingRecAccessId] = useState<string | null>(null);
+  const [recPinDraft, setRecPinDraft] = useState('');
+  const [recAccessError, setRecAccessError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'active' | 'history' | 'recordings'>('active');
   const [loadingLinks, setLoadingLinks] = useState(false);
   const [serviceFilter, setServiceFilter] = useState<'all' | ServiceType>('all');
@@ -472,6 +480,38 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     } finally {
       setDownloadingRecId(null);
+    }
+  };
+
+  const handleUpdateRecordingAccess = async (
+    recording: RoomRecording,
+    patch: { visibility?: 'private' | 'unlisted'; pin?: string; clearPin?: boolean }
+  ) => {
+    if (updatingRecId === recording.id) return;
+    setRecAccessError(null);
+    if (patch.pin && (patch.pin.length < 4 || patch.pin.length > 16)) {
+      setRecAccessError('PIN rekaman harus terdiri dari 4 hingga 16 karakter.');
+      return;
+    }
+    setUpdatingRecId(recording.id);
+    try {
+      const res = await authFetch(`/api/room/recordings/${encodeURIComponent(recording.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json().catch(() => ({}))) as { recording?: RoomRecording; error?: string };
+      if (!res.ok || !data.recording) {
+        setRecAccessError(data.error || 'Gagal memperbarui pengaturan akses rekaman.');
+        return;
+      }
+      setRoomRecordings((prev) =>
+        prev.map((item) => (item.id === recording.id ? data.recording! : item))
+      );
+      setRecPinDraft('');
+      setEditingRecAccessId(null);
+    } finally {
+      setUpdatingRecId(null);
     }
   };
 
@@ -857,96 +897,230 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
           </div>
         ) : (
           <div className="space-y-3">
-            {roomRecordings.map((rec) => (
-              <div
-                key={rec.id}
-                className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-              >
-                <div className="flex items-start gap-3.5 min-w-0">
-                  <div className="w-10 h-10 rounded-lg border border-rose-500/30 bg-rose-500/10 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
-                    <Video className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-white truncate">
-                        {rec.title}
-                      </h3>
-                      <span className="font-mono text-[11px] font-medium px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 tabular-nums">
-                        {rec.remainingLabel || 'Maks 7 hari'}
-                      </span>
+            {roomRecordings.map((rec) => {
+              const isSharedUnlisted = rec.visibility === 'unlisted';
+              const shareUrl = rec.shareUrl || buildCanonicalRecordingShareUrl(rec.id);
+              const isEditingPin = editingRecAccessId === rec.id;
+              return (
+                <div
+                  key={rec.id}
+                  data-testid={`dashboard-recording-item-${rec.id}`}
+                  className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-4 sm:p-5 space-y-3"
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div className="w-10 h-10 rounded-lg border border-rose-500/30 bg-rose-500/10 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
+                        <Video className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-white truncate">
+                            {rec.title}
+                          </h3>
+                          <span className="font-mono text-[11px] font-medium px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 tabular-nums">
+                            {rec.remainingLabel || 'Maks 7 hari'}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                              isSharedUnlisted
+                                ? 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                                : 'border-slate-300 dark:border-[#2A3040] bg-slate-100 dark:bg-[#191E2A] text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {isSharedUnlisted ? (
+                              <>
+                                <EyeOff className="w-3 h-3" />
+                                <span>Dibagikan · noindex, nofollow{rec.hasPin ? ' · PIN Aktif' : ''}</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3 h-3" />
+                                <span>Pribadi (Hanya Pemilik)</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <p className="font-mono text-xs text-blue-600 dark:text-blue-400 truncate">
+                          {isSharedUnlisted ? shareUrl : `room.vz.gay/r/${rec.roomSlug} (Tautan Rekaman Pribadi)`}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          <span>{formatDurationClock(rec.durationSec)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{Math.max(0.01, rec.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-sans">
+                            Otomatis 404 setelah {new Date(rec.expiresAt).toLocaleString('id-ID')}
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                    <p className="font-mono text-xs text-blue-600 dark:text-blue-400 truncate">
-                      room.vz.gay/r/{rec.roomSlug}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                      <span>{formatDurationClock(rec.durationSec)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{(rec.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-sans">
-                        Kedaluwarsa {new Date(rec.expiresAt).toLocaleString('id-ID')}
-                      </span>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {isSharedUnlisted && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(shareUrl).catch(() => {});
+                              setCopiedRecShareId(rec.id);
+                              setTimeout(() => setCopiedRecShareId(null), 2000);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                          >
+                            {copiedRecShareId === rec.id ? (
+                              <Check className="w-3.5 h-3.5" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>{copiedRecShareId === rec.id ? 'Disalin' : 'Salin Tautan 7 Hari'}</span>
+                          </button>
+                          <a
+                            href={buildLocalRecordingSharePath(rec.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-400/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 text-xs font-medium whitespace-nowrap"
+                          >
+                            <span>Buka Pemutar</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={updatingRecId === rec.id}
+                        onClick={() =>
+                          void handleUpdateRecordingAccess(rec, {
+                            visibility: isSharedUnlisted ? 'private' : 'unlisted',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
+                      >
+                        {updatingRecId === rec.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : isSharedUnlisted ? (
+                          <Lock className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isSharedUnlisted ? 'Ubah ke Pribadi' : 'Bagikan (noindex)'}</span>
+                      </button>
+
+                      {isSharedUnlisted && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingRecAccessId(isEditingPin ? null : rec.id);
+                            setRecPinDraft('');
+                            setRecAccessError(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>{rec.hasPin ? 'Ubah / Hapus PIN' : 'Pasang PIN'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={downloadingRecId === rec.id}
+                        onClick={() => void handleDownloadRecording(rec)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                      >
+                        {downloadingRecId === rec.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Unduh</span>
+                      </button>
+
+                      <a
+                        href="https://drive.google.com/drive/my-drive"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                      >
+                        <span>Google Drive</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+
+                      <a
+                        href="https://onedrive.live.com/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                      >
+                        <span>OneDrive</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+
+                      <a
+                        href="https://disk.yandex.com/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                      >
+                        <span>Yandex Disk</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={() => requestConfirm({ kind: 'delete_recording', recording: rec })}
+                        aria-label={`Hapus rekaman ${rec.title}`}
+                        title="Hapus rekaman sekarang"
+                        className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
+
+                  {isEditingPin && (
+                    <div className="pt-3 border-t border-slate-200 dark:border-[#232732] flex flex-wrap items-center gap-2">
+                      <input
+                        type="password"
+                        value={recPinDraft}
+                        onChange={(e) => setRecPinDraft(e.target.value)}
+                        placeholder="PIN baru (4-16 karakter)..."
+                        aria-label="PIN baru untuk tautan rekaman 7 hari"
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-slate-50 dark:bg-[#0D1017] text-xs font-mono text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={updatingRecId === rec.id || !recPinDraft.trim()}
+                        onClick={() =>
+                          void handleUpdateRecordingAccess(rec, {
+                            visibility: 'unlisted',
+                            pin: recPinDraft.trim(),
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer"
+                      >
+                        Simpan PIN
+                      </button>
+                      {rec.hasPin && (
+                        <button
+                          type="button"
+                          disabled={updatingRecId === rec.id}
+                          onClick={() =>
+                            void handleUpdateRecordingAccess(rec, {
+                              visibility: 'unlisted',
+                              clearPin: true,
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-medium cursor-pointer"
+                        >
+                          Hapus PIN
+                        </button>
+                      )}
+                      {recAccessError && (
+                        <span className="text-xs text-rose-600 dark:text-rose-400">{recAccessError}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    disabled={downloadingRecId === rec.id}
-                    onClick={() => void handleDownloadRecording(rec)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
-                  >
-                    {downloadingRecId === rec.id ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    <span>Unduh</span>
-                  </button>
-
-                  <a
-                    href="https://drive.google.com/drive/my-drive"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
-                  >
-                    <span>Google Drive</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-
-                  <a
-                    href="https://onedrive.live.com/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
-                  >
-                    <span>OneDrive</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-
-                  <a
-                    href="https://disk.yandex.com/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
-                  >
-                    <span>Yandex Disk</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-
-                  <button
-                    type="button"
-                    onClick={() => requestConfirm({ kind: 'delete_recording', recording: rec })}
-                    aria-label={`Hapus rekaman ${rec.title}`}
-                    title="Hapus rekaman sekarang"
-                    className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )
       ) : activeTab === 'history' ? (

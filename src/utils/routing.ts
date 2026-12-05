@@ -3,6 +3,7 @@ import type { LinkVisibility, ServiceType, ServiceView } from '../types/rtc';
 export interface ParsedAppRoute {
   view: ServiceView;
   entityCode?: string;
+  recordingId?: string;
   subdomainMode: 'hub' | ServiceType;
 }
 
@@ -133,18 +134,24 @@ export function resolveCrossSubdomainRedirect(hostname: string, pathname: string
     return second ? `https://talk.vz.gay/c/${second}` : 'https://talk.vz.gay/';
   }
   if (first === 'room') {
+    if ((segments[1] || '').toLowerCase() === 'rec' && segments[2]) {
+      return `https://room.vz.gay/rec/${normalizeRoomCode(segments[2])}`;
+    }
     return second ? `https://room.vz.gay/r/${second}` : 'https://room.vz.gay/';
   }
   if (first === 'cast') {
     return second ? `https://cast.vz.gay/e/${second}` : 'https://cast.vz.gay/';
   }
 
-  // 2. Short invite prefixes (/c/, /r/, /e/, /live/) opened on the wrong dedicated subdomain
+  // 2. Short invite prefixes (/c/, /r/, /rec/, /e/, /live/) opened on the wrong dedicated subdomain
   if (first === 'c' && second && subdomainMode !== 'talk') {
     return `https://talk.vz.gay/c/${second}`;
   }
   if (first === 'r' && second && subdomainMode !== 'room') {
     return `https://room.vz.gay/r/${second}`;
+  }
+  if (first === 'rec' && second && subdomainMode !== 'room') {
+    return `https://room.vz.gay/rec/${second}`;
   }
   if ((first === 'e' || first === 'live') && second && subdomainMode !== 'cast') {
     return `https://cast.vz.gay/${first}/${second}`;
@@ -243,8 +250,16 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
     if (subdomainMode === 'talk' && (first === 'c' || first === 'talk')) {
       return { view: 'talk', entityCode: segments[1], subdomainMode };
     }
-    if (subdomainMode === 'room' && (first === 'r' || first === 'room')) {
-      return { view: 'room', entityCode: segments[1], subdomainMode };
+    if (subdomainMode === 'room') {
+      if (first === 'rec' && segments[1]) {
+        return { view: 'room', recordingId: normalizeRoomCode(segments[1]), subdomainMode };
+      }
+      if (first === 'room' && (segments[1] || '').toLowerCase() === 'rec' && segments[2]) {
+        return { view: 'room', recordingId: normalizeRoomCode(segments[2]), subdomainMode };
+      }
+      if (first === 'r' || first === 'room') {
+        return { view: 'room', entityCode: segments[1], subdomainMode };
+      }
     }
     if (subdomainMode === 'cast' && (first === 'e' || first === 'live' || first === 'cast')) {
       return { view: 'cast', entityCode: segments[1], subdomainMode };
@@ -256,11 +271,17 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
   if (first === 'beranda' || first === 'home') {
     return { view: 'hub', subdomainMode: 'hub' };
   }
+  if (first === 'rec' && segments[1]) {
+    return { view: 'room', recordingId: normalizeRoomCode(segments[1]), subdomainMode: 'hub' };
+  }
   if (first === 'talk' || first === 'c') {
     const code = first === 'talk' && segments[1] === 'c' && segments[2] ? segments[2] : segments[1];
     return { view: 'talk', entityCode: code, subdomainMode: 'hub' };
   }
   if (first === 'room' || first === 'r') {
+    if (first === 'room' && (segments[1] || '').toLowerCase() === 'rec' && segments[2]) {
+      return { view: 'room', recordingId: normalizeRoomCode(segments[2]), subdomainMode: 'hub' };
+    }
     const code = first === 'room' && segments[1] === 'r' && segments[2] ? segments[2] : segments[1];
     return { view: 'room', entityCode: code, subdomainMode: 'hub' };
   }
@@ -291,6 +312,32 @@ export function buildCanonicalShareUrl(service: ServiceType, slug: string, acces
     return `${base}?key=${encodeURIComponent(accessKey.trim())}`;
   }
   return base;
+}
+
+/**
+ * Builds the canonical 7-day temporary recording share URL (always noindex, nofollow & auto-404 after 7d).
+ */
+export function buildCanonicalRecordingShareUrl(recordingId: string): string {
+  const clean = normalizeRoomCode(recordingId);
+  return `https://room.vz.gay/rec/${clean}`;
+}
+
+/**
+ * Builds the in-app path or production URL for opening a 7-day shared recording.
+ */
+export function buildLocalRecordingSharePath(
+  recordingId: string,
+  currentHostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost'
+): string {
+  const clean = normalizeRoomCode(recordingId);
+  const subdomainMode = detectSubdomainMode(currentHostname);
+  if (isProductionVzHost(currentHostname) && subdomainMode !== 'room') {
+    return `https://room.vz.gay/rec/${clean}`;
+  }
+  if (subdomainMode === 'room') {
+    return `/rec/${clean}`;
+  }
+  return `/room/rec/${clean}`;
 }
 
 /**

@@ -104,18 +104,44 @@ export interface LinkPublicDescriptor {
   guestAllowed: boolean;
 }
 
+export type RecordingCaptureMode = 'audio_only' | 'screen_video';
+export type RecordingShareVisibility = 'private' | 'unlisted';
+
 export interface RoomRecording {
   id: string;
   roomSlug: string;
   ownerSub: string;
+  ownerName?: string;
   title: string;
+  visibility?: RecordingShareVisibility;
+  hasPin?: boolean;
   mimeType: string;
   fileSizeBytes: number;
   durationSec: number;
   downloadUrl: string;
+  shareUrl?: string;
   createdAt: string;
   expiresAt: string;
   remainingLabel: string;
+}
+
+export interface SharedRecordingPublicDescriptor {
+  id: string;
+  roomSlug: string;
+  ownerName: string;
+  title: string;
+  visibility: RecordingShareVisibility;
+  hasPin: boolean;
+  mimeType: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  createdAt: string;
+  expiresAt: string;
+  remainingLabel: string;
+  isExpired: boolean;
+  requiresPin: boolean;
+  streamUrl?: string;
+  downloadUrl?: string;
 }
 
 export interface WaitingGuest {
