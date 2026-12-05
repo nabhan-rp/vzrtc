@@ -4,8 +4,10 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Globe,
+  HardDrive,
   History,
   KeyRound,
   Link2,
@@ -33,6 +35,7 @@ import type {
   LinkAccessKey,
   LinkVisibility,
   ManagedLink,
+  RoomRecording,
   ServiceType,
   ServiceView,
 } from '../types/rtc';
@@ -41,6 +44,7 @@ import { ConfirmActionModal } from './ConfirmActionModal';
 import {
   buildCanonicalShareUrl,
   buildSlugSuggestionFromTitle,
+  formatDurationClock,
   generateRandomSlug,
   normalizeRoomCode,
 } from '../utils/routing';
@@ -50,7 +54,8 @@ type PendingConfirmAction =
   | { kind: 'revoke_link'; link: ManagedLink }
   | { kind: 'rotate_link'; link: ManagedLink }
   | { kind: 'revoke_key'; link: ManagedLink; keyItem: LinkAccessKey }
-  | { kind: 'delete_key'; link: ManagedLink; keyItem: LinkAccessKey };
+  | { kind: 'delete_key'; link: ManagedLink; keyItem: LinkAccessKey }
+  | { kind: 'delete_recording'; recording: RoomRecording };
 
 interface DashboardViewProps {
   onOpenLink: (service: ServiceType, slug: string) => void;
@@ -67,6 +72,7 @@ interface LinkFormState {
   pin: string;
   clearPin: boolean;
   waitingRoomEnabled: boolean;
+  recordingEnabled: boolean;
   allowedEmailsText: string;
   requireKey: boolean;
   expiresAt: string;
@@ -81,6 +87,7 @@ const EMPTY_FORM: LinkFormState = {
   pin: '',
   clearPin: false,
   waitingRoomEnabled: false,
+  recordingEnabled: false,
   allowedEmailsText: '',
   requireKey: false,
   expiresAt: '',
@@ -91,7 +98,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
 
   const [links, setLinks] = useState<ManagedLink[]>([]);
   const [revokedLinks, setRevokedLinks] = useState<ManagedLink[]>([]);
-  const [activeTab, setActiveTab] = useState<'active' | 'history'>('active');
+  const [roomRecordings, setRoomRecordings] = useState<RoomRecording[]>([]);
+  const [downloadingRecId, setDownloadingRecId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'recordings'>('active');
   const [loadingLinks, setLoadingLinks] = useState(false);
   const [serviceFilter, setServiceFilter] = useState<'all' | ServiceType>('all');
   const [visFilter, setVisFilter] = useState<'all' | LinkVisibility>('all');
@@ -143,11 +152,18 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     if (!isAuthenticated) return;
     setLoadingLinks(true);
     try {
-      const res = await authFetch('/api/links/mine');
-      if (res.ok) {
-        const data = (await res.json()) as { links?: ManagedLink[]; revokedLinks?: ManagedLink[] };
+      const [linksRes, recRes] = await Promise.all([
+        authFetch('/api/links/mine'),
+        authFetch('/api/room/recordings'),
+      ]);
+      if (linksRes.ok) {
+        const data = (await linksRes.json()) as { links?: ManagedLink[]; revokedLinks?: ManagedLink[] };
         setLinks(data.links ?? []);
         setRevokedLinks(data.revokedLinks ?? []);
+      }
+      if (recRes.ok) {
+        const recData = (await recRes.json()) as { recordings?: RoomRecording[] };
+        setRoomRecordings(recData.recordings ?? []);
       }
     } finally {
       setLoadingLinks(false);
@@ -224,6 +240,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       pin: '',
       clearPin: false,
       waitingRoomEnabled: link.waitingRoomEnabled,
+      recordingEnabled: Boolean(link.recordingEnabled),
       allowedEmailsText: link.allowedEmails.join(', '),
       requireKey: Boolean(link.requireKey),
       expiresAt: link.expiresAt ? link.expiresAt.slice(0, 16) : '',
@@ -249,6 +266,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         pin: form.visibility === 'private' && form.pin.trim() ? form.pin.trim() : undefined,
         clearPin: form.clearPin,
         waitingRoomEnabled: form.visibility === 'private' && form.service === 'room' && form.waitingRoomEnabled,
+        recordingEnabled: form.service === 'room' && form.recordingEnabled,
         allowedEmails: form.visibility === 'private' ? form.allowedEmailsText : '',
         requireKey: form.requireKey,
         expiresAt: form.expiresAt ? new Date(form.expiresAt).toISOString() : null,
@@ -421,6 +439,42 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     }
   };
 
+  const handleDeleteRecording = async (recording: RoomRecording): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await authFetch(`/api/room/recordings/${encodeURIComponent(recording.id)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        return { ok: false, error: errData.error || 'Gagal menghapus rekaman rapat.' };
+      }
+      setRoomRecordings((prev) => prev.filter((r) => r.id !== recording.id));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Kendala jaringan saat menghapus rekaman.' };
+    }
+  };
+
+  const handleDownloadRecording = async (recording: RoomRecording) => {
+    setDownloadingRecId(recording.id);
+    try {
+      const res = await authFetch(recording.downloadUrl);
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const ext = recording.mimeType.includes('mp4') ? 'mp4' : 'webm';
+      a.href = url;
+      a.download = `${recording.roomSlug}-${recording.id}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } finally {
+      setDownloadingRecId(null);
+    }
+  };
+
   const executePendingConfirm = async () => {
     if (!pendingConfirm || confirmBusy) return;
     setConfirmBusy(true);
@@ -448,6 +502,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             action: 'delete_key',
             key: pendingConfirm.keyItem.key,
           });
+          break;
+        case 'delete_recording':
+          result = await handleDeleteRecording(pendingConfirm.recording);
           break;
       }
 
@@ -662,9 +719,9 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         </div>
       )}
 
-      {/* Segmented Section Switcher: Tautan Aktif vs Riwayat Slug Saya (Recycle Bin / Tombstone) */}
+      {/* Segmented Section Switcher: Tautan Aktif vs Riwayat Slug Saya vs Rekaman Rapat (7 Hari) */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#232732] pb-3">
-        <div className="inline-flex items-center p-1 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100/80 dark:bg-[#0D1017]">
+        <div className="inline-flex flex-wrap items-center p-1 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100/80 dark:bg-[#0D1017]">
           <button
             type="button"
             onClick={() => setActiveTab('active')}
@@ -695,16 +752,34 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               {revokedLinks.length}
             </span>
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('recordings')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              activeTab === 'recordings'
+                ? 'bg-white dark:bg-[#191E2A] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5 text-rose-500" />
+            <span>Rekaman Rapat (7 Hari)</span>
+            <span className="font-mono text-[11px] px-1.5 py-0.2 rounded bg-slate-200/70 dark:bg-[#262B38] text-slate-700 dark:text-slate-300 tabular-nums">
+              {roomRecordings.length}
+            </span>
+          </button>
         </div>
 
         <p className="text-xs text-slate-500 dark:text-slate-400">
           {activeTab === 'active'
             ? 'Semua slug yang dicabut tetap dikunci dari pengguna lain dan dapat Anda pulihkan kapan saja.'
-            : 'Slug bekas milik Anda menampilkan 404 netral ke pengunjung & diblokir untuk orang lain, namun bisa Anda pakai ulang.'}
+            : activeTab === 'history'
+              ? 'Slug bekas milik Anda menampilkan 404 netral ke pengunjung & diblokir untuk orang lain, namun bisa Anda pakai ulang.'
+              : 'Rekaman VZ Room disimpan sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke Google Drive, OneDrive, maupun Yandex Disk.'}
         </p>
       </div>
 
-      {/* Filters Toolbar */}
+      {/* Filters Toolbar (shown on Active & History tabs) */}
+      {activeTab !== 'recordings' && (
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
@@ -757,13 +832,123 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
           </div>
         </div>
       </div>
+      )}
 
-      {/* Managed Links List OR Tombstone Slug History (Recycle Bin) */}
+      {/* Managed Links List OR Tombstone Slug History OR 7-Day Temporary Room Recordings */}
       {loadingLinks ? (
         <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-12 text-center">
           <Loader2 className="w-5 h-5 animate-spin text-blue-600 mx-auto mb-2" />
-          <p className="text-xs text-slate-500 dark:text-slate-400">Memuat daftar tautan Anda...</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Memuat data dashboard Anda...</p>
         </div>
+      ) : activeTab === 'recordings' ? (
+        roomRecordings.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] p-12 text-center space-y-3">
+            <HardDrive className="w-8 h-8 text-slate-400 mx-auto" />
+            <div className="space-y-1 max-w-md mx-auto">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                Belum ada rekaman VZ Room yang tersimpan
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Rekaman VZ Room bersifat opt-in dan hanya disimpan sementara selama 7 hari. Aktifkan perekaman saat
+                Anda menjadi Host di VZ Room, lalu unduh berkasnya ke perangkat atau cadangkan ke Google Drive,
+                OneDrive, maupun Yandex Disk sebelum masa simpan berakhir.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {roomRecordings.map((rec) => (
+              <div
+                key={rec.id}
+                className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+              >
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div className="w-10 h-10 rounded-lg border border-rose-500/30 bg-rose-500/10 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0">
+                    <Video className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display font-semibold text-sm sm:text-base text-slate-900 dark:text-white truncate">
+                        {rec.title}
+                      </h3>
+                      <span className="font-mono text-[11px] font-medium px-2 py-0.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 tabular-nums">
+                        {rec.remainingLabel || 'Maks 7 hari'}
+                      </span>
+                    </div>
+                    <p className="font-mono text-xs text-blue-600 dark:text-blue-400 truncate">
+                      room.vz.gay/r/{rec.roomSlug}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      <span>{formatDurationClock(rec.durationSec)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{(rec.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-sans">
+                        Kedaluwarsa {new Date(rec.expiresAt).toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={downloadingRecId === rec.id}
+                    onClick={() => void handleDownloadRecording(rec)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    {downloadingRecId === rec.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Unduh</span>
+                  </button>
+
+                  <a
+                    href="https://drive.google.com/drive/my-drive"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                  >
+                    <span>Google Drive</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+
+                  <a
+                    href="https://onedrive.live.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                  >
+                    <span>OneDrive</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+
+                  <a
+                    href="https://disk.yandex.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] whitespace-nowrap"
+                  >
+                    <span>Yandex Disk</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => requestConfirm({ kind: 'delete_recording', recording: rec })}
+                    aria-label={`Hapus rekaman ${rec.title}`}
+                    title="Hapus rekaman sekarang"
+                    className="p-2 rounded-lg border border-slate-200 dark:border-[#262B38] text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )
       ) : activeTab === 'history' ? (
         filteredRevokedLinks.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] p-12 text-center space-y-3">
@@ -948,6 +1133,11 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                       {link.requireKey && (
                         <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
                           · Wajib ?key=
+                        </span>
+                      )}
+                      {link.service === 'room' && link.recordingEnabled && (
+                        <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                          · Rekaman 7 Hari
                         </span>
                       )}
                     </div>
@@ -1391,6 +1581,27 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 </span>
               </label>
 
+              {/* Opt-In 7-Day Room Recording Toggle (VZ Room only) */}
+              {form.service === 'room' && (
+                <label className="flex items-start gap-2.5 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/60 dark:bg-rose-500/10 p-3.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.recordingEnabled}
+                    onChange={(e) => setForm((prev) => ({ ...prev, recordingEnabled: e.target.checked }))}
+                    className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>
+                    <strong className="block text-rose-800 dark:text-rose-200">
+                      Aktifkan Rekaman Rapat (Opt-In · Simpan Sementara 7 Hari)
+                    </strong>
+                    Menampilkan pemberitahuan <em>&ldquo;Rapat ini sedang direkam oleh penyelenggara&rdquo;</em> pada
+                    halaman sebelum masuk (PIN / tautan), Ruang Tunggu, dan seluruh peserta aktif. Berkas rekaman
+                    otomatis terhapus setelah 7 hari untuk diunduh atau dicadangkan ke Google Drive / OneDrive / Yandex
+                    Disk.
+                  </span>
+                </label>
+              )}
+
               {/* Private Access Policy Controls */}
               {form.visibility === 'private' && (
                 <div className="rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-4 space-y-3.5">
@@ -1809,6 +2020,27 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               targetCode={`?key=${pendingConfirm.keyItem.key}`}
               targetMeta={`Kuota terpakai: ${pendingConfirm.keyItem.usedCount} / ${pendingConfirm.keyItem.maxUses}`}
               confirmLabel="Ya, Cabut Kunci"
+              busy={confirmBusy}
+              error={confirmError}
+              onConfirm={executePendingConfirm}
+              onCancel={() => {
+                if (!confirmBusy) setPendingConfirm(null);
+              }}
+            />
+          );
+        }
+        if (pendingConfirm.kind === 'delete_recording') {
+          return (
+            <ConfirmActionModal
+              open
+              tone="danger"
+              title="Hapus Permanen Rekaman Rapat Ini?"
+              description="Berkas rekaman sementara akan segera dihapus dari penyimpanan media VZ Room sebelum masa retensi 7 hari berakhir."
+              consequenceNote="Pastikan Anda sudah mengunduh atau mencadangkan berkas ini ke Google Drive, OneDrive, atau Yandex Disk sebelum menghapusnya."
+              targetTitle={pendingConfirm.recording.title}
+              targetCode={`room.vz.gay/r/${pendingConfirm.recording.roomSlug}`}
+              targetMeta={`${(pendingConfirm.recording.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB · ${formatDurationClock(pendingConfirm.recording.durationSec)}`}
+              confirmLabel="Ya, Hapus Rekaman"
               busy={confirmBusy}
               error={confirmError}
               onConfirm={executePendingConfirm}

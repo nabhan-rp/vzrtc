@@ -7,8 +7,10 @@ import type {
   LinkVisibility,
   ManagedLink,
   RevocationReason,
+  RoomRecording,
   ServiceType,
 } from '../types/rtc';
+import { computeRoomRecordingExpiry, formatRemainingRetention } from './recordingAndCastPolicy';
 import { generateRandomSlug } from './routing';
 
 export const NEUTRAL_SLUG_CONFLICT_MESSAGE =
@@ -37,9 +39,25 @@ export interface WorkerLinkDbRow {
   replaced_by_slug?: string | null;
   require_key?: number | null;
   access_keys_json?: string | null;
+  recording_enabled?: number | null;
   expires_at?: string | null;
   visit_count?: number | null;
   created_at: string;
+}
+
+export interface WorkerRoomRecordingRow {
+  recording_id: string;
+  room_slug: string;
+  session_id?: string | null;
+  owner_sub: string;
+  title: string;
+  visibility: LinkVisibility;
+  r2_object_key: string;
+  mime_type?: string | null;
+  file_size_bytes: number;
+  duration_sec: number;
+  created_at: string;
+  expires_at?: string | null;
 }
 
 export interface WorkerCastEpisodeRow {
@@ -297,6 +315,7 @@ export function mapDbRowToManagedLink(
     canReclaim,
     requireKey: row.require_key === 1,
     accessKeys,
+    recordingEnabled: row.recording_enabled === 1,
     expiresAt: row.expires_at ?? null,
     createdAt: row.created_at,
     visitCount: Number(row.visit_count ?? 0),
@@ -344,6 +363,7 @@ export function mapDbRowToSafeDescriptor(
     isActive: row.is_active === 1 && !isRevoked,
     isRevoked,
     requireKey,
+    recordingEnabled: row.recording_enabled === 1,
     activeKeysCount,
     isExpired,
     requiresAuth,
@@ -388,6 +408,10 @@ export function mapDbRowToCastEpisode(
       ? row.audio_format
       : 'OPUS';
 
+  const hasAudioFile = Boolean(
+    row.r2_object_key && row.r2_object_key.trim().length > 0 && Number(row.file_size_bytes || 0) > 0
+  );
+
   return {
     id: row.episode_id,
     slug: row.slug,
@@ -401,11 +425,33 @@ export function mapDbRowToCastEpisode(
     accessMode: row.visibility === 'private' ? 'sso_only' : 'open',
     publishedAt: row.published_at.slice(0, 10),
     durationSec: Number(row.duration_sec || 0),
-    fileSizeMb: Number(((row.file_size_bytes || 0) / (1024 * 1024)).toFixed(1)),
+    fileSizeMb: Number(((row.file_size_bytes || 0) / (1024 * 1024)).toFixed(2)),
     format,
     coverUrl,
+    audioUrl: hasAudioFile ? `/api/cast/media/${encodeURIComponent(row.slug)}` : null,
+    hasAudioFile,
     plays: Number(row.play_count || 0),
     synthSeed: index % 4,
+  };
+}
+
+export function mapDbRowToRoomRecording(
+  row: WorkerRoomRecordingRow,
+  nowMs = Date.now()
+): RoomRecording {
+  const expiresAt = row.expires_at || computeRoomRecordingExpiry(row.created_at);
+  return {
+    id: row.recording_id,
+    roomSlug: row.room_slug,
+    ownerSub: row.owner_sub,
+    title: row.title,
+    mimeType: row.mime_type || 'video/webm',
+    fileSizeBytes: Number(row.file_size_bytes || 0),
+    durationSec: Number(row.duration_sec || 0),
+    downloadUrl: `/api/room/recordings/${encodeURIComponent(row.recording_id)}/download`,
+    createdAt: row.created_at,
+    expiresAt,
+    remainingLabel: formatRemainingRetention(expiresAt, nowMs),
   };
 }
 

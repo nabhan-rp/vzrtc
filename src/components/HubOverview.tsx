@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { LinkPublicDescriptor, ServiceType, ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
-import { normalizeRoomCode } from '../utils/routing';
+import { isProductionVzHost, normalizeRoomCode } from '../utils/routing';
 
 interface HubOverviewProps {
   onNavigate: (view: ServiceView, entityCode?: string) => void;
@@ -215,41 +215,49 @@ export function HubOverview({ onNavigate }: HubOverviewProps) {
               </button>
             </form>
 
-            {/* Quick Try Presets */}
-            <div className="pt-3 border-t border-slate-200 dark:border-[#232732] space-y-2">
-              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Coba langsung ruang publik &amp; contoh kontrol akses:
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {publicRooms.slice(0, 1).map((room) => (
-                  <button
-                    key={room.id}
-                    type="button"
-                    onClick={() => onNavigate('room', room.slug)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
-                  >
-                    <Globe className="w-3.5 h-3.5 text-emerald-500" />
-                    <span>{room.slug}</span>
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => onNavigate('room', 'rapat-pin-tim')}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-amber-500" />
-                  <span>rapat-pin-tim</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('room', 'wawancara-kandidat')}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
-                >
-                  <Lock className="w-3.5 h-3.5 text-blue-500" />
-                  <span>wawancara-kandidat</span>
-                </button>
+            {/* Quick Try Presets (real public rooms; hardcoded demo presets only on localhost) */}
+            {(publicRooms.length > 0 || !isProductionVzHost(window.location.hostname)) && (
+              <div className="pt-3 border-t border-slate-200 dark:border-[#232732] space-y-2">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  {isProductionVzHost(window.location.hostname)
+                    ? 'Ruang publik yang sedang terbuka:'
+                    : 'Coba langsung ruang publik & contoh kontrol akses:'}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {publicRooms.slice(0, 3).map((room) => (
+                    <button
+                      key={room.id}
+                      type="button"
+                      onClick={() => onNavigate('room', room.slug)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
+                    >
+                      <Globe className="w-3.5 h-3.5 text-emerald-500" />
+                      <span>{room.slug}</span>
+                    </button>
+                  ))}
+                  {!isProductionVzHost(window.location.hostname) && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('room', 'rapat-pin-tim')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-amber-500" />
+                        <span>rapat-pin-tim</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate('room', 'wawancara-kandidat')}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-300 hover:border-blue-500 cursor-pointer"
+                      >
+                        <Lock className="w-3.5 h-3.5 text-blue-500" />
+                        <span>wawancara-kandidat</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       </section>

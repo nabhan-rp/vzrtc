@@ -38,6 +38,16 @@ import {
   NEUTRAL_SLUG_NOT_FOUND_MESSAGE,
   normalizeRevocationReason,
 } from './src/utils/workerMappers';
+import {
+  canExposeInPublicSsrMeta,
+  computeRoomRecordingExpiry,
+  evaluateDirectCastAccess,
+  filterSynchronizedPublicCastItems,
+  formatRemainingRetention,
+  isRecordingExpired,
+  validateMediaUploadMeta,
+  type CompanionCastLinkState,
+} from './src/utils/recordingAndCastPolicy';
 import { PinRateLimiter } from './src/utils/pinRateLimit';
 import type {
   AccessMode,
@@ -48,6 +58,7 @@ import type {
   LinkVisibility,
   ManagedLink,
   RevocationReason,
+  RoomRecording,
   ServiceType,
 } from './src/types/rtc';
 
@@ -146,6 +157,51 @@ interface ManagedLinkInternal extends ManagedLink {
   replacedBySlug: string | null;
   requireKey: boolean;
   accessKeys: LinkAccessKey[];
+  recordingEnabled: boolean;
+}
+
+interface StoredMediaBlob {
+  buffer: Buffer;
+  mimeType: string;
+}
+
+interface LocalRoomRecordingInternal {
+  id: string;
+  roomSlug: string;
+  ownerSub: string;
+  title: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  r2ObjectKey: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+const localMediaBlobs = new Map<string, StoredMediaBlob>();
+const localRoomRecordings: LocalRoomRecordingInternal[] = [];
+const LOCAL_GRANT_SECRET = `${AUTH0_CLIENT_ID}:local-vz-rtc-grant`;
+
+function issueLocalCastGrant(slug: string, ttlSec = 7200): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = crypto.createHmac('sha256', LOCAL_GRANT_SECRET).update(`${slug}:${exp}`).digest('hex');
+  return `${exp}.${sig}`;
+}
+
+function verifyLocalCastGrant(slug: string, rawGrant: string | null | undefined): boolean {
+  if (!rawGrant || !slug) return false;
+  const dotIdx = rawGrant.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const exp = Number(rawGrant.slice(0, dotIdx));
+  const sigHex = rawGrant.slice(dotIdx + 1);
+  if (!Number.isFinite(exp) || Math.floor(Date.now() / 1000) > exp) return false;
+  const expected = crypto.createHmac('sha256', LOCAL_GRANT_SECRET).update(`${slug}:${exp}`).digest('hex');
+  if (sigHex.length !== expected.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expected, 'hex'));
+  } catch {
+    return false;
+  }
 }
 
 const COVER_EDGE = '/covers/cover-1.jpg';
@@ -174,6 +230,7 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: false,
     expiresAt: null,
     createdAt: '2026-12-01T08:00:00Z',
     visitCount: 142,
@@ -199,6 +256,7 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: true,
     expiresAt: null,
     createdAt: '2026-12-02T09:30:00Z',
     visitCount: 38,
@@ -224,6 +282,7 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: false,
     expiresAt: null,
     createdAt: '2026-12-03T04:15:00Z',
     visitCount: 19,
@@ -249,6 +308,7 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: false,
     expiresAt: null,
     createdAt: '2026-12-03T10:00:00Z',
     visitCount: 12,
@@ -274,6 +334,7 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: false,
     expiresAt: null,
     createdAt: '2026-12-03T11:20:00Z',
     visitCount: 27,
@@ -299,9 +360,36 @@ const managedLinksStore: ManagedLinkInternal[] = [
     replacedBySlug: null,
     requireKey: false,
     accessKeys: [],
+    recordingEnabled: false,
     expiresAt: null,
     createdAt: '2026-12-01T12:00:00Z',
     visitCount: 410,
+  },
+  {
+    id: 'lnk-cast-priv-pin',
+    service: 'cast',
+    slug: 'episode-rahasia-pin',
+    title: 'Episode Privat Tim Internal (Akses PIN)',
+    description: 'Contoh episode VZ Cast yang dikunci PIN (2026) dan tersembunyi dari direktori publik.',
+    visibility: 'private',
+    accessMode: 'pin',
+    hasPin: true,
+    pinHash: hashPin('2026'),
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    ownerEmail: 'owner@vz.gay',
+    isActive: true,
+    isRevoked: false,
+    revokedAt: null,
+    replacedBySlug: null,
+    requireKey: false,
+    accessKeys: [],
+    recordingEnabled: false,
+    expiresAt: null,
+    createdAt: '2026-12-04T08:00:00Z',
+    visitCount: 0,
   },
 ];
 
@@ -396,7 +484,92 @@ const episodesStore: CastEpisode[] = [
     plays: 44,
     synthSeed: 3,
   },
+  {
+    id: 'ep-priv-pin-05',
+    slug: 'episode-rahasia-pin',
+    title: 'Episode Privat Tim Internal (Akses PIN)',
+    showName: 'Arsip Privat VZ',
+    hostName: 'Nabhan Rafli',
+    ownerSub: 'auth0|vz-official',
+    description:
+      'Episode khusus pribadi yang dikunci PIN (2026) — tidak boleh tampil di direktori publik atau diakses tanpa verifikasi.',
+    category: 'Internal',
+    visibility: 'private',
+    accessMode: 'pin',
+    hasPin: true,
+    publishedAt: '2026-12-04',
+    durationSec: 640,
+    fileSizeMb: 8.2,
+    format: 'OPUS',
+    coverUrl: COVER_MIC,
+    plays: 3,
+    synthSeed: 1,
+  },
 ];
+
+const episodeObjectKeyById = new Map<string, string>();
+
+function buildLocalCastLinkMap(): Map<string, CompanionCastLinkState> {
+  const map = new Map<string, CompanionCastLinkState>();
+  for (const link of managedLinksStore) {
+    if (link.service !== 'cast') continue;
+    map.set(link.slug, {
+      visibility: link.visibility,
+      isActive: link.isActive,
+      isRevoked: link.isRevoked,
+      expiresAt: link.expiresAt,
+      ownerSub: link.ownerSub,
+      ownerEmail: link.ownerEmail,
+      hasPin: link.hasPin,
+      requireKey: link.requireKey,
+      allowedEmails: link.allowedEmails,
+      accessMode: link.accessMode,
+    });
+  }
+  return map;
+}
+
+function syncLocalCastCompanions(opts: {
+  oldSlug: string;
+  nextSlug?: string;
+  nextTitle?: string;
+  nextDescription?: string;
+  nextVisibility?: LinkVisibility;
+  nextIsActive?: boolean;
+  isRevoked?: boolean;
+}): void {
+  const nextSlug = opts.nextSlug || opts.oldSlug;
+  const effectiveVisibility: LinkVisibility =
+    opts.isRevoked || opts.nextIsActive === false
+      ? 'private'
+      : opts.nextVisibility || 'private';
+
+  for (const ep of episodesStore) {
+    if (ep.slug === opts.oldSlug) {
+      if (!opts.isRevoked) {
+        ep.slug = nextSlug;
+        if (opts.nextTitle) ep.title = opts.nextTitle;
+        if (opts.nextDescription !== undefined) ep.description = opts.nextDescription;
+      }
+      ep.visibility = effectiveVisibility;
+      if (ep.hasAudioFile) {
+        ep.audioUrl = `/api/cast/media/${encodeURIComponent(ep.slug)}`;
+      }
+    }
+  }
+  for (let i = liveSpacesStore.length - 1; i >= 0; i -= 1) {
+    const sp = liveSpacesStore[i];
+    if (sp.slug === opts.oldSlug) {
+      if (opts.isRevoked) {
+        liveSpacesStore.splice(i, 1);
+      } else {
+        sp.slug = nextSlug;
+        if (opts.nextTitle) sp.title = opts.nextTitle;
+        sp.visibility = effectiveVisibility;
+      }
+    }
+  }
+}
 
 const liveSpacesStore: CastLiveSpace[] = [
   {
@@ -513,6 +686,7 @@ function toLinkDescriptor(link: ManagedLinkInternal): LinkPublicDescriptor {
     isActive: link.isActive && !link.isRevoked,
     isRevoked: link.isRevoked,
     requireKey: link.requireKey,
+    recordingEnabled: Boolean(link.recordingEnabled),
     activeKeysCount,
     isExpired,
     requiresAuth,
@@ -543,6 +717,7 @@ interface SocketClient {
 }
 
 const channels = new Map<string, Map<string, SocketClient>>();
+const channelRecordingState = new Map<string, { isRecording: boolean; startedBy: string | null }>();
 
 function getChannelKey(type: ServiceType, id: string): string {
   return `${type}:${id}`;
@@ -794,10 +969,12 @@ async function startServer() {
             ? 410
             : 403;
 
+    const mediaGrant = decision.allowed && service === 'cast' ? issueLocalCastGrant(slug) : undefined;
     return res.status(statusCode).json({
       decision,
       descriptor: toLinkDescriptor(found),
       isHost,
+      mediaGrant,
     });
   });
 
@@ -836,6 +1013,7 @@ async function startServer() {
       waitingRoomEnabled?: boolean;
       allowedEmails?: string | string[];
       requireKey?: boolean;
+      recordingEnabled?: boolean;
       expiresAt?: string | null;
     };
 
@@ -929,6 +1107,7 @@ async function startServer() {
       replacedBySlug: null,
       requireKey: Boolean(body.requireKey),
       accessKeys: [],
+      recordingEnabled: Boolean(service === 'room' && body.recordingEnabled),
       expiresAt: typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt : null,
       createdAt: new Date().toISOString(),
       visitCount: 0,
@@ -977,12 +1156,21 @@ async function startServer() {
       replacedBySlug: newSlug,
       requireKey: false,
       accessKeys: [],
+      recordingEnabled: false,
       expiresAt: null,
       createdAt: nowIso,
       visitCount: 0,
     });
 
     target.slug = newSlug;
+    if (target.service === 'cast') {
+      syncLocalCastCompanions({
+        oldSlug,
+        nextSlug: newSlug,
+        nextVisibility: target.visibility,
+        nextIsActive: target.isActive,
+      });
+    }
     return res.json({
       link: toPublicLink(target, verifiedUser),
       previousSlug: oldSlug,
@@ -1019,6 +1207,14 @@ async function startServer() {
     target.revokedAt = null;
     target.revocationReason = null;
     target.replacedBySlug = null;
+
+    if (target.service === 'cast') {
+      syncLocalCastCompanions({
+        oldSlug: target.slug,
+        nextVisibility: target.visibility,
+        nextIsActive: true,
+      });
+    }
 
     return res.json({
       link: toPublicLink(target, verifiedUser),
@@ -1091,10 +1287,12 @@ async function startServer() {
       waitingRoomEnabled?: boolean;
       allowedEmails?: string | string[];
       requireKey?: boolean;
+      recordingEnabled?: boolean;
       isActive?: boolean;
       expiresAt?: string | null;
     };
 
+    const previousSlug = target.slug;
     if (typeof body.slug === 'string' && body.slug.trim()) {
       const requestedSlug = normalizeRoomCode(body.slug.trim());
       if (requestedSlug.length < 3) {
@@ -1145,6 +1343,7 @@ async function startServer() {
           replacedBySlug: requestedSlug,
           requireKey: false,
           accessKeys: [],
+          recordingEnabled: false,
           expiresAt: null,
           createdAt: nowIso,
           visitCount: 0,
@@ -1164,6 +1363,9 @@ async function startServer() {
     }
     if (typeof body.requireKey === 'boolean') {
       target.requireKey = body.requireKey;
+    }
+    if (typeof body.recordingEnabled === 'boolean' && target.service === 'room') {
+      target.recordingEnabled = body.recordingEnabled;
     }
     if (body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private') {
       target.visibility = target.service === 'talk' && body.visibility === 'public' ? 'unlisted' : body.visibility;
@@ -1207,6 +1409,17 @@ async function startServer() {
       target.accessMode = 'sso_only';
     }
 
+    if (target.service === 'cast') {
+      syncLocalCastCompanions({
+        oldSlug: previousSlug,
+        nextSlug: target.slug,
+        nextTitle: target.title,
+        nextDescription: target.description,
+        nextVisibility: target.visibility,
+        nextIsActive: target.isActive,
+      });
+    }
+
     return res.json({ link: toPublicLink(target, verifiedUser) });
   });
 
@@ -1228,19 +1441,137 @@ async function startServer() {
     target.pinHash = null;
     target.allowedEmails = [];
     target.accessKeys = [];
+    if (target.service === 'cast') {
+      syncLocalCastCompanions({ oldSlug: target.slug, isRevoked: true });
+    }
     return res.json({ deleted: true, revoked: true, id: target.id });
   });
 
-  // 6. VZ Cast Public Directory & Direct Episode Lookup
-  app.get('/api/cast/episodes', (_req, res) => {
-    res.json({ episodes: filterPublicDirectoryItems(episodesStore) });
-  });
+  // 6. VZ Cast Media Upload, Gate-Protected Audio Streaming, Public Directory & Direct Lookup
+  app.post(
+    '/api/cast/media/upload',
+    express.raw({ type: ['audio/*', 'video/webm', 'application/octet-stream'], limit: '100mb' }),
+    async (req: Request, res: Response) => {
+      const verifiedUser = await resolveVerifiedAuth0User(req);
+      if (!verifiedUser) {
+        return res
+          .status(401)
+          .json({ error: 'Wajib masuk dengan akun vz.gay (Auth0 SSO) untuk mengunggah berkas audio.' });
+      }
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const rawMime = String(req.headers['content-type'] || 'audio/webm');
+      const validation = validateMediaUploadMeta('cast_audio', rawMime, rawBuf.byteLength);
+      if (!validation.valid) {
+        return res.status(400).json({ error: validation.reason || 'Berkas audio tidak valid.' });
+      }
+      const rawSlug = typeof req.query.slug === 'string' ? req.query.slug : '';
+      const safeSlug = rawSlug.trim() ? normalizeRoomCode(rawSlug) : generateUniqueLocalSlug('cast');
+      const r2ObjectKey = `cast/episodes/${safeSlug}-${crypto.randomBytes(4).toString('hex')}.${validation.extension}`;
+      localMediaBlobs.set(r2ObjectKey, { buffer: rawBuf, mimeType: validation.normalizedMime });
+      return res.status(201).json({
+        r2ObjectKey,
+        slug: safeSlug,
+        mimeType: validation.normalizedMime,
+        format: validation.castFormat,
+        fileSizeBytes: rawBuf.byteLength,
+        fileSizeMb: Number((rawBuf.byteLength / (1024 * 1024)).toFixed(2)),
+      });
+    }
+  );
 
-  app.get('/api/cast/episodes/:slug', (req, res) => {
+  app.get('/api/cast/media/:slug', async (req: Request, res: Response) => {
     const slug = normalizeRoomCode(req.params.slug);
     const ep = episodesStore.find((item) => item.slug === slug || item.id === req.params.slug);
     if (!ep) return res.status(404).json({ error: 'Episode tidak ditemukan.' });
-    return res.json({ episode: ep });
+    const objectKey = episodeObjectKeyById.get(ep.id);
+    const blob = objectKey ? localMediaBlobs.get(objectKey) : undefined;
+    if (!blob) return res.status(404).json({ error: 'Berkas audio belum tersedia.' });
+
+    const companion = buildLocalCastLinkMap().get(ep.slug) || null;
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const decision = evaluateDirectCastAccess(
+      { visibility: ep.visibility, ownerSub: ep.ownerSub },
+      companion,
+      verifiedUser,
+      { hasValidGateGrant: verifyLocalCastGrant(ep.slug, rawGrant) }
+    );
+    if (!decision.allowed) {
+      return res.status(decision.httpStatus).json({ error: decision.reason || 'Akses audio ditolak.' });
+    }
+
+    const total = blob.buffer.byteLength;
+    const rangeHeader = req.headers.range;
+    res.setHeader('Content-Type', blob.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', ep.visibility === 'public' ? 'public, max-age=3600' : 'private, no-store');
+    if (rangeHeader) {
+      const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        if (start < total && start <= end) {
+          const chunk = blob.buffer.subarray(start, end + 1);
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(chunk.byteLength));
+          return res.send(chunk);
+        }
+      }
+    }
+    res.setHeader('Content-Length', String(total));
+    return res.send(blob.buffer);
+  });
+
+  app.get('/api/cast/episodes', (_req, res) => {
+    const linkMap = buildLocalCastLinkMap();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ episodes: filterSynchronizedPublicCastItems(episodesStore, linkMap) });
+  });
+
+  app.get('/api/cast/episodes/:slug', async (req: Request, res: Response) => {
+    const slug = normalizeRoomCode(req.params.slug);
+    const ep = episodesStore.find((item) => item.slug === slug || item.id === req.params.slug);
+    if (!ep) return res.status(404).json({ error: 'Episode tidak ditemukan.' });
+
+    const companion = buildLocalCastLinkMap().get(ep.slug) || null;
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const hasValidGateGrant = verifyLocalCastGrant(ep.slug, rawGrant);
+
+    const decision = evaluateDirectCastAccess(
+      { visibility: ep.visibility, ownerSub: ep.ownerSub },
+      companion,
+      verifiedUser,
+      { hasValidGateGrant }
+    );
+    if (!decision.allowed) {
+      const linkObj = managedLinksStore.find((l) => l.service === 'cast' && l.slug === ep.slug);
+      return res.status(decision.httpStatus).json({
+        requiresGate: decision.status === 'requires_gate',
+        status: decision.status,
+        error: decision.reason || 'Episode tidak dapat diakses.',
+        descriptor: decision.status !== 'not_found' && linkObj ? toLinkDescriptor(linkObj) : undefined,
+      });
+    }
+
+    const mediaGrant =
+      ep.visibility === 'private' || companion?.requireKey || companion?.hasPin
+        ? rawGrant && hasValidGateGrant
+          ? rawGrant
+          : issueLocalCastGrant(ep.slug)
+        : undefined;
+    return res.json({ episode: ep, isOwner: decision.isOwner, mediaGrant });
   });
 
   app.post('/api/cast/episodes', async (req, res) => {
@@ -1251,8 +1582,19 @@ async function startServer() {
         .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat menerbitkan episode podcast.' });
     }
 
-    const { title, slug: rawCustomSlug, showName, description, category, durationSec, format, fileSizeMb, visibility } =
-      req.body ?? {};
+    const {
+      title,
+      slug: rawCustomSlug,
+      showName,
+      description,
+      category,
+      durationSec,
+      format,
+      fileSizeMb,
+      fileSizeBytes,
+      r2ObjectKey,
+      visibility,
+    } = req.body ?? {};
     if (typeof title !== 'string' || title.trim().length < 3) {
       return res.status(400).json({ error: 'Judul episode minimal 3 karakter.' });
     }
@@ -1267,76 +1609,119 @@ async function startServer() {
         ? visibility
         : 'public';
 
+    const hasRealObject =
+      typeof r2ObjectKey === 'string' && r2ObjectKey.startsWith('cast/episodes/') && localMediaBlobs.has(r2ObjectKey);
+    const bytes = Number.isFinite(Number(fileSizeBytes))
+      ? Number(fileSizeBytes)
+      : Number.isFinite(Number(fileSizeMb))
+        ? Math.round(Number(fileSizeMb) * 1024 * 1024)
+        : 0;
+    if (!hasRealObject || bytes <= 0) {
+      return res.status(400).json({ error: 'Silakan unggah berkas audio terlebih dahulu sebelum menerbitkan episode.' });
+    }
+
+    const episodeId = `ep-${Date.now().toString(36)}`;
+    episodeObjectKeyById.set(episodeId, r2ObjectKey);
+
     const newEpisode: CastEpisode = {
-      id: `ep-${Date.now().toString(36)}`,
+      id: episodeId,
       slug,
       title: title.trim(),
-      showName: typeof showName === 'string' && showName.trim() ? showName.trim() : 'Studio VZ Cast',
+      showName: typeof showName === 'string' && showName.trim() ? showName.trim() : verifiedUser.name,
       hostName: verifiedUser.name,
       ownerSub: verifiedUser.sub,
       description:
         typeof description === 'string' && description.trim()
           ? description.trim()
           : 'Episode audio yang diterbitkan melalui VZ Cast.',
-      category: typeof category === 'string' && category.trim() ? category.trim() : 'Produk & Desain',
+      category: typeof category === 'string' && category.trim() ? category.trim() : 'Umum',
       visibility: vis,
       accessMode: vis === 'private' ? 'sso_only' : 'open',
       publishedAt: new Date().toISOString().slice(0, 10),
-      durationSec: Number.isFinite(Number(durationSec)) ? Math.max(60, Number(durationSec)) : 1200,
-      fileSizeMb: Number.isFinite(Number(fileSizeMb)) ? Math.max(1, Number(fileSizeMb)) : 14.5,
+      durationSec: Number.isFinite(Number(durationSec)) ? Math.max(1, Math.round(Number(durationSec))) : 0,
+      fileSizeMb: Number((bytes / (1024 * 1024)).toFixed(2)),
       format: fmt,
       coverUrl: covers[episodesStore.length % covers.length],
-      plays: 1,
+      audioUrl: `/api/cast/media/${encodeURIComponent(slug)}`,
+      hasAudioFile: true,
+      plays: 0,
       synthSeed: episodesStore.length,
     };
 
     episodesStore.unshift(newEpisode);
 
-    // Also register into Managed Links so owner can edit visibility/access/keys in Dashboard
-    managedLinksStore.unshift({
-      id: `lnk-${newEpisode.id}`,
-      service: 'cast',
-      slug: newEpisode.slug,
-      title: newEpisode.title,
-      description: newEpisode.description,
-      visibility: vis,
-      accessMode: vis === 'private' ? 'sso_only' : 'open',
-      hasPin: false,
-      pinHash: null,
-      waitingRoomEnabled: false,
-      allowedEmails: [],
-      ownerSub: verifiedUser.sub,
-      ownerName: verifiedUser.name,
-      ownerEmail: verifiedUser.email,
-      isActive: true,
-      isRevoked: false,
-      revokedAt: null,
-      replacedBySlug: null,
-      requireKey: false,
-      accessKeys: [],
-      expiresAt: null,
-      createdAt: new Date().toISOString(),
-      visitCount: 0,
-    });
+    const existingOwnedLink = managedLinksStore.find(
+      (l) =>
+        l.service === 'cast' &&
+        l.slug === slug &&
+        (l.ownerSub === verifiedUser.sub || l.ownerEmail === verifiedUser.email)
+    );
+    if (existingOwnedLink) {
+      existingOwnedLink.title = newEpisode.title;
+      existingOwnedLink.description = newEpisode.description;
+      existingOwnedLink.visibility = vis;
+      existingOwnedLink.isActive = true;
+      existingOwnedLink.isRevoked = false;
+    } else {
+      managedLinksStore.unshift({
+        id: `lnk-${newEpisode.id}`,
+        service: 'cast',
+        slug: newEpisode.slug,
+        title: newEpisode.title,
+        description: newEpisode.description,
+        visibility: vis,
+        accessMode: vis === 'private' ? 'sso_only' : 'open',
+        hasPin: false,
+        pinHash: null,
+        waitingRoomEnabled: false,
+        allowedEmails: [],
+        ownerSub: verifiedUser.sub,
+        ownerName: verifiedUser.name,
+        ownerEmail: verifiedUser.email,
+        isActive: true,
+        isRevoked: false,
+        revokedAt: null,
+        replacedBySlug: null,
+        requireKey: false,
+        accessKeys: [],
+        recordingEnabled: false,
+        expiresAt: null,
+        createdAt: new Date().toISOString(),
+        visitCount: 0,
+      });
+    }
 
     return res.status(201).json({ episode: newEpisode });
   });
 
-  app.post('/api/cast/episodes/:id/play', (req, res) => {
-    const ep = episodesStore.find((item) => item.id === req.params.id);
+  app.post('/api/cast/episodes/:id/play', async (req: Request, res: Response) => {
+    const ep = episodesStore.find((item) => item.id === req.params.id || item.slug === normalizeRoomCode(req.params.id));
     if (!ep) return res.status(404).json({ error: 'Episode tidak ditemukan.' });
+    const companion = buildLocalCastLinkMap().get(ep.slug) || null;
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const decision = evaluateDirectCastAccess(
+      { visibility: ep.visibility, ownerSub: ep.ownerSub },
+      companion,
+      verifiedUser,
+      { hasValidGateGrant: verifyLocalCastGrant(ep.slug, rawGrant) }
+    );
+    if (!decision.allowed) {
+      return res.status(decision.httpStatus).json({ error: decision.reason || 'Akses ditolak.' });
+    }
     ep.plays += 1;
     return res.json({ id: ep.id, plays: ep.plays });
   });
 
-  // 7. VZ Cast Podcast 2.0 RSS XML Feed (Strictly PUBLIC episodes only)
+  // 7. VZ Cast Podcast 2.0 RSS XML Feed (Strictly Synchronized PUBLIC episodes only)
   app.get('/api/cast/rss.xml', (_req, res) => {
-    const r2Base = (
-      process.env.RTC_R2_PUBLIC_URL ||
-      process.env.CAST_R2_PUBLIC_URL ||
-      'https://rtc.vz.cdn.jajanserver.biz.id'
-    ).replace(/\/+$/, '');
-    const publicEpisodes = filterPublicDirectoryItems(episodesStore);
+    const linkMap = buildLocalCastLinkMap();
+    const publicEpisodes = filterSynchronizedPublicCastItems(episodesStore, linkMap);
     const itemsXml = publicEpisodes
       .map(
         (ep) => `    <item>
@@ -1347,7 +1732,7 @@ async function startServer() {
       <description>${escapeXml(ep.description)}</description>
       <itunes:author>${escapeXml(ep.hostName)}</itunes:author>
       <itunes:duration>${ep.durationSec}</itunes:duration>
-      <enclosure url="${escapeXml(`${r2Base}/cast/episodes/${ep.slug}.${ep.format.toLowerCase()}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
+      <enclosure url="${escapeXml(`https://cast.vz.gay/api/cast/media/${encodeURIComponent(ep.slug)}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
     </item>`
       )
       .join('\n');
@@ -1367,9 +1752,55 @@ ${itemsXml}
     res.send(xml);
   });
 
-  // 8. VZ Cast Public Live Spaces (Create requires verified Auth0 SSO)
+  // 8. VZ Cast Public Live Spaces, Direct Lookup, Start & End
   app.get('/api/cast/spaces', (_req, res) => {
-    res.json({ spaces: filterPublicDirectoryItems(liveSpacesStore) });
+    const linkMap = buildLocalCastLinkMap();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ spaces: filterSynchronizedPublicCastItems(liveSpacesStore, linkMap) });
+  });
+
+  app.get('/api/cast/spaces/:slug', async (req: Request, res: Response) => {
+    const slug = normalizeRoomCode(req.params.slug);
+    const sp = liveSpacesStore.find((item) => item.slug === slug || item.id === req.params.slug);
+    if (!sp) return res.status(404).json({ error: 'Siaran live tidak ditemukan.' });
+    const companion = buildLocalCastLinkMap().get(sp.slug) || null;
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const rawGrant =
+      typeof req.headers['x-vz-grant'] === 'string'
+        ? req.headers['x-vz-grant']
+        : typeof req.query.grant === 'string'
+          ? req.query.grant
+          : null;
+    const decision = evaluateDirectCastAccess(
+      { visibility: sp.visibility, ownerSub: sp.ownerSub },
+      companion,
+      verifiedUser,
+      { hasValidGateGrant: verifyLocalCastGrant(sp.slug, rawGrant) }
+    );
+    if (!decision.allowed) {
+      return res.status(decision.httpStatus).json({
+        requiresGate: decision.status === 'requires_gate',
+        status: decision.status,
+        error: decision.reason || 'Siaran tidak dapat diakses.',
+      });
+    }
+    return res.json({ space: sp, isOwner: decision.isOwner });
+  });
+
+  app.post('/api/cast/spaces/:id/end', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengakhiri siaran live.' });
+    }
+    const idx = liveSpacesStore.findIndex(
+      (s) => s.id === req.params.id || s.slug === normalizeRoomCode(req.params.id)
+    );
+    if (idx === -1) return res.status(404).json({ error: 'Siaran live tidak ditemukan.' });
+    if (liveSpacesStore[idx].ownerSub !== verifiedUser.sub) {
+      return res.status(403).json({ error: 'Hanya Host penyelenggara yang dapat mengakhiri siaran ini.' });
+    }
+    const [removed] = liveSpacesStore.splice(idx, 1);
+    return res.json({ ended: true, spaceId: removed.id, slug: removed.slug });
   });
 
   app.post('/api/cast/spaces', async (req, res) => {
@@ -1417,7 +1848,154 @@ ${itemsXml}
     };
 
     liveSpacesStore.unshift(created);
+    if (!managedLinksStore.some((l) => l.service === 'cast' && l.slug === slug)) {
+      managedLinksStore.unshift({
+        id: `lnk-${created.id}`,
+        service: 'cast',
+        slug: created.slug,
+        title: created.title,
+        description: created.topic,
+        visibility: vis,
+        accessMode: vis === 'private' ? 'sso_only' : 'open',
+        hasPin: false,
+        pinHash: null,
+        waitingRoomEnabled: false,
+        allowedEmails: [],
+        ownerSub: verifiedUser.sub,
+        ownerName: verifiedUser.name,
+        ownerEmail: verifiedUser.email,
+        isActive: true,
+        isRevoked: false,
+        revokedAt: null,
+        replacedBySlug: null,
+        requireKey: false,
+        accessKeys: [],
+        recordingEnabled: false,
+        expiresAt: null,
+        createdAt: created.startedAt,
+        visitCount: 0,
+      });
+    }
     return res.status(201).json({ space: created });
+  });
+
+  // 8b. VZ Room — Temporary 7-Day Recordings API (Local parity with Cloudflare Worker R2)
+  function purgeExpiredLocalRoomRecordings(): void {
+    const nowMs = Date.now();
+    for (let i = localRoomRecordings.length - 1; i >= 0; i -= 1) {
+      if (isRecordingExpired(localRoomRecordings[i].expiresAt, nowMs)) {
+        localMediaBlobs.delete(localRoomRecordings[i].r2ObjectKey);
+        localRoomRecordings.splice(i, 1);
+      }
+    }
+  }
+
+  function toPublicRoomRecording(rec: LocalRoomRecordingInternal): RoomRecording {
+    return {
+      id: rec.id,
+      roomSlug: rec.roomSlug,
+      ownerSub: rec.ownerSub,
+      title: rec.title,
+      mimeType: rec.mimeType,
+      fileSizeBytes: rec.fileSizeBytes,
+      durationSec: rec.durationSec,
+      downloadUrl: `/api/room/recordings/${encodeURIComponent(rec.id)}/download`,
+      createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
+      remainingLabel: formatRemainingRetention(rec.expiresAt),
+    };
+  }
+
+  app.get('/api/room/recordings', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk melihat rekaman rapat.' });
+    }
+    purgeExpiredLocalRoomRecordings();
+    const mine = localRoomRecordings
+      .filter((r) => r.ownerSub === verifiedUser.sub)
+      .map(toPublicRoomRecording);
+    return res.json({ recordings: mine });
+  });
+
+  app.post(
+    '/api/room/recordings',
+    express.raw({ type: ['video/*', 'audio/*', 'application/octet-stream'], limit: '100mb' }),
+    async (req: Request, res: Response) => {
+      const verifiedUser = await resolveVerifiedAuth0User(req);
+      if (!verifiedUser) {
+        return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menyimpan rekaman rapat.' });
+      }
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const rawMime = String(req.headers['content-type'] || 'video/webm');
+      const validation = validateMediaUploadMeta('room_recording', rawMime, rawBuf.byteLength);
+      if (!validation.valid) {
+        return res.status(400).json({ error: validation.reason || 'Format rekaman tidak valid.' });
+      }
+      const roomSlug = normalizeRoomCode(String(req.query.roomSlug || 'rapat')) || 'rapat';
+      const title = String(req.query.title || '').trim().slice(0, 140) || `Rekaman Rapat ${roomSlug}`;
+      const durationSec = Math.max(0, Math.round(Number(req.query.durationSec || 0)));
+      const id = `rec-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const r2ObjectKey = `room/recordings/local/${id}.${validation.extension}`;
+      const createdAt = new Date().toISOString();
+      const expiresAt = computeRoomRecordingExpiry(createdAt);
+
+      localMediaBlobs.set(r2ObjectKey, { buffer: rawBuf, mimeType: validation.normalizedMime });
+      const rec: LocalRoomRecordingInternal = {
+        id,
+        roomSlug,
+        ownerSub: verifiedUser.sub,
+        title,
+        mimeType: validation.normalizedMime,
+        fileSizeBytes: rawBuf.byteLength,
+        durationSec,
+        r2ObjectKey,
+        createdAt,
+        expiresAt,
+      };
+      localRoomRecordings.unshift(rec);
+      return res.status(201).json({ recording: toPublicRoomRecording(rec) });
+    }
+  );
+
+  app.get('/api/room/recordings/:id/download', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengunduh rekaman rapat.' });
+    }
+    const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Rekaman rapat tidak ditemukan.' });
+    const rec = localRoomRecordings[idx];
+    if (rec.ownerSub !== verifiedUser.sub) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengunduh rekaman ini.' });
+    }
+    if (isRecordingExpired(rec.expiresAt)) {
+      localMediaBlobs.delete(rec.r2ObjectKey);
+      localRoomRecordings.splice(idx, 1);
+      return res.status(410).json({ error: 'Masa simpan 7 hari telah berakhir dan rekaman telah dihapus.' });
+    }
+    const blob = localMediaBlobs.get(rec.r2ObjectKey);
+    if (!blob) return res.status(404).json({ error: 'Berkas rekaman tidak ditemukan.' });
+    const ext = rec.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    res.setHeader('Content-Type', rec.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${rec.roomSlug}-${rec.id}.${ext}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(blob.buffer);
+  });
+
+  app.delete('/api/room/recordings/:id', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menghapus rekaman rapat.' });
+    }
+    const idx = localRoomRecordings.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Rekaman tidak ditemukan.' });
+    if (localRoomRecordings[idx].ownerSub !== verifiedUser.sub) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus rekaman ini.' });
+    }
+    localMediaBlobs.delete(localRoomRecordings[idx].r2ObjectKey);
+    localRoomRecordings.splice(idx, 1);
+    return res.json({ deleted: true, id: req.params.id });
   });
 
   // ============================================================================
@@ -1530,16 +2108,24 @@ ${itemsXml}
       }
       const route = resolveAppRoute(req.hostname, req.path);
       let episodeMeta: CastEpisode | null = null;
+      let activeVisibility: LinkVisibility | undefined;
       if (route.view === 'cast' && route.entityCode) {
         const cleanSlug = normalizeRoomCode(route.entityCode);
-        episodeMeta = episodesStore.find((ep) => ep.slug === cleanSlug || ep.id === cleanSlug) || null;
+        const foundEp = episodesStore.find((ep) => ep.slug === cleanSlug || ep.id === cleanSlug) || null;
+        const linkObj = managedLinksStore.find((l) => l.service === 'cast' && l.slug === (foundEp?.slug || cleanSlug));
+        if (foundEp && canExposeInPublicSsrMeta(foundEp.visibility, linkObj)) {
+          episodeMeta = foundEp;
+          activeVisibility = 'public';
+        } else {
+          activeVisibility = linkObj?.isRevoked ? 'private' : linkObj?.visibility || foundEp?.visibility || 'private';
+        }
       }
       const seo = computeRtcSeoMetadata({
         hostname: req.hostname,
         pathname: req.path,
         view: route.view,
         entityCode: route.entityCode,
-        activeVisibility: episodeMeta?.visibility,
+        activeVisibility,
         episode: episodeMeta,
       });
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1590,7 +2176,11 @@ ${itemsXml}
       };
       members.set(clientId, client);
 
+      const recState = channelRecordingState.get(channelKey) || { isRecording: false, startedBy: null };
       if (role === 'waiting') {
+        if (recState.isRecording) {
+          ws.send(JSON.stringify({ type: 'recording-state', isRecording: true, startedBy: recState.startedBy || 'Penyelenggara' }));
+        }
         broadcastToChannel(
           channelKey,
           {
@@ -1622,6 +2212,8 @@ ${itemsXml}
             clientId,
             peers: activePeers,
             waitingList,
+            isRecording: recState.isRecording,
+            recordingStartedBy: recState.startedBy,
           })
         );
 
@@ -1639,6 +2231,7 @@ ${itemsXml}
           const msgType = typeof msg.type === 'string' ? msg.type : '';
 
           if ((msgType === 'admit-guest' || msgType === 'deny-guest') && typeof msg.targetId === 'string') {
+            if (client.role !== 'host') return;
             const guest = members.get(msg.targetId);
             if (!guest) return;
             if (msgType === 'admit-guest') {
@@ -1662,6 +2255,19 @@ ${itemsXml}
           }
 
           if (client.role === 'waiting') return;
+
+          if (msgType === 'recording-state' && typeof msg.isRecording === 'boolean') {
+            if (client.role !== 'host') return;
+            const nextRec = { isRecording: msg.isRecording, startedBy: msg.isRecording ? client.name : null };
+            channelRecordingState.set(channelKey, nextRec);
+            broadcastToChannel(
+              channelKey,
+              { type: 'recording-state', isRecording: nextRec.isRecording, startedBy: nextRec.startedBy },
+              undefined,
+              ['host', 'participant', 'waiting']
+            );
+            return;
+          }
 
           if (msgType === 'state-update' && msg.meta && typeof msg.meta === 'object') {
             client.meta = { ...client.meta, ...(msg.meta as Record<string, unknown>) };

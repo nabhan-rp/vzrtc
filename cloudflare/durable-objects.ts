@@ -22,6 +22,8 @@ interface PeerAttachment {
 
 abstract class BaseRealtimeRoomDO {
   protected state: CfDurableObjectState;
+  protected isRecording = false;
+  protected recordingStartedBy: string | null = null;
 
   constructor(state: CfDurableObjectState) {
     this.state = state;
@@ -52,6 +54,15 @@ abstract class BaseRealtimeRoomDO {
     } satisfies PeerAttachment);
 
     if (role === 'waiting') {
+      if (this.isRecording) {
+        serverSocket.send(
+          JSON.stringify({
+            type: 'recording-state',
+            isRecording: true,
+            startedBy: this.recordingStartedBy || 'Penyelenggara',
+          })
+        );
+      }
       this.broadcastActive({ type: 'waiting-knock', clientId, name }, serverSocket);
     } else {
       const attachments = this.state
@@ -63,7 +74,16 @@ abstract class BaseRealtimeRoomDO {
         .filter((a) => a.role === 'waiting')
         .map((a) => ({ clientId: a.clientId, name: a.name }));
 
-      serverSocket.send(JSON.stringify({ type: 'init', clientId, peers, waitingList }));
+      serverSocket.send(
+        JSON.stringify({
+          type: 'init',
+          clientId,
+          peers,
+          waitingList,
+          isRecording: this.isRecording,
+          recordingStartedBy: this.recordingStartedBy,
+        })
+      );
       this.broadcastActive({ type: 'peer-joined', clientId, name, role }, serverSocket);
     }
 
@@ -79,6 +99,7 @@ abstract class BaseRealtimeRoomDO {
     try {
       const data = JSON.parse(message) as Record<string, unknown>;
       if ((data.type === 'admit-guest' || data.type === 'deny-guest') && typeof data.targetId === 'string') {
+        if (sender.role !== 'host') return;
         for (const sock of this.state.getWebSockets()) {
           const att = sock.deserializeAttachment() as PeerAttachment | null;
           if (att?.clientId === data.targetId) {
@@ -98,6 +119,18 @@ abstract class BaseRealtimeRoomDO {
       }
 
       if (sender.role === 'waiting') return;
+
+      if (data.type === 'recording-state' && typeof data.isRecording === 'boolean') {
+        if (sender.role !== 'host') return;
+        this.isRecording = data.isRecording;
+        this.recordingStartedBy = data.isRecording ? sender.name : null;
+        this.broadcastAll({
+          type: 'recording-state',
+          isRecording: this.isRecording,
+          startedBy: this.recordingStartedBy,
+        });
+        return;
+      }
 
       if (data.type === 'state-update' && data.meta && typeof data.meta === 'object') {
         sender.meta = { ...sender.meta, ...(data.meta as Record<string, unknown>) };
@@ -120,6 +153,18 @@ abstract class BaseRealtimeRoomDO {
         { type: sender.role === 'waiting' ? 'waiting-left' : 'peer-left', clientId: sender.clientId, name: sender.name },
         ws
       );
+    }
+  }
+
+  protected broadcastAll(payload: Record<string, unknown>, exclude?: CfWebSocket): void {
+    const serialized = JSON.stringify(payload);
+    for (const sock of this.state.getWebSockets()) {
+      if (exclude && sock === exclude) continue;
+      try {
+        sock.send(serialized);
+      } catch {
+        // Closed socket cleanup handled by runtime
+      }
     }
   }
 

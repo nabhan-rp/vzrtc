@@ -4,12 +4,17 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Clock,
   Copy,
+  Download,
+  ExternalLink,
   Globe,
   Hand,
+  HardDrive,
   KeyRound,
   Link2,
+  Loader2,
   Lock,
   MessageSquare,
   Mic,
@@ -18,8 +23,10 @@ import {
   PhoneOff,
   Pin,
   PinOff,
+  Radio,
   Send,
   Smile,
+  Square,
   UserCheck,
   UserX,
   Users,
@@ -34,6 +41,7 @@ import type {
   LinkPublicDescriptor,
   ReactionBurst,
   RoomParticipant,
+  RoomRecording,
   ServiceView,
   WaitingGuest,
 } from '../types/rtc';
@@ -45,6 +53,8 @@ import {
 import {
   buildCanonicalShareUrl,
   extractInviteKeyFromInput,
+  formatDurationClock,
+  isProductionVzHost,
   normalizeRoomCode,
 } from '../utils/routing';
 import { vzAudioEngine } from '../utils/audioSynth';
@@ -85,7 +95,7 @@ function generateCrowdParticipants(count: number): RoomParticipant[] {
 }
 
 export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: VzRoomViewProps) {
-  const { isAuthenticated } = useAuth0Vz();
+  const { isAuthenticated, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
 
   const [joinInput, setJoinInput] = useState(initialRoomCode ? normalizeRoomCode(initialRoomCode) : '');
@@ -97,15 +107,23 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   );
   const [session, setSession] = useState<AccessGrantedPayload | null>(null);
 
-  // Room Stage state
+  // Room Stage state (default 0 simulated participants — clean real room unless demo dropdown chosen)
   const [livePeers, setLivePeers] = useState<RoomParticipant[]>([]);
-  const [crowdCount, setCrowdCount] = useState<number>(12);
+  const [crowdCount, setCrowdCount] = useState<number>(0);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<GridPageSize>(9);
   const [qualityMode, setQualityMode] = useState<SimulcastMode>('auto');
   const [pinnedId, setPinnedId] = useState<string | null>(null);
   const [handRaised, setHandRaised] = useState(false);
   const [screenSharing, setScreenSharing] = useState(false);
+
+  // Opt-In 7-Day Temporary Room Recording State
+  const [isRoomRecording, setIsRoomRecording] = useState(false);
+  const [isLocalRecorderActive, setIsLocalRecorderActive] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [uploadingRecording, setUploadingRecording] = useState(false);
+  const [recordingNotice, setRecordingNotice] = useState<string | null>(null);
+  const [savedRecording, setSavedRecording] = useState<(RoomRecording & { localBlobUrl?: string }) | null>(null);
 
   // Waiting Room Host Queue
   const [waitingList, setWaitingList] = useState<WaitingGuest[]>([]);
@@ -118,6 +136,10 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef(`rm-${Math.random().toString(36).slice(2, 9)}`);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recorderChunksRef = useRef<Blob[]>([]);
+  const recorderStreamRef = useRef<MediaStream | null>(null);
+  const recordingSecRef = useRef(0);
 
   // Sync external route changes
   useEffect(() => {
@@ -132,7 +154,44 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     }
   }, [initialRoomCode, session?.descriptor.slug]);
 
+  useEffect(() => {
+    if (!isLocalRecorderActive) return;
+    const timer = window.setInterval(() => {
+      setRecordingSec((prev) => {
+        const next = prev + 1;
+        recordingSecRef.current = next;
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isLocalRecorderActive]);
+
+  const stopRecorderTracks = useCallback(() => {
+    if (recorderStreamRef.current) {
+      recorderStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      recorderStreamRef.current = null;
+    }
+  }, []);
+
   const leaveRoom = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.ondataavailable = null;
+        recorderRef.current.onstop = null;
+        recorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null;
+    recorderChunksRef.current = [];
+    stopRecorderTracks();
     wsRef.current?.close();
     wsRef.current = null;
     media.stopAllDevices();
@@ -145,17 +204,31 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     setSidePanel('none');
     setHandRaised(false);
     setScreenSharing(false);
+    setIsRoomRecording(false);
+    setIsLocalRecorderActive(false);
+    setRecordingSec(0);
+    recordingSecRef.current = 0;
+    setRecordingNotice(null);
+    setSavedRecording(null);
     onDescriptorChange?.(null);
     vzAudioEngine.playChime('leave');
-  }, [media, onDescriptorChange]);
+  }, [media, onDescriptorChange, stopRecorderTracks]);
 
   useEffect(() => {
     return () => {
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stopRecorderTracks();
       wsRef.current?.close();
       rtcMemoryCollector.releaseAllMediaResources();
       vzAudioEngine.releaseIdleAudioContext();
     };
-  }, []);
+  }, [stopRecorderTracks]);
 
   // Connect real WebSocket once AccessGate grants entry
   useEffect(() => {
@@ -190,6 +263,11 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           if (Array.isArray(msg.waitingList)) {
             setWaitingList(msg.waitingList as WaitingGuest[]);
           }
+          if (typeof msg.isRecording === 'boolean' && msg.isRecording) {
+            setIsRoomRecording(true);
+          }
+        } else if (msg.type === 'recording-state') {
+          setIsRoomRecording(Boolean(msg.isRecording) || Boolean(session.descriptor.recordingEnabled));
         } else if (msg.type === 'peer-joined') {
           const cid = String(msg.clientId || '');
           if (!cid || cid === clientIdRef.current) return;
@@ -338,6 +416,127 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     setChatInput('');
   };
 
+  const broadcastRecordingState = (active: boolean) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'recording-state', isRecording: active }));
+    }
+  };
+
+  const handleToggleRoomRecording = async () => {
+    if (!session || !session.isHost || uploadingRecording) return;
+    setRecordingNotice(null);
+
+    // Stop & upload active MediaRecorder
+    if (isLocalRecorderActive && recorderRef.current) {
+      const recorder = recorderRef.current;
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      return;
+    }
+
+    if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
+      setRecordingNotice('Browser Anda belum mendukung fitur MediaRecorder untuk perekaman langsung.');
+      return;
+    }
+
+    try {
+      const captureStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recorderStreamRef.current = captureStream;
+
+      const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'video/webm'];
+      const chosenType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = chosenType
+        ? new MediaRecorder(captureStream, { mimeType: chosenType })
+        : new MediaRecorder(captureStream);
+
+      recorderChunksRef.current = [];
+      recordingSecRef.current = 0;
+      setRecordingSec(0);
+      setSavedRecording(null);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recorderChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const finalDuration = Math.max(1, recordingSecRef.current);
+        const mimeType = recorder.mimeType || chosenType || 'audio/webm';
+        const blob = new Blob(recorderChunksRef.current, { type: mimeType });
+        recorderChunksRef.current = [];
+        recorderRef.current = null;
+        stopRecorderTracks();
+        setIsLocalRecorderActive(false);
+        broadcastRecordingState(false);
+        setIsRoomRecording(Boolean(session.descriptor.recordingEnabled));
+
+        if (blob.size === 0) {
+          setRecordingNotice('Rekaman terlalu singkat dan tidak berisi data audio.');
+          return;
+        }
+
+        const localBlobUrl = rtcMemoryCollector.registerObjectUrl(URL.createObjectURL(blob));
+        setUploadingRecording(true);
+        try {
+          const title = `${session.descriptor.title} — ${new Date().toLocaleDateString('id-ID')}`;
+          const qs = new URLSearchParams({
+            roomSlug: session.descriptor.slug,
+            title,
+            durationSec: String(finalDuration),
+          });
+          const res = await authFetch(`/api/room/recordings?${qs.toString()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': mimeType },
+            body: blob,
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            recording?: RoomRecording;
+            error?: string;
+          };
+          if (!res.ok || !data.recording) {
+            setRecordingNotice(
+              data.error ||
+                'Gagal mengunggah arsip ke penyimpanan sementara 7 hari, tetapi berkas lokal tetap siap diunduh.'
+            );
+            setSavedRecording({
+              id: `local-${Date.now()}`,
+              roomSlug: session.descriptor.slug,
+              ownerSub: '',
+              title,
+              mimeType,
+              fileSizeBytes: blob.size,
+              durationSec: finalDuration,
+              downloadUrl: localBlobUrl,
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+              remainingLabel: 'Tersedia lokal (7 hari)',
+              localBlobUrl,
+            });
+            return;
+          }
+          setSavedRecording({ ...data.recording, localBlobUrl });
+        } catch {
+          setRecordingNotice('Gagal mengunggah ke server, berkas lokal tetap siap Anda unduh sekarang.');
+        } finally {
+          setUploadingRecording(false);
+        }
+      };
+
+      recorderRef.current = recorder;
+      recorder.start(1000);
+      setIsLocalRecorderActive(true);
+      setIsRoomRecording(true);
+      broadcastRecordingState(true);
+    } catch {
+      stopRecorderTracks();
+      setRecordingNotice(
+        'Izin mikrofon diperlukan oleh browser untuk memulai perekaman opt-in ruang rapat ini.'
+      );
+    }
+  };
+
   const simulatedCrowd = useMemo(() => generateCrowdParticipants(crowdCount), [crowdCount]);
 
   const allParticipants = useMemo<RoomParticipant[]>(() => {
@@ -380,6 +579,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           }}
           onAccessGranted={(granted) => {
             setSession(granted);
+            setIsRoomRecording(Boolean(granted.descriptor.recordingEnabled));
             onDescriptorChange?.(granted.descriptor);
             vzAudioEngine.playChime('join');
           }}
@@ -493,39 +693,41 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           </div>
         </div>
 
-        {/* Public & Hybrid Access Sample Rooms */}
-        <section className="space-y-4">
-          <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-            Ruang Publik &amp; Contoh Kebijakan Akses
-          </h2>
-          <div className="grid sm:grid-cols-2 gap-4">
-            {sampleRooms.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.slug}
-                  type="button"
-                  onClick={() => setPendingSlug(item.slug)}
-                  className="text-left rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 hover:border-blue-500/60 transition-colors space-y-2 cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{item.badge}</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      room.vz.gay/r/{item.slug}
-                    </span>
-                  </div>
-                  <h3 className="font-display font-semibold text-base text-slate-900 dark:text-white">
-                    {item.title}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-400">{item.note}</p>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        {/* Public & Hybrid Access Sample Rooms (localhost development only — hidden on production *.vz.gay) */}
+        {!isProductionVzHost(window.location.hostname) && (
+          <section className="space-y-4">
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Ruang Publik &amp; Contoh Kebijakan Akses
+            </h2>
+            <div className="grid sm:grid-cols-2 gap-4">
+              {sampleRooms.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.slug}
+                    type="button"
+                    onClick={() => setPendingSlug(item.slug)}
+                    className="text-left rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 hover:border-blue-500/60 transition-colors space-y-2 cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{item.badge}</span>
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        room.vz.gay/r/{item.slug}
+                      </span>
+                    </div>
+                    <h3 className="font-display font-semibold text-base text-slate-900 dark:text-white">
+                      {item.title}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">{item.note}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </div>
     );
   }
@@ -574,7 +776,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
             }}
             className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] text-xs text-slate-700 dark:text-slate-200"
           >
-            <option value={0}>Hanya Peserta Langsung</option>
+            <option value={0}>Hanya Peserta Langsung (Default)</option>
             <option value={12}>Demo 12 Peserta</option>
             <option value={107}>Demo 108 Peserta</option>
           </select>
@@ -616,11 +818,117 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         </div>
       </div>
 
-      {/* Permission / Device Notice */}
-      {media.notice && (
+      {/* Mandatory Recording Transparency Banner for All Active Room Participants */}
+      {(isRoomRecording || isLocalRecorderActive) && (
+        <div
+          role="status"
+          data-testid="room-active-recording-banner"
+          className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <span className="mt-1 w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0" />
+            <div className="text-xs space-y-0.5">
+              <p className="font-semibold text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 shrink-0" />
+                <span>Rapat ini sedang direkam oleh penyelenggara</span>
+              </p>
+              <p className="text-rose-700/90 dark:text-rose-300/90">
+                Rekaman bersifat sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke Google Drive,
+                OneDrive, maupun Yandex Disk oleh penyelenggara.
+              </p>
+            </div>
+          </div>
+          {isLocalRecorderActive && (
+            <span className="font-mono text-xs font-semibold tabular-nums px-2.5 py-1 rounded-md bg-rose-600 text-white">
+              REC {formatDurationClock(recordingSec)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Post-Recording Temporary 7-Day Download & Cloud Backup Card */}
+      {savedRecording && (
+        <div className="rounded-xl border border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/80 dark:bg-emerald-500/10 p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                <HardDrive className="w-4 h-4 shrink-0" />
+                <span>Rekaman Rapat Tersimpan Sementara (7 Hari)</span>
+              </p>
+              <p className="text-xs text-emerald-700/90 dark:text-emerald-300/90">
+                {savedRecording.title} ·{' '}
+                <span className="font-mono tabular-nums">
+                  {formatDurationClock(savedRecording.durationSec)} ·{' '}
+                  {(savedRecording.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                </span>{' '}
+                · Otomatis terhapus setelah 7 hari. Unduh ke perangkat lalu cadangkan ke penyimpanan cloud Anda.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSavedRecording(null)}
+              aria-label="Tutup pemberitahuan rekaman"
+              className="p-1 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 rounded-md cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {savedRecording.localBlobUrl && (
+              <a
+                href={savedRecording.localBlobUrl}
+                download={`${savedRecording.roomSlug}-rekaman.webm`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Unduh ke Perangkat</span>
+              </a>
+            )}
+            <a
+              href="https://drive.google.com/drive/my-drive"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400/40 bg-white/80 dark:bg-[#11141B] text-xs font-medium text-slate-800 dark:text-slate-200 hover:border-blue-500"
+            >
+              <span>Unggah ke Google Drive</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+            <a
+              href="https://onedrive.live.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400/40 bg-white/80 dark:bg-[#11141B] text-xs font-medium text-slate-800 dark:text-slate-200 hover:border-blue-500"
+            >
+              <span>OneDrive</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+            <a
+              href="https://disk.yandex.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-400/40 bg-white/80 dark:bg-[#11141B] text-xs font-medium text-slate-800 dark:text-slate-200 hover:border-blue-500"
+            >
+              <span>Yandex Disk</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('dashboard')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-[#2A3040] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+              >
+                <span>Buka Tab Rekaman di Dashboard</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Permission / Device / Recording Notice */}
+      {(media.notice || recordingNotice) && (
         <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{media.notice}</span>
+          <span>{recordingNotice || media.notice}</span>
         </div>
       )}
 
@@ -948,6 +1256,34 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           <MessageSquare className="w-4 h-4" />
           <span>Obrolan</span>
         </button>
+
+        {session.isHost && (
+          <button
+            type="button"
+            disabled={uploadingRecording}
+            onClick={() => void handleToggleRoomRecording()}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-60 ${
+              isLocalRecorderActive
+                ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-500'
+                : 'border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/10'
+            }`}
+          >
+            {uploadingRecording ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : isLocalRecorderActive ? (
+              <Square className="w-3.5 h-3.5 fill-current" />
+            ) : (
+              <Circle className="w-3.5 h-3.5 fill-current" />
+            )}
+            <span>
+              {uploadingRecording
+                ? 'Menyimpan...'
+                : isLocalRecorderActive
+                  ? `Hentikan & Simpan (${formatDurationClock(recordingSec)})`
+                  : 'Rekam Rapat (7 Hari)'}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

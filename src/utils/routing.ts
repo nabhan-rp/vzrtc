@@ -257,13 +257,19 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
     return { view: 'hub', subdomainMode: 'hub' };
   }
   if (first === 'talk' || first === 'c') {
-    return { view: 'talk', entityCode: segments[1], subdomainMode: 'hub' };
+    const code = first === 'talk' && segments[1] === 'c' && segments[2] ? segments[2] : segments[1];
+    return { view: 'talk', entityCode: code, subdomainMode: 'hub' };
   }
   if (first === 'room' || first === 'r') {
-    return { view: 'room', entityCode: segments[1], subdomainMode: 'hub' };
+    const code = first === 'room' && segments[1] === 'r' && segments[2] ? segments[2] : segments[1];
+    return { view: 'room', entityCode: code, subdomainMode: 'hub' };
   }
   if (first === 'cast' || first === 'e' || first === 'live') {
-    return { view: 'cast', entityCode: segments[1], subdomainMode: 'hub' };
+    const code =
+      first === 'cast' && (segments[1] === 'e' || segments[1] === 'live') && segments[2]
+        ? segments[2]
+        : segments[1];
+    return { view: 'cast', entityCode: code, subdomainMode: 'hub' };
   }
 
   return { view: 'hub', subdomainMode: 'hub' };

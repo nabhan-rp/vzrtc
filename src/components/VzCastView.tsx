@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertCircle,
   Check,
+  Circle,
   Copy,
+  FileAudio,
   Globe,
   Hand,
   Headphones,
   Link2,
+  Loader2,
   Lock,
   LogIn,
   Mic,
@@ -22,6 +25,7 @@ import {
   Send,
   Share2,
   ShieldCheck,
+  Square,
   Upload,
   UserCheck,
   UserMinus,
@@ -36,18 +40,22 @@ import type {
   CastLiveSpace,
   CastSpeaker,
   ChatMessage,
+  LinkPublicDescriptor,
   LinkVisibility,
+  ServiceView,
 } from '../types/rtc';
 import {
   buildCanonicalShareUrl,
   buildSlugSuggestionFromTitle,
   formatDurationClock,
   generateRandomSlug,
+  isProductionVzHost,
   normalizeRoomCode,
 } from '../utils/routing';
+import { MAX_MEDIA_UPLOAD_BYTES } from '../utils/recordingAndCastPolicy';
 import { vzAudioEngine } from '../utils/audioSynth';
 import { AdaptiveLruCache, rtcMemoryCollector } from '../utils/memoryManager';
-import { applyClientSeoMetadata, computeRtcSeoMetadata } from '../utils/seoManager';
+import { VzCastDirectView } from './VzCastDirectView';
 
 const castEpisodeLruCache = new AdaptiveLruCache<string, CastEpisode>();
 rtcMemoryCollector.registerCache(castEpisodeLruCache);
@@ -55,37 +63,77 @@ rtcMemoryCollector.registerCache(castEpisodeLruCache);
 interface VzCastViewProps {
   initialSlug?: string;
   onVisibilityChange?: (visibility?: LinkVisibility) => void;
+  onNavigate?: (view: ServiceView, entityCode?: string) => void;
 }
 
-export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps) {
+function inferFormatFromFile(file: File): 'OPUS' | 'M4A' | 'MP3' {
+  const name = file.name.toLowerCase();
+  const type = file.type.toLowerCase();
+  if (name.endsWith('.mp3') || type.includes('mpeg')) return 'MP3';
+  if (name.endsWith('.m4a') || name.endsWith('.mp4') || type.includes('mp4') || type.includes('aac')) {
+    return 'M4A';
+  }
+  return 'OPUS';
+}
+
+function readAudioFileDuration(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const probe = new Audio();
+    const done = (val: number) => {
+      probe.removeAttribute('src');
+      URL.revokeObjectURL(objectUrl);
+      resolve(Number.isFinite(val) && val > 0 ? Math.round(val) : 0);
+    };
+    probe.preload = 'metadata';
+    probe.onloadedmetadata = () => done(probe.duration);
+    probe.onerror = () => done(0);
+    probe.src = objectUrl;
+  });
+}
+
+export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCastViewProps) {
   const { user, isAuthenticated, lang, login, signup, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
   const [activeTab, setActiveTab] = useState<'episodes' | 'live'>('episodes');
 
-  // Public Cast Directory Episodes
+  // Public Cast Directory Episodes & Live Spaces
   const [episodes, setEpisodes] = useState<CastEpisode[]>([]);
-  const [directEpisode, setDirectEpisode] = useState<CastEpisode | null>(null);
   const [loadingEpisodes, setLoadingEpisodes] = useState(true);
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('Semua');
 
-  // Persistent Audio Player State
+  // Real HTML5 Audio Player State (+ local dev fallback only for un-uploaded seed items on localhost)
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
   const [playingEpisode, setPlayingEpisode] = useState<CastEpisode | null>(null);
+  const [playingGrant, setPlayingGrant] = useState<string | undefined>(undefined);
+  const [usingSynthFallback, setUsingSynthFallback] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
+  const [audioDurationSec, setAudioDurationSec] = useState(0);
   const [playbackSpeed, setPlaybackSpeed] = useState<1 | 1.25 | 1.5 | 2>(1);
-  const [volume, setVolume] = useState(0.7);
+  const [volume, setVolume] = useState(0.8);
+  const [playerNotice, setPlayerNotice] = useState<string | null>(null);
 
   // Public Live Interactive Spaces
   const [spaces, setSpaces] = useState<CastLiveSpace[]>([]);
   const [activeSpace, setActiveSpace] = useState<CastLiveSpace | null>(null);
   const [myRole, setMyRole] = useState<'host' | 'speaker' | 'listener'>('listener');
   const [myHandRaised, setMyHandRaised] = useState(false);
-  const [handQueue, setHandQueue] = useState<{ id: string; name: string }[]>([
-    { id: 'q-fajar', name: 'Fajar Nugroho' },
-  ]);
+  const [handQueue, setHandQueue] = useState<{ id: string; name: string }[]>([]);
   const [spaceChat, setSpaceChat] = useState<ChatMessage[]>([]);
   const [spaceChatText, setSpaceChatText] = useState('');
+
+  // Real Opt-In Live Space MediaRecorder State
+  const [isSpaceRecordingLive, setIsSpaceRecordingLive] = useState(false);
+  const [spaceRecordingSec, setSpaceRecordingSec] = useState(0);
+  const [endingSpace, setEndingSpace] = useState(false);
+  const [liveRecorderNotice, setLiveRecorderNotice] = useState<string | null>(null);
+  const [publishedFromLiveBanner, setPublishedFromLiveBanner] = useState<CastEpisode | null>(null);
+  const spaceRecorderRef = useRef<MediaRecorder | null>(null);
+  const spaceRecorderChunksRef = useRef<Blob[]>([]);
+  const spaceRecorderStreamRef = useRef<MediaStream | null>(null);
+  const spaceRecordingSecRef = useRef(0);
 
   // Auth0 Required Prompt Modal (for creating episodes or starting live broadcasts)
   const [authPromptReason, setAuthPromptReason] = useState<'episode' | 'space' | null>(null);
@@ -98,28 +146,32 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
   } | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
 
-  // Modals: Publish Episode, Start Live Space, RSS Feed XML
+  // Modal: Publish Episode (Real Audio Upload to R2)
   const [uploadOpen, setUploadOpen] = useState(false);
   const [epTitle, setEpTitle] = useState('');
   const [epCustomSlug, setEpCustomSlug] = useState('');
   const [epRandomSlug, setEpRandomSlug] = useState(() => generateRandomSlug(8));
-  const [epShow, setEpShow] = useState('Suara Ekosistem VZ');
-  const [epCategory, setEpCategory] = useState('Produk & Desain');
+  const [epShow, setEpShow] = useState('');
+  const [epCategory, setEpCategory] = useState('Umum');
   const [epFormat, setEpFormat] = useState<'OPUS' | 'M4A' | 'MP3'>('OPUS');
   const [epVisibility, setEpVisibility] = useState<LinkVisibility>('public');
   const [epDesc, setEpDesc] = useState('');
+  const [epFile, setEpFile] = useState<File | null>(null);
+  const [epDetectedDurationSec, setEpDetectedDurationSec] = useState<number>(0);
   const [epError, setEpError] = useState<string | null>(null);
   const [submittingEp, setSubmittingEp] = useState(false);
 
+  // Modal: Start Live Space
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
   const [spaceTitle, setSpaceTitle] = useState('');
   const [spaceCustomSlug, setSpaceCustomSlug] = useState('');
   const [spaceRandomSlug, setSpaceRandomSlug] = useState(() => generateRandomSlug(8));
   const [spaceTopic, setSpaceTopic] = useState('');
   const [spaceVisibility, setSpaceVisibility] = useState<LinkVisibility>('public');
-  const [spaceRecord, setSpaceRecord] = useState(true);
+  const [spaceRecord, setSpaceRecord] = useState(false);
   const [spaceError, setSpaceError] = useState<string | null>(null);
 
+  // Modal: RSS Feed XML
   const [rssOpen, setRssOpen] = useState(false);
   const [rssXml, setRssXml] = useState('');
   const [copiedRss, setCopiedRss] = useState(false);
@@ -128,121 +180,229 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
   const clientIdRef = useRef(`cast-${Math.random().toString(36).slice(2, 9)}`);
   const speakerDisplayName = user?.name || 'Pendengar Tamu';
 
-  // Fetch public Cast directory
-  useEffect(() => {
-    Promise.all([
-      fetch('/api/cast/episodes').then((r) => (r.ok ? r.json() : { episodes: [] })),
-      fetch('/api/cast/spaces').then((r) => (r.ok ? r.json() : { spaces: [] })),
-    ])
-      .then(([epData, spData]) => {
-        const fetchedEpisodes = (epData as { episodes: CastEpisode[] }).episodes || [];
-        fetchedEpisodes.forEach((ep) => castEpisodeLruCache.set(ep.slug, ep));
-        setEpisodes(fetchedEpisodes);
-        setSpaces((spData as { spaces: CastLiveSpace[] }).spaces || []);
-      })
-      .finally(() => setLoadingEpisodes(false));
+  const loadDirectory = useCallback(async () => {
+    setLoadingEpisodes(true);
+    try {
+      const [epRes, spRes] = await Promise.all([
+        fetch('/api/cast/episodes'),
+        fetch('/api/cast/spaces'),
+      ]);
+      const epData = epRes.ok ? ((await epRes.json()) as { episodes?: CastEpisode[] }) : { episodes: [] };
+      const spData = spRes.ok ? ((await spRes.json()) as { spaces?: CastLiveSpace[] }) : { spaces: [] };
+      const fetchedEpisodes = epData.episodes || [];
+      fetchedEpisodes.forEach((ep) => castEpisodeLruCache.set(ep.slug, ep));
+      setEpisodes(fetchedEpisodes);
+      setSpaces(spData.spaces || []);
+    } finally {
+      setLoadingEpisodes(false);
+    }
+  }, []);
 
+  const stopSpaceRecorderTracks = useCallback(() => {
+    if (spaceRecorderStreamRef.current) {
+      spaceRecorderStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      spaceRecorderStreamRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!initialSlug) {
+      void loadDirectory();
+      onVisibilityChange?.('public');
+    } else {
+      setLoadingEpisodes(false);
+    }
+  }, [initialSlug, loadDirectory, onVisibilityChange]);
+
+  useEffect(() => {
     return () => {
+      if (spaceRecorderRef.current && spaceRecorderRef.current.state !== 'inactive') {
+        try {
+          spaceRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stopSpaceRecorderTracks();
       vzAudioEngine.stopPodcastLoop();
       vzAudioEngine.releaseIdleAudioContext();
       rtcMemoryCollector.runPassiveMemorySweep();
       wsRef.current?.close();
     };
-  }, []);
+  }, [stopSpaceRecorderTracks]);
 
-  // Support opening direct unlisted/public episode link (/cast/:slug or cast.vz.gay/e/:slug)
+  // Live Space recording elapsed timer
   useEffect(() => {
-    if (!initialSlug) {
-      setDirectEpisode(null);
-      onVisibilityChange?.('public');
-      return;
-    }
-    const clean = normalizeRoomCode(initialSlug);
-    const applyDirectEpisode = (ep: CastEpisode) => {
-      castEpisodeLruCache.set(ep.slug, ep);
-      setDirectEpisode(ep);
-      onVisibilityChange?.(ep.visibility);
-      const seo = computeRtcSeoMetadata({
-        hostname: window.location.hostname,
-        pathname: window.location.pathname,
-        view: 'cast',
-        entityCode: ep.slug,
-        activeVisibility: ep.visibility,
-        episode: ep,
+    if (!isSpaceRecordingLive) return;
+    const timer = window.setInterval(() => {
+      setSpaceRecordingSec((prev) => {
+        const next = prev + 1;
+        spaceRecordingSecRef.current = next;
+        return next;
       });
-      applyClientSeoMetadata(seo);
-    };
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isSpaceRecordingLive]);
 
-    const cached = castEpisodeLruCache.get(clean);
-    if (cached) {
-      applyDirectEpisode(cached);
-      return;
-    }
-
-    fetch(`/api/cast/episodes/${encodeURIComponent(clean)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { episode?: CastEpisode } | null) => {
-        if (data?.episode) {
-          applyDirectEpisode(data.episode);
-        }
-      })
-      .catch(() => {});
-  }, [initialSlug, onVisibilityChange]);
-
-  // Playback ticker
+  // Synth fallback ticker (localhost seed items without binary only)
   useEffect(() => {
-    if (!isPlaying || !playingEpisode) return;
+    if (!usingSynthFallback || !isPlaying || !playingEpisode) return;
     const id = window.setInterval(() => {
       setPlayheadSec((prev) => {
-        if (prev + playbackSpeed >= playingEpisode.durationSec) {
+        const maxDur = playingEpisode.durationSec || 60;
+        if (prev + playbackSpeed >= maxDur) {
           setIsPlaying(false);
           vzAudioEngine.stopPodcastLoop();
-          return playingEpisode.durationSec;
+          return maxDur;
         }
         return prev + playbackSpeed;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isPlaying, playingEpisode, playbackSpeed]);
+  }, [usingSynthFallback, isPlaying, playingEpisode, playbackSpeed]);
 
-  const handleSelectEpisode = (ep: CastEpisode) => {
-    if (playingEpisode?.id === ep.id) {
-      if (isPlaying) {
-        setIsPlaying(false);
-        vzAudioEngine.stopPodcastLoop();
-      } else {
-        setIsPlaying(true);
-        vzAudioEngine.setVolume(volume);
-        vzAudioEngine.setPlaybackRate(playbackSpeed);
-        vzAudioEngine.startPodcastLoop(ep.synthSeed);
-      }
-      return;
+  // Keep HTML5 <audio> volume and playbackRate in sync
+  useEffect(() => {
+    if (audioElRef.current) {
+      audioElRef.current.volume = volume;
+      audioElRef.current.playbackRate = playbackSpeed;
     }
+  }, [volume, playbackSpeed]);
 
-    setPlayingEpisode(ep);
+  const stopPlayback = useCallback(() => {
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.removeAttribute('src');
+      audioElRef.current.load();
+    }
+    vzAudioEngine.stopPodcastLoop();
+    setUsingSynthFallback(false);
+    setIsPlaying(false);
+    setPlayingEpisode(null);
+    setPlayingGrant(undefined);
     setPlayheadSec(0);
-    setIsPlaying(true);
-    vzAudioEngine.setVolume(volume);
-    vzAudioEngine.setPlaybackRate(playbackSpeed);
-    vzAudioEngine.startPodcastLoop(ep.synthSeed);
+    setAudioDurationSec(0);
+    setPlayerNotice(null);
+  }, []);
 
-    fetch(`/api/cast/episodes/${encodeURIComponent(ep.id)}/play`, { method: 'POST' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { id?: string; plays?: number } | null) => {
-        if (data?.id && typeof data.plays === 'number') {
-          setEpisodes((prev) =>
-            prev.map((item) => (item.id === data.id ? { ...item, plays: data.plays! } : item))
-          );
+  const handleSelectEpisode = useCallback(
+    (ep: CastEpisode, mediaGrantToken?: string) => {
+      setPlayerNotice(null);
+      const isSame = playingEpisode?.id === ep.id;
+
+      if (isSame) {
+        if (usingSynthFallback) {
+          if (isPlaying) {
+            setIsPlaying(false);
+            vzAudioEngine.stopPodcastLoop();
+          } else {
+            setIsPlaying(true);
+            vzAudioEngine.setVolume(volume);
+            vzAudioEngine.setPlaybackRate(playbackSpeed);
+            vzAudioEngine.startPodcastLoop(ep.synthSeed);
+          }
+          return;
         }
+        const el = audioElRef.current;
+        if (el) {
+          if (isPlaying) {
+            el.pause();
+            setIsPlaying(false);
+          } else {
+            el.play().then(() => setIsPlaying(true)).catch(() => {
+              setPlayerNotice('Browser menunda pemutaran audio. Tekan tombol Putar sekali lagi.');
+            });
+          }
+        }
+        return;
+      }
+
+      // Switching to a new episode
+      vzAudioEngine.stopPodcastLoop();
+      setPlayingEpisode(ep);
+      setPlayingGrant(mediaGrantToken);
+      setPlayheadSec(0);
+      setAudioDurationSec(ep.durationSec || 0);
+
+      const grantHeaders: Record<string, string> = mediaGrantToken
+        ? { 'X-VZ-Grant': mediaGrantToken }
+        : {};
+      void authFetch(`/api/cast/episodes/${encodeURIComponent(ep.id)}/play`, {
+        method: 'POST',
+        headers: grantHeaders,
       })
-      .catch(() => {});
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { id?: string; plays?: number } | null) => {
+          if (data?.id && typeof data.plays === 'number') {
+            setEpisodes((prev) =>
+              prev.map((item) => (item.id === data.id ? { ...item, plays: data.plays! } : item))
+            );
+          }
+        })
+        .catch(() => {});
+
+      if (ep.hasAudioFile && ep.audioUrl) {
+        setUsingSynthFallback(false);
+        const srcUrl = mediaGrantToken
+          ? `${ep.audioUrl}${ep.audioUrl.includes('?') ? '&' : '?'}grant=${encodeURIComponent(mediaGrantToken)}`
+          : ep.audioUrl;
+        const el = audioElRef.current;
+        if (el) {
+          el.src = srcUrl;
+          el.volume = volume;
+          el.playbackRate = playbackSpeed;
+          el.play()
+            .then(() => setIsPlaying(true))
+            .catch(() => {
+              setIsPlaying(false);
+              setPlayerNotice('Berkas audio tidak dapat diputar otomatis. Klik tombol Putar.');
+            });
+        }
+        return;
+      }
+
+      // On production *.vz.gay, never fabricate synthetic audio if an episode lacks an R2 file
+      if (isProductionVzHost(window.location.hostname)) {
+        setUsingSynthFallback(false);
+        setIsPlaying(false);
+        setPlayerNotice('Berkas audio untuk episode ini belum diunggah oleh penyelenggara.');
+        return;
+      }
+
+      // Localhost seed preview fallback
+      setUsingSynthFallback(true);
+      setIsPlaying(true);
+      vzAudioEngine.setVolume(volume);
+      vzAudioEngine.setPlaybackRate(playbackSpeed);
+      vzAudioEngine.startPodcastLoop(ep.synthSeed);
+    },
+    [authFetch, isPlaying, playbackSpeed, playingEpisode?.id, usingSynthFallback, volume]
+  );
+
+  const handleSeek = (nextSec: number) => {
+    const maxDur = Math.max(1, audioDurationSec || playingEpisode?.durationSec || 1);
+    const clamped = Math.max(0, Math.min(maxDur, nextSec));
+    setPlayheadSec(clamped);
+    if (!usingSynthFallback && audioElRef.current) {
+      audioElRef.current.currentTime = clamped;
+    }
   };
 
   const handleCycleSpeed = () => {
     const speeds: (1 | 1.25 | 1.5 | 2)[] = [1, 1.25, 1.5, 2];
     const next = speeds[(speeds.indexOf(playbackSpeed) + 1) % speeds.length];
     setPlaybackSpeed(next);
-    vzAudioEngine.setPlaybackRate(next);
+    if (usingSynthFallback) {
+      vzAudioEngine.setPlaybackRate(next);
+    } else if (audioElRef.current) {
+      audioElRef.current.playbackRate = next;
+    }
   };
 
   const categories = useMemo(() => {
@@ -264,20 +424,47 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     });
   }, [episodes, episodeSearch, categoryFilter]);
 
-  const requestOpenUpload = () => {
+  const requestOpenUpload = (prefillSlug = '', desc?: LinkPublicDescriptor | null) => {
     if (!isAuthenticated) {
       setAuthPromptReason('episode');
       return;
     }
+    if (prefillSlug) setEpCustomSlug(prefillSlug);
+    if (desc?.title) setEpTitle(desc.title);
+    if (desc?.visibility) setEpVisibility(desc.visibility);
+    setEpError(null);
     setUploadOpen(true);
   };
 
-  const requestOpenNewSpace = () => {
+  const requestOpenNewSpace = (prefillSlug = '', desc?: LinkPublicDescriptor | null) => {
     if (!isAuthenticated) {
       setAuthPromptReason('space');
       return;
     }
+    if (prefillSlug) setSpaceCustomSlug(prefillSlug);
+    if (desc?.title) setSpaceTitle(desc.title);
+    if (desc?.visibility) setSpaceVisibility(desc.visibility);
+    setSpaceError(null);
     setNewSpaceOpen(true);
+  };
+
+  const handleAudioFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    setEpError(null);
+    if (!file) {
+      setEpFile(null);
+      setEpDetectedDurationSec(0);
+      return;
+    }
+    if (file.size > MAX_MEDIA_UPLOAD_BYTES) {
+      setEpError('Ukuran berkas audio melebihi batas maksimal 100 MB.');
+      setEpFile(null);
+      return;
+    }
+    setEpFile(file);
+    setEpFormat(inferFormatFromFile(file));
+    const detected = await readAudioFileDuration(file);
+    setEpDetectedDurationSec(detected);
   };
 
   const handlePublishEpisode = async (e: FormEvent) => {
@@ -291,23 +478,52 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       setEpError('Judul episode wajib diisi (minimal 3 karakter).');
       return;
     }
+    if (!epFile) {
+      setEpError('Pilih berkas audio (MP3, M4A, OGG/OPUS, WEBM, atau WAV) terlebih dahulu.');
+      return;
+    }
+
     setEpError(null);
     setSubmittingEp(true);
     try {
       const finalSlug = epCustomSlug.trim() ? normalizeRoomCode(epCustomSlug) : epRandomSlug;
+
+      // 1. Upload real audio binary to R2 (/api/cast/media/upload)
+      const uploadRes = await authFetch(
+        `/api/cast/media/upload?slug=${encodeURIComponent(finalSlug)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': epFile.type || 'audio/mpeg' },
+          body: epFile,
+        }
+      );
+      const uploadData = (await uploadRes.json().catch(() => ({}))) as {
+        r2ObjectKey?: string;
+        fileSizeBytes?: number;
+        fileSizeMb?: number;
+        error?: string;
+      };
+      if (!uploadRes.ok || !uploadData.r2ObjectKey) {
+        setEpError(uploadData.error || 'Gagal mengunggah berkas audio ke penyimpanan media.');
+        return;
+      }
+
+      // 2. Publish episode metadata tied to the real R2 object
       const res = await authFetch('/api/cast/episodes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: epTitle.trim(),
           slug: finalSlug,
-          showName: epShow.trim(),
-          category: epCategory,
+          showName: epShow.trim() || user?.name || 'VZ Cast',
+          category: epCategory.trim() || 'Umum',
           format: epFormat,
           visibility: epVisibility,
           description: epDesc.trim(),
-          durationSec: 1540,
-          fileSizeMb: 18.2,
+          durationSec: Math.max(1, epDetectedDurationSec || 1),
+          fileSizeBytes: uploadData.fileSizeBytes || epFile.size,
+          fileSizeMb: uploadData.fileSizeMb || Number((epFile.size / (1024 * 1024)).toFixed(2)),
+          r2ObjectKey: uploadData.r2ObjectKey,
         }),
       });
       const data = (await res.json()) as { episode?: CastEpisode; error?: string };
@@ -315,8 +531,9 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
         setEpError(data.error || 'Gagal menerbitkan episode.');
         return;
       }
+
       if (data.episode.visibility === 'public') {
-        setEpisodes((prev) => [data.episode!, ...prev]);
+        setEpisodes((prev) => [data.episode!, ...prev.filter((item) => item.slug !== data.episode!.slug)]);
       } else {
         setShareTarget({
           title: data.episode.title,
@@ -324,13 +541,21 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
           visibility: data.episode.visibility,
         });
       }
+
       setEpTitle('');
       setEpCustomSlug('');
       setEpRandomSlug(generateRandomSlug(8));
+      setEpShow('');
       setEpDesc('');
+      setEpFile(null);
+      setEpDetectedDurationSec(0);
       setUploadOpen(false);
+
+      if (initialSlug && onNavigate) {
+        onNavigate('cast', data.episode.slug);
+      }
     } catch {
-      setEpError('Koneksi ke server gagal.');
+      setEpError('Koneksi ke server gagal saat mengunggah audio.');
     } finally {
       setSubmittingEp(false);
     }
@@ -348,6 +573,74 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     }
   };
 
+  const startLiveSpaceRecorder = useCallback(async () => {
+    if (isSpaceRecordingLive) return;
+    setLiveRecorderNotice(null);
+    if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
+      setLiveRecorderNotice('Browser ini belum mendukung perekaman siaran langsung (MediaRecorder).');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      spaceRecorderStreamRef.current = stream;
+      const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      const chosenType = preferred.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = chosenType
+        ? new MediaRecorder(stream, { mimeType: chosenType })
+        : new MediaRecorder(stream);
+
+      spaceRecorderChunksRef.current = [];
+      spaceRecordingSecRef.current = 0;
+      setSpaceRecordingSec(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          spaceRecorderChunksRef.current.push(ev.data);
+        }
+      };
+
+      spaceRecorderRef.current = recorder;
+      recorder.start(1000);
+      setIsSpaceRecordingLive(true);
+    } catch {
+      stopSpaceRecorderTracks();
+      setLiveRecorderNotice('Izin mikrofon diperlukan oleh browser untuk merekam audio siaran live ini.');
+    }
+  }, [isSpaceRecordingLive, stopSpaceRecorderTracks]);
+
+  const stopLiveSpaceRecorderAndCollectBlob = useCallback((): Promise<{
+    blob: Blob | null;
+    durationSec: number;
+    mimeType: string;
+  }> => {
+    return new Promise((resolve) => {
+      const recorder = spaceRecorderRef.current;
+      const finalDuration = Math.max(1, spaceRecordingSecRef.current);
+      if (!recorder || recorder.state === 'inactive') {
+        stopSpaceRecorderTracks();
+        setIsSpaceRecordingLive(false);
+        const existingBlob =
+          spaceRecorderChunksRef.current.length > 0
+            ? new Blob(spaceRecorderChunksRef.current, { type: 'audio/webm' })
+            : null;
+        spaceRecorderChunksRef.current = [];
+        resolve({ blob: existingBlob, durationSec: finalDuration, mimeType: 'audio/webm' });
+        return;
+      }
+
+      const mimeType = recorder.mimeType || 'audio/webm';
+      recorder.onstop = () => {
+        const blob = new Blob(spaceRecorderChunksRef.current, { type: mimeType });
+        spaceRecorderChunksRef.current = [];
+        spaceRecorderRef.current = null;
+        stopSpaceRecorderTracks();
+        setIsSpaceRecordingLive(false);
+        resolve({ blob: blob.size > 0 ? blob : null, durationSec: finalDuration, mimeType });
+      };
+      recorder.stop();
+    });
+  }, [stopSpaceRecorderTracks]);
+
   const joinLiveSpace = useCallback(
     (space: CastLiveSpace, asHost = false) => {
       wsRef.current?.close();
@@ -355,7 +648,10 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       setActiveSpace(space);
       setMyRole(asHost ? 'host' : 'listener');
       setMyHandRaised(false);
+      setHandQueue([]);
       setSpaceChat([]);
+      setLiveRecorderNotice(null);
+      setPublishedFromLiveBanner(null);
       setActiveTab('live');
       vzAudioEngine.playChime('join');
 
@@ -386,6 +682,75 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     },
     [media, speakerDisplayName]
   );
+
+  const handleEndLiveSpace = async () => {
+    if (!activeSpace || myRole !== 'host' || endingSpace) return;
+    setEndingSpace(true);
+    setLiveRecorderNotice(null);
+
+    try {
+      const { blob, durationSec, mimeType } = await stopLiveSpaceRecorderAndCollectBlob();
+
+      await authFetch(`/api/cast/spaces/${encodeURIComponent(activeSpace.id)}/end`, {
+        method: 'POST',
+      }).catch(() => {});
+
+      let createdEpisode: CastEpisode | null = null;
+      if (activeSpace.isRecording && blob && blob.size > 0) {
+        const epSlug = normalizeRoomCode(`${activeSpace.slug}-rekaman`) || generateRandomSlug(8);
+        const upRes = await authFetch(`/api/cast/media/upload?slug=${encodeURIComponent(epSlug)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': mimeType },
+          body: blob,
+        });
+        const upData = (await upRes.json().catch(() => ({}))) as {
+          r2ObjectKey?: string;
+          fileSizeBytes?: number;
+          fileSizeMb?: number;
+        };
+        if (upRes.ok && upData.r2ObjectKey) {
+          const epRes = await authFetch('/api/cast/episodes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: `${activeSpace.title} (Rekaman Live)`,
+              slug: epSlug,
+              showName: user?.name || 'VZ Cast Live',
+              category: 'Rekaman Live',
+              format: mimeType.includes('mp4') ? 'M4A' : 'OPUS',
+              visibility: activeSpace.visibility,
+              description: activeSpace.topic || 'Rekaman siaran suara langsung dari VZ Cast.',
+              durationSec,
+              fileSizeBytes: upData.fileSizeBytes || blob.size,
+              fileSizeMb: upData.fileSizeMb || Number((blob.size / (1024 * 1024)).toFixed(2)),
+              r2ObjectKey: upData.r2ObjectKey,
+            }),
+          });
+          const epBody = (await epRes.json().catch(() => ({}))) as { episode?: CastEpisode };
+          if (epRes.ok && epBody.episode) {
+            createdEpisode = epBody.episode;
+          }
+        }
+      }
+
+      wsRef.current?.close();
+      wsRef.current = null;
+      media.stopAllDevices();
+      setSpaces((prev) => prev.filter((s) => s.id !== activeSpace.id));
+      setActiveSpace(null);
+      vzAudioEngine.playChime('leave');
+
+      if (createdEpisode) {
+        if (createdEpisode.visibility === 'public') {
+          setEpisodes((prev) => [createdEpisode!, ...prev]);
+        }
+        setPublishedFromLiveBanner(createdEpisode);
+        setActiveTab('episodes');
+      }
+    } finally {
+      setEndingSpace(false);
+    }
+  };
 
   const handleCreateLiveSpace = async (e: FormEvent) => {
     e.preventDefault();
@@ -492,582 +857,788 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
     setSpaceChatText('');
   };
 
+  // Deduplicated stage speakers so the Host NEVER appears twice (NR + NP bug fixed)
+  const stageSpeakers = useMemo(() => {
+    if (!activeSpace) return [];
+    const list: (CastSpeaker & { isLocalUser?: boolean })[] = [];
+    let localAdded = false;
+
+    for (const sp of activeSpace.speakers) {
+      const isSelfHost =
+        myRole === 'host' &&
+        (sp.role === 'host' || (user?.name && sp.name.toLowerCase() === user.name.toLowerCase()));
+      if (isSelfHost && !localAdded) {
+        localAdded = true;
+        list.push({
+          ...sp,
+          name: `${speakerDisplayName} (Anda)`,
+          micOn: media.micOn,
+          isSpeaking: media.micOn,
+          isLocalUser: true,
+        });
+      } else {
+        list.push(sp);
+      }
+    }
+
+    if (myRole !== 'listener' && !localAdded) {
+      list.push({
+        id: clientIdRef.current,
+        name: `${speakerDisplayName} (Anda)`,
+        role: myRole === 'host' ? 'host' : 'speaker',
+        micOn: media.micOn,
+        isSpeaking: media.micOn,
+        handRaised: false,
+        accentColor: '#2563EB',
+        isLocalUser: true,
+      });
+    }
+
+    return list;
+  }, [activeSpace, media.micOn, myRole, speakerDisplayName, user?.name]);
+
+  const effectiveDurationSec = Math.max(
+    1,
+    audioDurationSec || playingEpisode?.durationSec || 1
+  );
+
+  // Strict Direct-Link Isolation: when visiting /e/:slug, /live/:slug, or /cast/:slug
+  // NEVER render the public directory, search bar, or "Terbitkan Episode" / "Mulai Siaran Live" toolbar
+  const isDirectMode = Boolean(initialSlug) && !activeSpace;
+
   return (
-    <div className={`max-w-[1200px] mx-auto px-4 sm:px-6 py-10 space-y-8 ${playingEpisode ? 'pb-28' : ''}`}>
-      {/* Header + Segmented Mode Switch */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-5">
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-mono text-blue-600 dark:text-blue-400">cast.vz.gay</span>
-            <span aria-hidden="true">·</span>
-            <span>Direktori Publik &amp; Siaran Audio Interaktif</span>
-            <span aria-hidden="true">·</span>
-            <span>Mendukung RSS 2.0</span>
-          </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
-            {lang === 'id' ? 'VZ Cast — Direktori Podcast & Siaran Live' : 'VZ Cast — Public Podcast Directory & Live Audio'}
-          </h1>
-        </div>
+    <>
+      {/* Hidden controlled HTML5 Audio element for real R2 streaming with HTTP Range seeking */}
+      <audio
+        ref={audioElRef}
+        preload="metadata"
+        onTimeUpdate={(e) => setPlayheadSec(e.currentTarget.currentTime)}
+        onLoadedMetadata={(e) => {
+          if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+            setAudioDurationSec(Math.round(e.currentTarget.duration));
+          }
+        }}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onEnded={() => setIsPlaying(false)}
+        onError={() => {
+          setIsPlaying(false);
+          setPlayerNotice('Gagal memuat aliran audio. Pastikan akses tautan Anda masih aktif.');
+        }}
+      />
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div
-            role="tablist"
-            aria-label="Mode layanan VZ Cast"
-            className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#11141B] border border-slate-200 dark:border-[#232732]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'episodes'}
-              onClick={() => setActiveTab('episodes')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'episodes'
-                  ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              Direktori Publik ({episodes.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'live'}
-              onClick={() => setActiveTab('live')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                activeTab === 'live'
-                  ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              Siaran Live ({spaces.length})
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Direct Link Highlight Banner (for Unlisted/Direct Episode URLs) */}
-      {directEpisode && (
-        <div className="rounded-xl border border-blue-500/40 bg-blue-600/5 p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400">
-              {directEpisode.visibility === 'unlisted' ? <Link2 className="w-3.5 h-3.5" /> : <Globe className="w-3.5 h-3.5" />}
-              <span>
-                {directEpisode.visibility === 'unlisted'
-                  ? 'Tautan Episode Tidak Publik (Tersembunyi dari Direktori & RSS)'
-                  : 'Episode Terpilih'}
-              </span>
-            </span>
-            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-              {directEpisode.title}
-            </h2>
-            <p className="text-xs text-slate-600 dark:text-slate-400">{directEpisode.description}</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => handleSelectEpisode(directEpisode)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium shrink-0 cursor-pointer"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>Putar Episode Ini</span>
-          </button>
-        </div>
-      )}
-
-      {/* TAB 1: PUBLIC ON-DEMAND EPISODE DIRECTORY */}
-      {activeTab === 'episodes' && (
-        <div className="space-y-6">
-          {/* Filter + Actions Toolbar */}
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#232732]">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-64">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={episodeSearch}
-                  onChange={(e) => setEpisodeSearch(e.target.value)}
-                  placeholder="Cari judul atau penyiar..."
-                  aria-label="Cari episode podcast"
-                  className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-900 dark:text-white"
-                />
+      {isDirectMode ? (
+        <VzCastDirectView
+          slug={initialSlug!}
+          playingEpisode={playingEpisode}
+          isPlaying={isPlaying}
+          onSelectEpisode={(ep, grant) => handleSelectEpisode(ep, grant)}
+          onShare={(target) => setShareTarget(target)}
+          onJoinSpace={(sp, asHost) => joinLiveSpace(sp, asHost)}
+          onBackToDirectory={() => {
+            if (onNavigate) {
+              onNavigate('cast');
+            } else {
+              window.location.href = '/';
+            }
+          }}
+          onVisibilityChange={onVisibilityChange}
+          onOwnerPublishForSlug={(slugVal, desc) => requestOpenUpload(slugVal, desc)}
+          onOwnerStartLiveForSlug={(slugVal, desc) => requestOpenNewSpace(slugVal, desc)}
+        />
+      ) : (
+        <div className={`max-w-[1200px] mx-auto px-4 sm:px-6 py-10 space-y-8 ${playingEpisode ? 'pb-28' : ''}`}>
+          {/* Header + Segmented Mode Switch */}
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-5">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-mono text-blue-600 dark:text-blue-400">cast.vz.gay</span>
+                <span aria-hidden="true">·</span>
+                <span>Direktori Publik &amp; Siaran Audio Interaktif</span>
+                <span aria-hidden="true">·</span>
+                <span>Mendukung RSS 2.0</span>
               </div>
-
-              <div className="flex flex-wrap items-center gap-1">
-                {categories.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setCategoryFilter(cat)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
-                      categoryFilter === cat
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#171B24]'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white">
+                {lang === 'id'
+                  ? 'VZ Cast — Direktori Podcast & Siaran Live'
+                  : 'VZ Cast — Public Podcast Directory & Live Audio'}
+              </h1>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void openRssModal()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A1E28] transition-colors whitespace-nowrap cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div
+                role="tablist"
+                aria-label="Mode layanan VZ Cast"
+                className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#11141B] border border-slate-200 dark:border-[#232732]"
               >
-                <Rss className="w-3.5 h-3.5 text-amber-500" />
-                <span>RSS Feed Publik</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={requestOpenUpload}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Terbitkan Episode</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Episode List */}
-          {loadingEpisodes ? (
-            <div className="space-y-4">
-              {[1, 2, 3].map((n) => (
-                <div
-                  key={n}
-                  className="h-28 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100 dark:bg-[#11141B] animate-pulse"
-                />
-              ))}
-            </div>
-          ) : filteredEpisodes.length === 0 ? (
-            <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-10 text-center space-y-3">
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                Tidak ada episode publik yang cocok dengan pencarian Anda.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setEpisodeSearch('');
-                  setCategoryFilter('Semua');
-                }}
-                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-              >
-                Reset filter pencarian
-              </button>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-200 dark:divide-[#232732] rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden">
-              {filteredEpisodes.map((ep) => {
-                const isCurrent = playingEpisode?.id === ep.id;
-                return (
-                  <article
-                    key={ep.id}
-                    className="p-5 flex flex-col sm:flex-row items-start gap-5 hover:bg-slate-50/70 dark:hover:bg-[#151923] transition-colors"
-                  >
-                    <div className="w-20 h-20 rounded-lg overflow-hidden border border-slate-200 dark:border-[#262B38] bg-[#0D1017] shrink-0">
-                      <img
-                        src={ep.coverUrl}
-                        alt={`Sampul episode ${ep.title}`}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-
-                    <div className="flex-1 min-w-0 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        <span className="font-medium text-blue-600 dark:text-blue-400">{ep.showName}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{ep.category}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{ep.publishedAt}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{formatDurationClock(ep.durationSec)}</span>
-                      </div>
-
-                      <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white leading-snug">
-                        {ep.title}
-                      </h2>
-
-                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 line-clamp-2">
-                        {ep.description}
-                      </p>
-
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs text-slate-500 dark:text-slate-400">
-                        <span>Penyiar: {ep.hostName}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono">
-                          {ep.format} · {ep.fileSizeMb} MB
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{ep.plays.toLocaleString('id-ID')} putar</span>
-                      </div>
-                    </div>
-
-                    <div className="shrink-0 self-start sm:self-center flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setShareTarget({
-                            title: ep.title,
-                            slug: ep.slug,
-                            visibility: ep.visibility,
-                          })
-                        }
-                        aria-label={`Bagikan ${ep.title}`}
-                        className="p-2 rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
-                      >
-                        <Share2 className="w-4 h-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleSelectEpisode(ep)}
-                        aria-label={`${isCurrent && isPlaying ? 'Jeda' : 'Dengarkan'} ${ep.title}`}
-                        className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                          isCurrent && isPlaying
-                            ? 'bg-blue-600 text-white'
-                            : 'border border-slate-300 dark:border-[#2A303E] text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-[#1E2330]'
-                        }`}
-                      >
-                        {isCurrent && isPlaying ? (
-                          <>
-                            <Pause className="w-3.5 h-3.5" />
-                            <span>Jeda</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="w-3.5 h-3.5" />
-                            <span>Dengarkan</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* TAB 2: INTERACTIVE LIVE AUDIO SPACES */}
-      {activeTab === 'live' && (
-        <div className="space-y-6">
-          {!activeSpace ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <p className="text-sm text-slate-600 dark:text-slate-300">
-                  Dengarkan diskusi suara secara langsung tanpa perlu login. Pemilik akun vz.gay dapat membuka panggung
-                  siaran sendiri dan mengundang pendengar naik berbicara.
-                </p>
                 <button
                   type="button"
-                  onClick={requestOpenNewSpace}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap cursor-pointer"
+                  role="tab"
+                  aria-selected={activeTab === 'episodes'}
+                  onClick={() => setActiveTab('episodes')}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    activeTab === 'episodes'
+                      ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
                 >
-                  <Plus className="w-4 h-4" />
-                  <span>Mulai Siaran Live</span>
+                  Direktori Publik ({episodes.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'live'}
+                  onClick={() => setActiveTab('live')}
+                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    activeTab === 'live'
+                      ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Siaran Live ({spaces.length})
                 </button>
               </div>
+            </div>
+          </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {spaces.map((sp) => (
-                  <article
-                    key={sp.id}
-                    className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 flex flex-col justify-between gap-5"
+          {/* Banner after Host ended & auto-published a recorded Live Space */}
+          {publishedFromLiveBanner && (
+            <div className="rounded-xl border border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/80 dark:bg-emerald-500/10 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs">
+                <p className="font-semibold text-emerald-800 dark:text-emerald-200">
+                  Rekaman Siaran Live Berhasil Diterbitkan sebagai Episode!
+                </p>
+                <p className="text-emerald-700/90 dark:text-emerald-300/90">
+                  <strong>{publishedFromLiveBanner.title}</strong> ({formatDurationClock(publishedFromLiveBanner.durationSec)} ·{' '}
+                  {publishedFromLiveBanner.fileSizeMb} MB) kini dapat diputar ulang.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate?.('cast', publishedFromLiveBanner.slug)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  Buka Halaman Episode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPublishedFromLiveBanner(null)}
+                  aria-label="Tutup pemberitahuan"
+                  className="p-1 text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1: PUBLIC ON-DEMAND EPISODE DIRECTORY */}
+          {activeTab === 'episodes' && (
+            <div className="space-y-6">
+              {/* Filter + Actions Toolbar */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#232732]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={episodeSearch}
+                      onChange={(e) => setEpisodeSearch(e.target.value)}
+                      placeholder="Cari judul atau penyiar..."
+                      aria-label="Cari episode podcast"
+                      className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-900 dark:text-white"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    {categories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCategoryFilter(cat)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                          categoryFilter === cat
+                            ? 'bg-blue-600 text-white'
+                            : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-[#171B24]'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void openRssModal()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A1E28] transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-rose-500 inline-flex items-center gap-1.5">
-                          <Radio className="w-3.5 h-3.5" />
-                          <span>Siaran Langsung · Publik</span>
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {sp.listenersCount + sp.speakers.length} hadir
-                        </span>
+                    <Rss className="w-3.5 h-3.5 text-amber-500" />
+                    <span>RSS Feed Publik</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => requestOpenUpload()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Terbitkan Episode</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Episode List */}
+              {loadingEpisodes ? (
+                <div className="space-y-4">
+                  {[1, 2, 3].map((n) => (
+                    <div
+                      key={n}
+                      className="h-28 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100 dark:bg-[#11141B] animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : filteredEpisodes.length === 0 ? (
+                <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-10 text-center space-y-3">
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    {episodes.length === 0
+                      ? 'Belum ada episode publik yang diterbitkan di direktori VZ Cast.'
+                      : 'Tidak ada episode publik yang cocok dengan pencarian Anda.'}
+                  </p>
+                  {episodes.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEpisodeSearch('');
+                        setCategoryFilter('Semua');
+                      }}
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      Reset filter pencarian
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200 dark:divide-[#232732] rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden">
+                  {filteredEpisodes.map((ep) => {
+                    const isCurrent = playingEpisode?.id === ep.id;
+                    return (
+                      <article
+                        key={ep.id}
+                        className="p-5 flex flex-col sm:flex-row items-start gap-5 hover:bg-slate-50/70 dark:hover:bg-[#151923] transition-colors"
+                      >
+                        <div className="w-20 h-20 rounded-lg overflow-hidden border border-slate-200 dark:border-[#262B38] bg-[#0D1017] shrink-0">
+                          <img
+                            src={ep.coverUrl}
+                            alt={`Sampul episode ${ep.title}`}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+
+                        <div className="flex-1 min-w-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                            {ep.showName && (
+                              <>
+                                <span className="font-medium text-blue-600 dark:text-blue-400">{ep.showName}</span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
+                            <span>{ep.category}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{ep.publishedAt}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{formatDurationClock(ep.durationSec)}</span>
+                          </div>
+
+                          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white leading-snug">
+                            <button
+                              type="button"
+                              onClick={() => onNavigate?.('cast', ep.slug)}
+                              className="text-left hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                            >
+                              {ep.title}
+                            </button>
+                          </h2>
+
+                          {ep.description && (
+                            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 line-clamp-2">
+                              {ep.description}
+                            </p>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs text-slate-500 dark:text-slate-400">
+                            <span>Penyiar: {ep.hostName}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">
+                              {ep.format}
+                              {ep.fileSizeMb > 0 ? ` · ${ep.fileSizeMb} MB` : ''}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{ep.plays.toLocaleString('id-ID')} putar</span>
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 self-start sm:self-center flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShareTarget({
+                                title: ep.title,
+                                slug: ep.slug,
+                                visibility: ep.visibility,
+                              })
+                            }
+                            aria-label={`Bagikan ${ep.title}`}
+                            className="p-2 rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
+                          >
+                            <Share2 className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleSelectEpisode(ep)}
+                            aria-label={`${isCurrent && isPlaying ? 'Jeda' : 'Dengarkan'} ${ep.title}`}
+                            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                              isCurrent && isPlaying
+                                ? 'bg-blue-600 text-white'
+                                : 'border border-slate-300 dark:border-[#2A303E] text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-[#1E2330]'
+                            }`}
+                          >
+                            {isCurrent && isPlaying ? (
+                              <>
+                                <Pause className="w-3.5 h-3.5" />
+                                <span>Jeda</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-3.5 h-3.5" />
+                                <span>Dengarkan</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: INTERACTIVE LIVE AUDIO SPACES */}
+          {activeTab === 'live' && (
+            <div className="space-y-6">
+              {!activeSpace ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <p className="text-sm text-slate-600 dark:text-slate-300">
+                      Dengarkan diskusi suara secara langsung tanpa perlu login. Pemilik akun vz.gay dapat membuka
+                      panggung siaran sendiri dan mengaktifkan perekaman opt-in untuk diterbitkan menjadi episode.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => requestOpenNewSpace()}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Mulai Siaran Live</span>
+                    </button>
+                  </div>
+
+                  {spaces.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-10 text-center space-y-2">
+                      <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                        Belum ada siaran suara publik yang sedang berlangsung saat ini.
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Klik tombol Mulai Siaran Live untuk membuka panggung diskusi suara Anda sendiri.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      {spaces.map((sp) => (
+                        <article
+                          key={sp.id}
+                          className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 flex flex-col justify-between gap-5"
+                        >
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-medium text-rose-500 inline-flex items-center gap-1.5">
+                                <Radio className="w-3.5 h-3.5" />
+                                <span>Siaran Langsung · Publik</span>
+                              </span>
+                              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                {sp.listenersCount + sp.speakers.length} hadir
+                              </span>
+                            </div>
+
+                            <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white leading-snug">
+                              {sp.title}
+                            </h2>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">{sp.topic}</p>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-2 text-xs text-slate-600 dark:text-slate-300">
+                              <span>Pembicara:</span>
+                              {sp.speakers.map((s) => (
+                                <span key={s.id} className="font-medium text-slate-900 dark:text-white">
+                                  {s.name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="pt-4 border-t border-slate-200 dark:border-[#232732] flex items-center justify-between gap-2">
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              {sp.isRecording ? 'Direkam sebagai episode' : 'Siaran langsung'}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setShareTarget({
+                                    title: sp.title,
+                                    slug: sp.slug,
+                                    visibility: sp.visibility,
+                                  })
+                                }
+                                aria-label={`Bagikan ruang ${sp.title}`}
+                                className="p-2 rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => joinLiveSpace(sp, false)}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
+                              >
+                                <Headphones className="w-3.5 h-3.5" />
+                                <span>Masuk Ruang</span>
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                /* Active Live Space Stage */
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  <div className="lg:col-span-8 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-6">
+                    <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#232732]">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <span className="text-rose-500 font-semibold">SIARAN LANGSUNG</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {isSpaceRecordingLive
+                              ? `Sedang Direkam (${formatDurationClock(spaceRecordingSec)})`
+                              : activeSpace.isRecording
+                                ? 'Mode Rekam Opt-In Siap'
+                                : 'Audio Langsung'}
+                          </span>
+                        </div>
+                        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                          {activeSpace.title}
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">{activeSpace.topic}</p>
                       </div>
 
-                      <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white leading-snug">
-                        {sp.title}
-                      </h2>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{sp.topic}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {myRole === 'host' ? (
+                          <button
+                            type="button"
+                            disabled={endingSpace}
+                            onClick={() => void handleEndLiveSpace()}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white transition-colors cursor-pointer"
+                          >
+                            {endingSpace && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            <span>
+                              {endingSpace
+                                ? 'Menyimpan...'
+                                : isSpaceRecordingLive
+                                  ? 'Akhiri & Terbitkan Rekaman'
+                                  : 'Akhiri Siaran'}
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              wsRef.current?.close();
+                              media.stopAllDevices();
+                              setActiveSpace(null);
+                              vzAudioEngine.playChime('leave');
+                            }}
+                            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                          >
+                            Keluar Ruang
+                          </button>
+                        )}
+                      </div>
+                    </div>
 
-                      <div className="flex flex-wrap items-center gap-2 pt-2 text-xs text-slate-600 dark:text-slate-300">
-                        <span>Pembicara:</span>
-                        {sp.speakers.map((s) => (
-                          <span key={s.id} className="font-medium text-slate-900 dark:text-white">
-                            {s.name}
+                    {(activeSpace.isRecording || isSpaceRecordingLive) && (
+                      <div
+                        role="status"
+                        className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2 text-rose-800 dark:text-rose-200 font-medium">
+                          <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse shrink-0" />
+                          <span>
+                            {isSpaceRecordingLive
+                              ? 'Siaran ini sedang direkam oleh penyelenggara untuk arsip episode.'
+                              : 'Penyelenggara mengaktifkan opsi rekaman arsip untuk siaran ini.'}
                           </span>
+                        </div>
+                        {isSpaceRecordingLive && (
+                          <span className="font-mono font-semibold tabular-nums text-rose-700 dark:text-rose-300">
+                            REC {formatDurationClock(spaceRecordingSec)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {(media.notice || liveRecorderNotice) && (
+                      <div className="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>{liveRecorderNotice || media.notice}</span>
+                      </div>
+                    )}
+
+                    {/* Deduplicated Speakers Grid */}
+                    <div className="space-y-3">
+                      <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        Panggung Pembicara ({stageSpeakers.length})
+                      </h3>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                        {stageSpeakers.map((sp) => (
+                          <div
+                            key={sp.id}
+                            className={`p-4 rounded-xl border text-center space-y-2 ${
+                              sp.isLocalUser
+                                ? 'border-blue-500 bg-blue-600/10'
+                                : sp.isSpeaking
+                                  ? 'border-blue-500 bg-blue-600/5'
+                                  : 'border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017]'
+                            }`}
+                          >
+                            <div
+                              className="w-12 h-12 mx-auto rounded-xl text-white font-display font-bold flex items-center justify-center"
+                              style={{ backgroundColor: sp.accentColor }}
+                            >
+                              {sp.name
+                                .replace(/\(Anda\)/g, '')
+                                .trim()
+                                .split(/\s+/)
+                                .slice(0, 2)
+                                .map((w) => w[0])
+                                .join('')
+                                .toUpperCase()}
+                            </div>
+                            <div>
+                              <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                {sp.name}
+                              </p>
+                              <p
+                                className={`text-[11px] ${
+                                  sp.isLocalUser
+                                    ? 'text-blue-600 dark:text-blue-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {sp.role === 'host'
+                                  ? 'Host'
+                                  : sp.role === 'co-host'
+                                    ? 'Co-Host'
+                                    : 'Pembicara'}{' '}
+                                · {sp.micOn ? 'Mic Aktif' : 'Bisu'}
+                              </p>
+                            </div>
+                          </div>
                         ))}
                       </div>
                     </div>
 
-                    <div className="pt-4 border-t border-slate-200 dark:border-[#232732] flex items-center justify-between gap-2">
-                      <span className="text-xs text-slate-500 dark:text-slate-400">
-                        {sp.isRecording ? 'Tersimpan sebagai arsip' : 'Siaran langsung'}
+                    {/* Hand Raise Queue (starts empty — zero mock names) */}
+                    {handQueue.length > 0 && (
+                      <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-2.5">
+                        <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          Antrean Angkat Tangan ({handQueue.length})
+                        </h3>
+                        <div className="space-y-2">
+                          {handQueue.map((person) => (
+                            <div
+                              key={person.id}
+                              className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0D1017] border border-slate-200 dark:border-[#232732] text-xs"
+                            >
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                {person.name} ingin berbicara di panggung
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => promoteToSpeaker(person)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
+                              >
+                                <UserCheck className="w-3.5 h-3.5" />
+                                <span>Naikkan ke Panggung</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Stage Bottom Controls (Opt-In Microphone & Opt-In Live Recorder) */}
+                    <div className="pt-4 border-t border-slate-200 dark:border-[#232732] flex flex-wrap items-center justify-between gap-3">
+                      <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        {activeSpace.listenersCount + (myRole === 'listener' ? 1 : 0)} pendengar menyimak
                       </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setShareTarget({
-                              title: sp.title,
-                              slug: sp.slug,
-                              visibility: sp.visibility,
-                            })
-                          }
-                          aria-label={`Bagikan ruang ${sp.title}`}
-                          className="p-2 rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
-                        >
-                          <Share2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => joinLiveSpace(sp, false)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
-                        >
-                          <Headphones className="w-3.5 h-3.5" />
-                          <span>Masuk Ruang</span>
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            </>
-          ) : (
-            /* Active Live Space Stage */
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <div className="lg:col-span-8 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#232732]">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="text-rose-500 font-semibold">SIARAN LANGSUNG</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{activeSpace.isRecording ? 'Rekaman Arsip Aktif' : 'Audio Langsung'}</span>
-                    </div>
-                    <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-                      {activeSpace.title}
-                    </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">{activeSpace.topic}</p>
-                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      wsRef.current?.close();
-                      media.stopAllDevices();
-                      setActiveSpace(null);
-                      vzAudioEngine.playChime('leave');
-                    }}
-                    className="px-3.5 py-2 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
-                  >
-                    Keluar Ruang
-                  </button>
-                </div>
-
-                {media.notice && (
-                  <div className="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>{media.notice}</span>
-                  </div>
-                )}
-
-                {/* Speakers Grid */}
-                <div className="space-y-3">
-                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Panggung Pembicara ({activeSpace.speakers.length + (myRole !== 'listener' ? 1 : 0)})
-                  </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    {activeSpace.speakers.map((sp) => (
-                      <div
-                        key={sp.id}
-                        className={`p-4 rounded-xl border text-center space-y-2 ${
-                          sp.isSpeaking
-                            ? 'border-blue-500 bg-blue-600/5'
-                            : 'border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017]'
-                        }`}
-                      >
-                        <div
-                          className="w-12 h-12 mx-auto rounded-xl text-white font-display font-bold flex items-center justify-center"
-                          style={{ backgroundColor: sp.accentColor }}
-                        >
-                          {sp.name
-                            .split(' ')
-                            .slice(0, 2)
-                            .map((w) => w[0])
-                            .join('')}
-                        </div>
-                        <div>
-                          <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                            {sp.name}
-                          </p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {sp.role === 'host' ? 'Host' : sp.role === 'co-host' ? 'Co-Host' : 'Pembicara'} ·{' '}
-                            {sp.micOn ? 'Aktif' : 'Bisu'}
-                          </p>
-                        </div>
-                      </div>
-                    ))}
-
-                    {myRole !== 'listener' && (
-                      <div className="p-4 rounded-xl border border-blue-500 bg-blue-600/10 text-center space-y-2">
-                        <div className="w-12 h-12 mx-auto rounded-xl bg-blue-600 text-white font-display font-bold flex items-center justify-center">
-                          {user?.avatarInitials || 'TM'}
-                        </div>
-                        <div>
-                          <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                            {speakerDisplayName} (Anda)
-                          </p>
-                          <p className="text-[11px] text-blue-600 dark:text-blue-400">
-                            {myRole === 'host' ? 'Host' : 'Pembicara'} · {media.micOn ? 'Mic Aktif' : 'Bisu'}
-                          </p>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Hand Raise Queue */}
-                {handQueue.length > 0 && (
-                  <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-2.5">
-                    <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                      Antrean Angkat Tangan ({handQueue.length})
-                    </h3>
-                    <div className="space-y-2">
-                      {handQueue.map((person) => (
-                        <div
-                          key={person.id}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0D1017] border border-slate-200 dark:border-[#232732] text-xs"
-                        >
-                          <span className="font-medium text-slate-800 dark:text-slate-200">
-                            {person.name} ingin berbicara di panggung
-                          </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {myRole === 'listener' ? (
                           <button
                             type="button"
-                            onClick={() => promoteToSpeaker(person)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
+                            onClick={handleRaiseHand}
+                            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                              myHandRaised
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                                : 'border-slate-300 dark:border-[#2A303E] text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-[#1A1E28]'
+                            }`}
                           >
-                            <UserCheck className="w-3.5 h-3.5" />
-                            <span>Naikkan ke Panggung</span>
+                            <Hand className="w-4 h-4" />
+                            <span>{myHandRaised ? 'Batalkan Angkat Tangan' : 'Angkat Tangan untuk Bicara'}</span>
                           </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void media.toggleMicrophone()}
+                              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                                media.micOn
+                                  ? 'border-blue-500 bg-blue-600/10 text-blue-500'
+                                  : 'border-slate-300 dark:border-[#2A303E] text-slate-800 dark:text-slate-200'
+                              }`}
+                            >
+                              {media.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                              <span>{media.micOn ? 'Matikan Mikrofon' : 'Aktifkan Mikrofon'}</span>
+                            </button>
 
-                {/* Stage Bottom Controls (Opt-In Microphone) */}
-                <div className="pt-4 border-t border-slate-200 dark:border-[#232732] flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                    {activeSpace.listenersCount + (myRole === 'listener' ? 1 : 0)} pendengar menyimak
-                  </span>
+                            {myRole === 'host' && activeSpace.isRecording && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isSpaceRecordingLive) {
+                                    void stopLiveSpaceRecorderAndCollectBlob();
+                                  } else {
+                                    void startLiveSpaceRecorder();
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                                  isSpaceRecordingLive
+                                    ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-500'
+                                    : 'border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/10'
+                                }`}
+                              >
+                                {isSpaceRecordingLive ? (
+                                  <Square className="w-3.5 h-3.5 fill-current" />
+                                ) : (
+                                  <Circle className="w-3.5 h-3.5 fill-current" />
+                                )}
+                                <span>
+                                  {isSpaceRecordingLive
+                                    ? `Jeda Rekam (${formatDurationClock(spaceRecordingSec)})`
+                                    : 'Mulai Rekam Siaran'}
+                                </span>
+                              </button>
+                            )}
 
-                  <div className="flex items-center gap-2">
-                    {myRole === 'listener' ? (
-                      <button
-                        type="button"
-                        onClick={handleRaiseHand}
-                        className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                          myHandRaised
-                            ? 'border-amber-500 bg-amber-500/15 text-amber-500'
-                            : 'border-slate-300 dark:border-[#2A303E] text-slate-900 dark:text-white hover:bg-slate-100 dark:hover:bg-[#1A1E28]'
-                        }`}
-                      >
-                        <Hand className="w-4 h-4" />
-                        <span>{myHandRaised ? 'Batalkan Angkat Tangan' : 'Angkat Tangan untuk Bicara'}</span>
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => void media.toggleMicrophone()}
-                          className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                            media.micOn
-                              ? 'border-blue-500 bg-blue-600/10 text-blue-500'
-                              : 'border-slate-300 dark:border-[#2A303E] text-slate-800 dark:text-slate-200'
-                          }`}
-                        >
-                          {media.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                          <span>{media.micOn ? 'Matikan Mikrofon' : 'Aktifkan Mikrofon'}</span>
-                        </button>
-                        {myRole === 'speaker' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMyRole('listener');
-                              media.stopAllDevices();
-                            }}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 cursor-pointer"
-                          >
-                            <UserMinus className="w-3.5 h-3.5" />
-                            <span>Turun ke Pendengar</span>
-                          </button>
+                            {myRole === 'speaker' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMyRole('listener');
+                                  media.stopAllDevices();
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                <UserMinus className="w-3.5 h-3.5" />
+                                <span>Turun ke Pendengar</span>
+                              </button>
+                            )}
+                          </>
                         )}
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Live Space Listener Chat */}
-              <aside className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] flex flex-col h-[460px]">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between">
-                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                    Diskusi Pendengar
-                  </h3>
-                  <span className="text-xs text-slate-500">Langsung</span>
-                </div>
-                <div className="flex-1 overflow-y-auto p-4 space-y-3">
-                  {spaceChat.length === 0 ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Kirim pertanyaan atau tanggapan langsung untuk penyiar di panggung.
-                    </p>
-                  ) : (
-                    spaceChat.map((m) => (
-                      <div key={m.id} className="space-y-0.5 text-xs sm:text-sm">
-                        <div className="flex items-center justify-between text-xs text-slate-500">
-                          <span className="font-medium text-slate-800 dark:text-slate-200">{m.senderName}</span>
-                          <span className="font-mono">{m.timestamp}</span>
-                        </div>
-                        <p className="text-slate-700 dark:text-slate-300 break-words">{m.text}</p>
                       </div>
-                    ))
-                  )}
+                    </div>
+                  </div>
+
+                  {/* Live Space Listener Chat */}
+                  <aside className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] flex flex-col h-[460px]">
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between">
+                      <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                        Diskusi Pendengar
+                      </h3>
+                      <span className="text-xs text-slate-500">Langsung</span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                      {spaceChat.length === 0 ? (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Kirim pertanyaan atau tanggapan langsung untuk penyiar di panggung.
+                        </p>
+                      ) : (
+                        spaceChat.map((m) => (
+                          <div key={m.id} className="space-y-0.5 text-xs sm:text-sm">
+                            <div className="flex items-center justify-between text-xs text-slate-500">
+                              <span className="font-medium text-slate-800 dark:text-slate-200">{m.senderName}</span>
+                              <span className="font-mono">{m.timestamp}</span>
+                            </div>
+                            <p className="text-slate-700 dark:text-slate-300 break-words">{m.text}</p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                    <form
+                      onSubmit={handleSendSpaceChat}
+                      className="p-3 border-t border-slate-200 dark:border-[#232732] flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={spaceChatText}
+                        onChange={(e) => setSpaceChatText(e.target.value)}
+                        placeholder="Tulis tanggapan live..."
+                        aria-label="Tulis pesan di ruang podcast live"
+                        className="flex-1 px-3 py-2 text-xs sm:text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Kirim pesan ruang live"
+                        className="p-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
+                      >
+                        <Send className="w-4 h-4" />
+                      </button>
+                    </form>
+                  </aside>
                 </div>
-                <form
-                  onSubmit={handleSendSpaceChat}
-                  className="p-3 border-t border-slate-200 dark:border-[#232732] flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={spaceChatText}
-                    onChange={(e) => setSpaceChatText(e.target.value)}
-                    placeholder="Tulis tanggapan live..."
-                    aria-label="Tulis pesan di ruang podcast live"
-                    className="flex-1 px-3 py-2 text-xs sm:text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="submit"
-                    aria-label="Kirim pesan ruang live"
-                    className="p-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
-              </aside>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Persistent Audio Player Bar */}
+      {/* Persistent Audio Player Bar (works for both Directory and Isolated Direct Episode View) */}
       {playingEpisode && (
         <div
           data-testid="cast-audio-player"
           className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 dark:border-[#232732] bg-white/95 dark:bg-[#0F1219]/95 backdrop-blur-md"
         >
+          {playerNotice && (
+            <div className="max-w-[1200px] mx-auto px-4 sm:px-6 pt-2 text-[11px] text-amber-700 dark:text-amber-300">
+              {playerNotice}
+            </div>
+          )}
           <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-3 flex flex-col sm:flex-row items-center gap-4">
             <div className="flex items-center justify-between gap-3 min-w-0 w-full sm:w-72 shrink-0">
               <div className="flex items-center gap-3 min-w-0">
@@ -1082,7 +1653,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                     {playingEpisode.title}
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    {playingEpisode.showName} · {playingEpisode.format}
+                    {playingEpisode.showName || playingEpisode.hostName} · {playingEpisode.format}
                   </p>
                 </div>
               </div>
@@ -1097,11 +1668,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    vzAudioEngine.stopPodcastLoop();
-                    setIsPlaying(false);
-                    setPlayingEpisode(null);
-                  }}
+                  onClick={stopPlayback}
                   aria-label="Tutup pemutar audio"
                   className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
@@ -1114,7 +1681,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               <div className="flex items-center justify-center gap-3">
                 <button
                   type="button"
-                  onClick={() => setPlayheadSec((s) => Math.max(0, s - 15))}
+                  onClick={() => handleSeek(playheadSec - 15)}
                   aria-label="Mundur 15 detik"
                   className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
@@ -1122,7 +1689,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleSelectEpisode(playingEpisode)}
+                  onClick={() => handleSelectEpisode(playingEpisode, playingGrant)}
                   aria-label={isPlaying ? 'Jeda pemutar' : 'Putar episode'}
                   className="w-9 h-9 rounded-full bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center cursor-pointer"
                 >
@@ -1130,7 +1697,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPlayheadSec((s) => Math.min(playingEpisode.durationSec, s + 30))}
+                  onClick={() => handleSeek(playheadSec + 30)}
                   aria-label="Maju 30 detik"
                   className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
@@ -1143,13 +1710,13 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 <input
                   type="range"
                   min={0}
-                  max={playingEpisode.durationSec}
-                  value={Math.floor(playheadSec)}
-                  onChange={(e) => setPlayheadSec(Number(e.target.value))}
+                  max={effectiveDurationSec}
+                  value={Math.floor(Math.min(playheadSec, effectiveDurationSec))}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
                   aria-label="Posisi pemutaran episode"
                   className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
                 />
-                <span>{formatDurationClock(playingEpisode.durationSec)}</span>
+                <span>{formatDurationClock(effectiveDurationSec)}</span>
               </div>
             </div>
 
@@ -1181,11 +1748,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  vzAudioEngine.stopPodcastLoop();
-                  setIsPlaying(false);
-                  setPlayingEpisode(null);
-                }}
+                onClick={stopPlayback}
                 aria-label="Tutup pemutar audio"
                 className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
               >
@@ -1323,10 +1886,10 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
         </div>
       )}
 
-      {/* MODAL: Publish Episode (Auth0 Authenticated Only) */}
+      {/* MODAL: Publish Episode with Real Audio File Upload (Auth0 Authenticated Only) */}
       {uploadOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-labelledby="upload-ep-title"
@@ -1335,7 +1898,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
           <form
             onSubmit={(e) => void handlePublishEpisode(e)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4"
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4 my-auto max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
               <h2 id="upload-ep-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -1349,6 +1912,44 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               >
                 <X className="w-4 h-4" />
               </button>
+            </div>
+
+            {/* Real Audio File Upload Picker */}
+            <div className="space-y-1.5">
+              <label htmlFor="ep-audio-file" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Berkas Rekaman Audio (Wajib · Maks 100 MB)
+              </label>
+              <label
+                htmlFor="ep-audio-file"
+                className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 dark:border-[#2E3545] bg-slate-50 dark:bg-[#0D1017] p-4 text-center hover:border-blue-500 transition-colors cursor-pointer"
+              >
+                <FileAudio className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+                {epFile ? (
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white break-all">{epFile.name}</p>
+                    <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {(epFile.size / (1024 * 1024)).toFixed(2)} MB · {epFormat}
+                      {epDetectedDurationSec > 0 ? ` · ${formatDurationClock(epDetectedDurationSec)}` : ''}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                      Pilih berkas MP3, M4A, OGG/OPUS, WEBM, atau WAV
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Diunggah langsung ke penyimpanan media VZ Cast dan siap diputar dengan HTTP Range seeking.
+                    </p>
+                  </div>
+                )}
+                <input
+                  id="ep-audio-file"
+                  type="file"
+                  accept="audio/*,.mp3,.m4a,.ogg,.opus,.webm,.wav"
+                  onChange={(e) => void handleAudioFileChange(e)}
+                  className="sr-only"
+                />
+              </label>
             </div>
 
             <div className="space-y-1.5">
@@ -1409,10 +2010,6 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Pratinjau: {buildCanonicalShareUrl('cast', epCustomSlug.trim() ? normalizeRoomCode(epCustomSlug) : epRandomSlug)}
               </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                Lebih aman menggunakan <strong>slug acak 8 karakter case-sensitive (A-Z, a-z, 0-9)</strong> daripada
-                slug kustom agar tautan tidak mudah ditebak, kecuali slug kustom tidak bersifat umum.
-              </p>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1422,6 +2019,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                   type="text"
                   value={epShow}
                   onChange={(e) => setEpShow(e.target.value)}
+                  placeholder="Contoh: Podcast Tim Kami"
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
                 />
               </div>
@@ -1431,6 +2029,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                   type="text"
                   value={epCategory}
                   onChange={(e) => setEpCategory(e.target.value)}
+                  placeholder="Contoh: Teknologi"
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
                 />
               </div>
@@ -1444,7 +2043,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                   onChange={(e) => setEpFormat(e.target.value as 'OPUS' | 'M4A' | 'MP3')}
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
                 >
-                  <option value="OPUS">OPUS (Ringan &amp; Jernih)</option>
+                  <option value="OPUS">OPUS / WebM</option>
                   <option value="M4A">M4A / AAC</option>
                   <option value="MP3">MP3 Universal</option>
                 </select>
@@ -1458,7 +2057,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
                 >
                   <option value="public">Publik (Direktori &amp; RSS)</option>
                   <option value="unlisted">Tidak Publik (Hanya Tautan)</option>
-                  <option value="private">Pribadi (Wajib Login)</option>
+                  <option value="private">Pribadi (Wajib Login / PIN)</option>
                 </select>
               </div>
             </div>
@@ -1487,9 +2086,10 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               <button
                 type="submit"
                 disabled={submittingEp}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
               >
-                {submittingEp ? 'Menerbitkan...' : 'Terbitkan Episode'}
+                {submittingEp && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{submittingEp ? 'Mengunggah & Menerbitkan...' : 'Unggah & Terbitkan Episode'}</span>
               </button>
             </div>
           </form>
@@ -1499,7 +2099,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
       {/* MODAL: Start Live Space (Auth0 Authenticated Only) */}
       {newSpaceOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-labelledby="new-space-title"
@@ -1508,7 +2108,7 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
           <form
             onSubmit={(e) => void handleCreateLiveSpace(e)}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4"
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4 my-auto"
           >
             <div className="flex items-center justify-between">
               <h2 id="new-space-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -1575,10 +2175,6 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                 Pratinjau: {buildCanonicalShareUrl('cast', spaceCustomSlug.trim() ? normalizeRoomCode(spaceCustomSlug) : spaceRandomSlug)}
               </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                Lebih aman menggunakan <strong>slug acak 8 karakter case-sensitive (A-Z, a-z, 0-9)</strong> daripada
-                slug kustom agar tautan siaran tidak mudah ditebak, kecuali slug kustom tidak bersifat umum.
-              </p>
             </div>
 
             <div className="space-y-1.5">
@@ -1601,18 +2197,22 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
               >
                 <option value="public">Publik (Tampil di Direktori Siaran)</option>
                 <option value="unlisted">Tidak Publik (Hanya Tautan)</option>
-                <option value="private">Pribadi (Wajib Login)</option>
+                <option value="private">Pribadi (Wajib Login / PIN)</option>
               </select>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+            <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={spaceRecord}
                 onChange={(e) => setSpaceRecord(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600"
+                className="mt-0.5 rounded border-slate-300 text-blue-600"
               />
-              <span>Simpan rekaman siaran agar bisa diputar ulang</span>
+              <span>
+                <strong className="block text-slate-900 dark:text-white">Rekam live ini (Opt-In)</strong>
+                Rekam audio siaran menggunakan browser Anda lalu terbitkan otomatis menjadi episode on-demand ketika
+                siaran diakhiri.
+              </span>
             </label>
 
             {spaceError && <p className="text-xs text-rose-500">{spaceError}</p>}
@@ -1695,6 +2295,6 @@ export function VzCastView({ initialSlug, onVisibilityChange }: VzCastViewProps)
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

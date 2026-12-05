@@ -160,6 +160,7 @@ function AppShell() {
           <VzCastView
             initialSlug={route.entityCode}
             onVisibilityChange={(vis) => setActiveVisibility(vis)}
+            onNavigate={navigate}
           />
         )}
         {route.view === 'dashboard' && (

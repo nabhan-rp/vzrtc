@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS room_links (
   replaced_by_slug TEXT,
   require_key INTEGER NOT NULL DEFAULT 0,
   access_keys_json TEXT NOT NULL DEFAULT '[]',
+  recording_enabled INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT,
   visit_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS room_sessions (
   ended_at TEXT
 );
 
--- Metadata rekaman rapat VZ Room (objek disimpan di R2 vz-rtc-media prefix room/recordings/*)
+-- Metadata rekaman rapat sementara 7 hari VZ Room (objek disimpan di R2 vz-rtc-media prefix room/recordings/*)
 CREATE TABLE IF NOT EXISTS room_recordings (
   recording_id TEXT PRIMARY KEY,
   room_slug TEXT NOT NULL,
@@ -52,9 +53,11 @@ CREATE TABLE IF NOT EXISTS room_recordings (
   title TEXT NOT NULL,
   visibility TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('public', 'unlisted', 'private')),
   r2_object_key TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT 'video/webm',
   file_size_bytes INTEGER NOT NULL DEFAULT 0,
   duration_sec INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT NOT NULL DEFAULT (datetime('now', '+7 days'))
 );
 
 -- Index hemat Rows Read & Rows Written (Partial Index hanya mengindeks ruang aktif yang tidak di-revoke)
@@ -66,3 +69,4 @@ CREATE INDEX IF NOT EXISTS idx_room_links_public ON room_links(created_at DESC)
   WHERE visibility = 'public' AND is_active = 1 AND is_revoked = 0;
 CREATE INDEX IF NOT EXISTS idx_room_sessions_slug ON room_sessions(room_slug, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_room_recordings_slug ON room_recordings(room_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_room_recordings_owner_exp ON room_recordings(owner_sub, expires_at ASC);

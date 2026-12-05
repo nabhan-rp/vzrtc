@@ -76,6 +76,7 @@ export interface ManagedLink {
   canReclaim?: boolean;
   requireKey?: boolean;
   accessKeys?: LinkAccessKey[];
+  recordingEnabled?: boolean;
   expiresAt: string | null;
   createdAt: string;
   visitCount: number;
@@ -96,10 +97,25 @@ export interface LinkPublicDescriptor {
   isActive: boolean;
   isRevoked?: boolean;
   requireKey?: boolean;
+  recordingEnabled?: boolean;
   activeKeysCount?: number;
   isExpired: boolean;
   requiresAuth: boolean;
   guestAllowed: boolean;
+}
+
+export interface RoomRecording {
+  id: string;
+  roomSlug: string;
+  ownerSub: string;
+  title: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  downloadUrl: string;
+  createdAt: string;
+  expiresAt: string;
+  remainingLabel: string;
 }
 
 export interface WaitingGuest {
@@ -186,6 +202,8 @@ export interface CastEpisode {
   fileSizeMb: number;
   format: 'OPUS' | 'M4A' | 'MP3';
   coverUrl: string;
+  audioUrl?: string | null;
+  hasAudioFile?: boolean;
   plays: number;
   synthSeed: number;
 }

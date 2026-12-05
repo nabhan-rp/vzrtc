@@ -16,7 +16,7 @@
  *       Prefixes: cast/episodes/*, cast/covers/*, room/recordings/*
  */
 
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import type { LinkPublicDescriptor, LinkVisibility, ManagedLink, ServiceType } from '../src/types/rtc';
 import {
@@ -27,6 +27,7 @@ import {
   mapDbRowToCastEpisode,
   mapDbRowToCastLiveSpace,
   mapDbRowToManagedLink,
+  mapDbRowToRoomRecording,
   mapDbRowToSafeDescriptor,
   NEUTRAL_SLUG_CONFLICT_MESSAGE,
   NEUTRAL_SLUG_NOT_FOUND_MESSAGE,
@@ -38,9 +39,17 @@ import {
   type WorkerCastEpisodeRow,
   type WorkerCastSpaceRow,
   type WorkerLinkDbRow,
+  type WorkerRoomRecordingRow,
 } from '../src/utils/workerMappers';
 import {
-   resolveAppRoute,
+  canExposeInPublicSsrMeta,
+  computeRoomRecordingExpiry,
+  evaluateDirectCastAccess,
+  isRecordingExpired,
+  validateMediaUploadMeta,
+} from '../src/utils/recordingAndCastPolicy';
+import {
+  resolveAppRoute,
   resolveCrossSubdomainRedirect,
 } from '../src/utils/routing';
 import {
@@ -64,8 +73,24 @@ interface DurableObjectNamespaceBinding {
   get(id: unknown): { fetch(req: Request): Promise<Response> };
 }
 
+interface R2ObjectBodyLike {
+  body: ReadableStream;
+  size: number;
+  httpMetadata?: { contentType?: string; contentDisposition?: string };
+  range?: { offset: number; length: number };
+}
+
 interface R2BucketBinding {
-  get(key: string): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>;
+  get(
+    key: string,
+    options?: { range?: { offset: number; length?: number } }
+  ): Promise<R2ObjectBodyLike | null>;
+  put(
+    key: string,
+    value: ArrayBuffer | Uint8Array | ReadableStream | string,
+    options?: { httpMetadata?: { contentType?: string; contentDisposition?: string } }
+  ): Promise<unknown>;
+  delete(key: string): Promise<void>;
 }
 
 interface KVNamespaceBinding {
@@ -150,6 +175,25 @@ async function ensureLinkTableColumns(db: D1DatabaseBinding | undefined, table: 
     `ALTER TABLE ${table} ADD COLUMN replaced_by_slug TEXT`,
     `ALTER TABLE ${table} ADD COLUMN require_key INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE ${table} ADD COLUMN access_keys_json TEXT NOT NULL DEFAULT '[]'`,
+  ];
+  if (table === 'room_links') {
+    alterStatements.push(`ALTER TABLE room_links ADD COLUMN recording_enabled INTEGER NOT NULL DEFAULT 0`);
+  }
+  for (const stmt of alterStatements) {
+    try {
+      await db.prepare(stmt).run();
+    } catch {
+      // Column already exists
+    }
+  }
+}
+
+async function ensureRoomRecordingsColumns(db: D1DatabaseBinding | undefined): Promise<void> {
+  if (!db || migratedLinkTables.has('room_recordings')) return;
+  migratedLinkTables.add('room_recordings');
+  const alterStatements = [
+    `ALTER TABLE room_recordings ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'video/webm'`,
+    `ALTER TABLE room_recordings ADD COLUMN expires_at TEXT`,
   ];
   for (const stmt of alterStatements) {
     try {
@@ -254,6 +298,166 @@ export async function purgeCastRssCache(env: Env): Promise<void> {
     await env.RTC_CACHE_KV.delete(KV_CAST_RSS_KEY);
   } catch {
     // Non-fatal cache invalidation error
+  }
+}
+
+function getGrantSigningSecret(env: Env): string {
+  return `${env.AUTH0_CLIENT_ID || 'vzrtc'}:${env.TURN_SERVICE_TOKEN || env.CALLS_APP_SECRET || 'vz-rtc-grant-v1'}`;
+}
+
+function issueCastAccessGrant(env: Env, slug: string, ttlSec = 7200): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const payload = `${slug}:${exp}`;
+  const sig = createHmac('sha256', getGrantSigningSecret(env)).update(payload).digest('hex');
+  return `${exp}.${sig}`;
+}
+
+function verifyCastAccessGrant(env: Env, slug: string, rawGrant: string | null | undefined): boolean {
+  if (!rawGrant || !slug) return false;
+  const dotIdx = rawGrant.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const expStr = rawGrant.slice(0, dotIdx);
+  const sigHex = rawGrant.slice(dotIdx + 1);
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Math.floor(Date.now() / 1000) > exp) return false;
+  const expected = createHmac('sha256', getGrantSigningSecret(env))
+    .update(`${slug}:${exp}`)
+    .digest('hex');
+  if (sigHex.length !== expected.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expected, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synchronizes VZ Cast companion tables (`cast_episodes` and `cast_live_spaces`) whenever
+ * a `cast_links` record changes visibility, title, description, active state, slug, or is revoked.
+ * Always purges the RSS 2.0 edge cache so private/revoked items vanish immediately.
+ */
+async function syncCastCompanionTables(
+  env: Env,
+  opts: {
+    oldSlug: string;
+    nextSlug?: string;
+    nextTitle?: string;
+    nextDescription?: string;
+    nextVisibility?: LinkVisibility;
+    nextIsActive?: boolean;
+    isRevoked?: boolean;
+  }
+): Promise<void> {
+  if (!env.DB_CAST) return;
+  const nextSlug = opts.nextSlug || opts.oldSlug;
+  const effectiveVisibility: LinkVisibility =
+    opts.isRevoked || opts.nextIsActive === false
+      ? 'private'
+      : opts.nextVisibility || 'private';
+
+  try {
+    if (opts.isRevoked) {
+      await env.DB_CAST.prepare(
+        `UPDATE cast_episodes SET visibility = 'private' WHERE slug = ?`
+      )
+        .bind(opts.oldSlug)
+        .run();
+      await env.DB_CAST.prepare(
+        `UPDATE cast_live_spaces SET visibility = 'private', status = 'ended' WHERE slug = ?`
+      )
+        .bind(opts.oldSlug)
+        .run();
+    } else {
+      await env.DB_CAST.prepare(
+        `UPDATE cast_episodes
+         SET slug = ?,
+             visibility = ?,
+             title = COALESCE(?, title),
+             description = COALESCE(?, description)
+         WHERE slug = ?`
+      )
+        .bind(
+          nextSlug,
+          effectiveVisibility,
+          opts.nextTitle ?? null,
+          opts.nextDescription ?? null,
+          opts.oldSlug
+        )
+        .run();
+      await env.DB_CAST.prepare(
+        `UPDATE cast_live_spaces
+         SET slug = ?,
+             visibility = ?,
+             title = COALESCE(?, title)
+         WHERE slug = ?`
+      )
+        .bind(nextSlug, effectiveVisibility, opts.nextTitle ?? null, opts.oldSlug)
+        .run();
+    }
+  } catch {
+    // Non-fatal if companion row does not exist
+  }
+
+  await purgeCastRssCache(env);
+}
+
+/**
+ * Parses a single HTTP Range header (`bytes=start-end`) for R2 partial-content streaming.
+ */
+function parseHttpRangeHeader(
+  rangeHeader: string | null,
+  totalSize?: number
+): { offset: number; length?: number } | null {
+  if (!rangeHeader) return null;
+  const match = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = match[2] ? Number(match[2]) : undefined;
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (end !== undefined && (!Number.isFinite(end) || end < start)) return null;
+  if (totalSize !== undefined && start >= totalSize) return null;
+  const clampedEnd =
+    end !== undefined && totalSize !== undefined ? Math.min(end, totalSize - 1) : end;
+  return {
+    offset: start,
+    length: clampedEnd !== undefined ? clampedEnd - start + 1 : undefined,
+  };
+}
+
+/**
+ * Lazily purges expired 7-day VZ Room recordings from R2 and D1 for a given owner.
+ */
+async function purgeExpiredRoomRecordings(env: Env, ownerSub?: string): Promise<void> {
+  if (!env.DB_ROOM) return;
+  try {
+    await ensureRoomRecordingsColumns(env.DB_ROOM);
+    const nowIso = new Date().toISOString();
+    const stmt = ownerSub
+      ? env.DB_ROOM.prepare(
+          `SELECT recording_id, r2_object_key FROM room_recordings
+           WHERE owner_sub = ? AND expires_at IS NOT NULL AND expires_at <= ?
+           LIMIT 50`
+        ).bind(ownerSub, nowIso)
+      : env.DB_ROOM.prepare(
+          `SELECT recording_id, r2_object_key FROM room_recordings
+           WHERE expires_at IS NOT NULL AND expires_at <= ?
+           LIMIT 50`
+        ).bind(nowIso);
+    const { results } = await stmt.all<{ recording_id: string; r2_object_key: string }>();
+    for (const item of results) {
+      if (env.RTC_MEDIA && item.r2_object_key) {
+        try {
+          await env.RTC_MEDIA.delete(item.r2_object_key);
+        } catch {
+          // Non-fatal R2 delete error
+        }
+      }
+      await env.DB_ROOM.prepare(`DELETE FROM room_recordings WHERE recording_id = ?`)
+        .bind(item.recording_id)
+        .run();
+    }
+  } catch {
+    // Non-fatal lazy sweep error
   }
 }
 
@@ -613,8 +817,15 @@ export default {
       let publicEpisodeSlugs: Array<{ slug: string; publishedAt?: string }> = [];
       if (env.DB_CAST) {
         try {
+          await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
           const { results } = await env.DB_CAST.prepare(
-            `SELECT slug, published_at FROM cast_episodes WHERE visibility = 'public' ORDER BY published_at DESC LIMIT 200`
+            `SELECT e.slug, e.published_at
+             FROM cast_episodes e
+             LEFT JOIN cast_links l ON l.slug = e.slug
+             WHERE e.visibility = 'public'
+               AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
+             ORDER BY e.published_at DESC
+             LIMIT 200`
           ).all<{ slug: string; published_at: string }>();
           publicEpisodeSlugs = results.map((r) => ({ slug: r.slug, publishedAt: r.published_at }));
         } catch {
@@ -647,11 +858,14 @@ export default {
       }> = [];
       if (env.DB_CAST) {
         try {
+          await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
           const { results } = await env.DB_CAST.prepare(
-            `SELECT slug, title, show_name, host_name, description
-             FROM cast_episodes
-             WHERE visibility = 'public'
-             ORDER BY published_at DESC
+            `SELECT e.slug, e.title, e.show_name, e.host_name, e.description
+             FROM cast_episodes e
+             LEFT JOIN cast_links l ON l.slug = e.slug
+             WHERE e.visibility = 'public'
+               AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
+             ORDER BY e.published_at DESC
              LIMIT 50`
           ).all<{
             slug: string;
@@ -827,6 +1041,7 @@ export default {
         waitingRoomEnabled?: boolean;
         allowedEmails?: string | string[];
         requireKey?: boolean;
+        recordingEnabled?: boolean;
         expiresAt?: string | null;
       };
 
@@ -911,6 +1126,7 @@ export default {
       const pinHash = hasPin ? hashPinScrypt(rawPin) : null;
       const waitingRoomEnabled = Boolean(service === 'room' && visibility === 'private' && body.waitingRoomEnabled);
       const requireKey = Boolean(body.requireKey);
+      const recordingEnabled = Boolean(service === 'room' && body.recordingEnabled);
       const accessMode = resolveAccessMode(visibility, hasPin, waitingRoomEnabled, allowedEmails);
       const description = typeof body.description === 'string' ? body.description.trim().slice(0, 280) : '';
       const expiresAt = typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt.trim() : null;
@@ -948,8 +1164,8 @@ export default {
             `INSERT INTO room_links
               (id, slug, title, description, visibility, access_mode, pin_hash, waiting_room_enabled,
                allowed_emails_json, owner_sub, owner_name, owner_email, is_active, is_revoked,
-               require_key, access_keys_json, expires_at, visit_count, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, '[]', ?, 0, ?)`
+               require_key, access_keys_json, recording_enabled, expires_at, visit_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, '[]', ?, ?, 0, ?)`
           )
           .bind(
             id,
@@ -965,6 +1181,7 @@ export default {
             user.name,
             user.email,
             requireKey ? 1 : 0,
+            recordingEnabled ? 1 : 0,
             expiresAt,
             createdAt
           )
@@ -1076,6 +1293,14 @@ export default {
       await Promise.all([
         purgeLinkDescriptorCache(env, found.service, oldSlug),
         purgeLinkDescriptorCache(env, found.service, newSlug),
+        found.service === 'cast'
+          ? syncCastCompanionTables(env, {
+              oldSlug,
+              nextSlug: newSlug,
+              nextVisibility: found.row.visibility,
+              nextIsActive: found.row.is_active === 1,
+            })
+          : Promise.resolve(),
         syncMasterUserAndAudit(env, user, found.service, 'link.rotate_tombstone', linkId, {
           revokedSlug: oldSlug,
           newSlug,
@@ -1136,6 +1361,13 @@ export default {
 
       await Promise.all([
         purgeLinkDescriptorCache(env, found.service, found.row.slug),
+        found.service === 'cast'
+          ? syncCastCompanionTables(env, {
+              oldSlug: found.row.slug,
+              nextVisibility: found.row.visibility,
+              nextIsActive: true,
+            })
+          : Promise.resolve(),
         syncMasterUserAndAudit(env, user, found.service, 'link.reclaim_tombstone', linkId, {
           reclaimedSlug: found.row.slug,
         }),
@@ -1261,6 +1493,9 @@ export default {
           .run();
         await Promise.all([
           purgeLinkDescriptorCache(env, found.service, found.row.slug),
+          found.service === 'cast'
+            ? syncCastCompanionTables(env, { oldSlug: found.row.slug, isRevoked: true })
+            : Promise.resolve(),
           syncMasterUserAndAudit(env, user, found.service, 'link.revoke_tombstone', linkId, {
             slug: found.row.slug,
           }),
@@ -1279,6 +1514,7 @@ export default {
         waitingRoomEnabled?: boolean;
         allowedEmails?: string | string[];
         requireKey?: boolean;
+        recordingEnabled?: boolean;
         isActive?: boolean;
         expiresAt?: string | null;
       };
@@ -1391,6 +1627,15 @@ export default {
         nextAllowedEmails
       );
 
+      const nextRecordingEnabled =
+        found.service === 'room'
+          ? typeof body.recordingEnabled === 'boolean'
+            ? body.recordingEnabled
+              ? 1
+              : 0
+            : Number(found.row.recording_enabled || 0)
+          : 0;
+
       if (found.service === 'talk') {
         await found.db
           .prepare(
@@ -1418,7 +1663,7 @@ export default {
             `UPDATE room_links
              SET slug = ?, title = ?, description = ?, visibility = ?, access_mode = ?,
                  pin_hash = ?, waiting_room_enabled = ?, allowed_emails_json = ?,
-                 require_key = ?, is_active = ?, expires_at = ?
+                 require_key = ?, recording_enabled = ?, is_active = ?, expires_at = ?
              WHERE id = ?`
           )
           .bind(
@@ -1431,6 +1676,7 @@ export default {
             nextWaiting ? 1 : 0,
             JSON.stringify(nextAllowedEmails),
             nextRequireKey,
+            nextRecordingEnabled,
             nextIsActive,
             nextExpiresAt,
             linkId
@@ -1490,12 +1736,23 @@ export default {
       await Promise.all([
         purgeLinkDescriptorCache(env, found.service, oldSlug),
         nextSlug !== oldSlug ? purgeLinkDescriptorCache(env, found.service, nextSlug) : Promise.resolve(),
+        found.service === 'cast'
+          ? syncCastCompanionTables(env, {
+              oldSlug,
+              nextSlug,
+              nextTitle,
+              nextDescription,
+              nextVisibility,
+              nextIsActive: nextIsActive === 1,
+            })
+          : Promise.resolve(),
         syncMasterUserAndAudit(env, user, found.service, 'link.update', linkId, {
           previousSlug: oldSlug,
           slug: nextSlug,
           visibility: nextVisibility,
           accessMode: nextAccessMode,
           isActive: nextIsActive === 1,
+          recordingEnabled: nextRecordingEnabled === 1,
         }),
       ]);
 
@@ -1852,26 +2109,183 @@ export default {
         }
       }
 
+      const mediaGrant = service === 'cast' ? issueCastAccessGrant(env, slug) : undefined;
       return Response.json({
         decision: { status: 'allowed', allowed: true, reason: 'Akses disetujui.' },
         descriptor,
         isHost,
+        mediaGrant,
       });
     }
 
-    // 9. VZ Cast — Public Episodes Directory & Authenticated Episode Publishing (DB_CAST)
+    // 9. VZ Cast — Authenticated Real Audio Upload to Cloudflare R2 (`POST /api/cast/media/upload`)
+    if (url.pathname === '/api/cast/media/upload' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Wajib masuk dengan akun vz.gay (Auth0 SSO) untuk mengunggah berkas audio.' },
+          { status: 401 }
+        );
+      }
+      if (!env.RTC_MEDIA) {
+        return Response.json({ error: 'Penyimpanan media R2 belum terhubung.' }, { status: 503 });
+      }
+
+      const contentTypeHeader = request.headers.get('content-type') || '';
+      let audioBytes: ArrayBuffer | null = null;
+      let rawMime = '';
+      let rawSlug = '';
+
+      if (contentTypeHeader.includes('multipart/form-data')) {
+        const formData = await request.formData();
+        const fileEntry = formData.get('file');
+        const slugEntry = formData.get('slug');
+        if (typeof slugEntry === 'string') rawSlug = slugEntry;
+        if (fileEntry && typeof fileEntry !== 'string') {
+          rawMime = fileEntry.type || 'audio/mpeg';
+          audioBytes = await fileEntry.arrayBuffer();
+        }
+      } else {
+        rawMime = contentTypeHeader || 'audio/webm';
+        rawSlug = url.searchParams.get('slug') || '';
+        audioBytes = await request.arrayBuffer();
+      }
+
+      if (!audioBytes) {
+        return Response.json({ error: 'Berkas audio tidak ditemukan pada permintaan.' }, { status: 400 });
+      }
+
+      const validation = validateMediaUploadMeta('cast_audio', rawMime, audioBytes.byteLength);
+      if (!validation.valid) {
+        return Response.json({ error: validation.reason || 'Berkas audio tidak valid.' }, { status: 400 });
+      }
+
+      const safeSlug = rawSlug.trim() ? normalizeWorkerSlug(rawSlug) : generateCaseSensitiveWorkerSlug(8);
+      const uniqueSuffix = randomBytes(4).toString('hex');
+      const r2ObjectKey = `cast/episodes/${safeSlug}-${uniqueSuffix}.${validation.extension}`;
+
+      await env.RTC_MEDIA.put(r2ObjectKey, audioBytes, {
+        httpMetadata: {
+          contentType: validation.normalizedMime,
+        },
+      });
+
+      return Response.json(
+        {
+          r2ObjectKey,
+          slug: safeSlug,
+          mimeType: validation.normalizedMime,
+          format: validation.castFormat,
+          fileSizeBytes: audioBytes.byteLength,
+          fileSizeMb: Number((audioBytes.byteLength / (1024 * 1024)).toFixed(2)),
+        },
+        { status: 201 }
+      );
+    }
+
+    // 9b. VZ Cast — Authenticated/Gate-Protected Audio Streaming with HTTP Range Support (`GET /api/cast/media/:slug`)
+    const castMediaMatch = url.pathname.match(/^\/api\/cast\/media\/([a-zA-Z0-9_-]{2,80})$/);
+    if (castMediaMatch && request.method === 'GET') {
+      if (!env.DB_CAST || !env.RTC_MEDIA) {
+        return new Response('Media tidak tersedia', { status: 404 });
+      }
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+      const rawKey = castMediaMatch[1];
+      const normalized = normalizeWorkerSlug(rawKey);
+      const epRow = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_episodes WHERE slug = ? OR episode_id = ? LIMIT 1`
+      )
+        .bind(normalized, rawKey)
+        .first<WorkerCastEpisodeRow>();
+      if (!epRow || !epRow.r2_object_key) {
+        return new Response('Audio episode tidak ditemukan', { status: 404 });
+      }
+
+      const companionRow = await env.DB_CAST.prepare(`SELECT * FROM cast_links WHERE slug = ? LIMIT 1`)
+        .bind(epRow.slug)
+        .first<WorkerLinkDbRow>();
+      const verifiedUser = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const rawGrant = request.headers.get('X-VZ-Grant') || url.searchParams.get('grant');
+      const hasValidGateGrant = verifyCastAccessGrant(env, epRow.slug, rawGrant);
+
+      const accessDecision = evaluateDirectCastAccess(
+        { visibility: epRow.visibility, ownerSub: epRow.owner_sub },
+        companionRow
+          ? {
+              visibility: companionRow.visibility,
+              isActive: companionRow.is_active === 1,
+              isRevoked: companionRow.is_revoked === 1,
+              expiresAt: companionRow.expires_at,
+              ownerSub: companionRow.owner_sub,
+              ownerEmail: companionRow.owner_email,
+              hasPin: Boolean(companionRow.pin_hash),
+              requireKey: companionRow.require_key === 1,
+              allowedEmails: parseAllowedEmailsJson(companionRow.allowed_emails_json),
+              accessMode: companionRow.access_mode,
+            }
+          : null,
+        verifiedUser,
+        { hasValidGateGrant }
+      );
+
+      if (!accessDecision.allowed) {
+        return Response.json(
+          { error: accessDecision.reason || 'Akses audio ditolak.' },
+          { status: accessDecision.httpStatus }
+        );
+      }
+
+      const rangeReq = parseHttpRangeHeader(request.headers.get('Range'));
+      const r2Obj = await env.RTC_MEDIA.get(
+        epRow.r2_object_key,
+        rangeReq ? { range: rangeReq } : undefined
+      );
+      if (!r2Obj) {
+        return new Response('Berkas audio tidak ditemukan di penyimpanan R2.', { status: 404 });
+      }
+
+      const isPublicAudio =
+        epRow.visibility === 'public' &&
+        (!companionRow || (companionRow.visibility === 'public' && companionRow.is_active === 1 && companionRow.is_revoked !== 1));
+      const headers = new Headers();
+      headers.set('Content-Type', r2Obj.httpMetadata?.contentType || 'audio/webm');
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set(
+        'Cache-Control',
+        isPublicAudio ? 'public, max-age=3600' : 'private, no-store, max-age=0'
+      );
+
+      if (rangeReq && r2Obj.range) {
+        const start = r2Obj.range.offset;
+        const length = r2Obj.range.length;
+        const end = start + length - 1;
+        headers.set('Content-Range', `bytes ${start}-${end}/${r2Obj.size}`);
+        headers.set('Content-Length', String(length));
+        return new Response(r2Obj.body, { status: 206, headers });
+      }
+
+      headers.set('Content-Length', String(r2Obj.size));
+      return new Response(r2Obj.body, { status: 200, headers });
+    }
+
+    // 9c. VZ Cast — Public Episodes Directory (Synchronized with cast_links!) & Authenticated Episode Publishing (DB_CAST)
     if (url.pathname === '/api/cast/episodes' && request.method === 'GET') {
       if (!env.DB_CAST) return Response.json({ episodes: [] });
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
       const r2Base = resolveR2BaseUrl(env);
       const { results } = await env.DB_CAST.prepare(
-        `SELECT * FROM cast_episodes
-         WHERE visibility = 'public'
-         ORDER BY published_at DESC
+        `SELECT e.*
+         FROM cast_episodes e
+         LEFT JOIN cast_links l ON l.slug = e.slug
+         WHERE e.visibility = 'public'
+           AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
+         ORDER BY e.published_at DESC
          LIMIT 100`
       ).all<WorkerCastEpisodeRow>();
-      return Response.json({
-        episodes: results.map((row, idx) => mapDbRowToCastEpisode(row, r2Base, idx)),
-      });
+      return Response.json(
+        { episodes: results.map((row, idx) => mapDbRowToCastEpisode(row, r2Base, idx)) },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     if (url.pathname === '/api/cast/episodes' && request.method === 'POST') {
@@ -1896,6 +2310,8 @@ export default {
         durationSec?: number;
         format?: string;
         fileSizeMb?: number;
+        fileSizeBytes?: number;
+        r2ObjectKey?: string;
         visibility?: LinkVisibility;
       };
 
@@ -1908,11 +2324,26 @@ export default {
       let slug = '';
       if (customSlug) {
         slug = normalizeWorkerSlug(customSlug);
+        if (slug.length < 3) {
+          return Response.json({ error: 'Slug episode minimal 3 karakter huruf/angka.' }, { status: 400 });
+        }
         const existingEp = await env.DB_CAST.prepare(`SELECT episode_id FROM cast_episodes WHERE slug = ? LIMIT 1`)
           .bind(slug)
           .first();
         if (existingEp) {
           return Response.json({ error: `Slug "${slug}" sudah dipakai oleh episode lain.` }, { status: 409 });
+        }
+        const existingLink = await env.DB_CAST.prepare(
+          `SELECT id, owner_sub, owner_email, is_revoked FROM cast_links WHERE slug = ? LIMIT 1`
+        )
+          .bind(slug)
+          .first<{ id: string; owner_sub: string; owner_email: string; is_revoked?: number }>();
+        if (
+          existingLink &&
+          existingLink.owner_sub !== user.sub &&
+          existingLink.owner_email.toLowerCase() !== user.email
+        ) {
+          return Response.json({ error: NEUTRAL_SLUG_CONFLICT_MESSAGE }, { status: 409 });
         }
       } else {
         slug = await generateUniqueCaseSensitiveSlug(env.DB_CAST, 'cast_episodes', 'episode_id');
@@ -1928,7 +2359,7 @@ export default {
       const showName =
         typeof body.showName === 'string' && body.showName.trim()
           ? body.showName.trim().slice(0, 100)
-          : 'Studio VZ Cast';
+          : user.name;
       const description =
         typeof body.description === 'string' && body.description.trim()
           ? body.description.trim().slice(0, 500)
@@ -1936,13 +2367,29 @@ export default {
       const category =
         typeof body.category === 'string' && body.category.trim()
           ? body.category.trim().slice(0, 60)
-          : 'Produk & Desain';
+          : 'Umum';
       const durationSec = Number.isFinite(Number(body.durationSec))
-        ? Math.max(60, Math.round(Number(body.durationSec)))
-        : 1200;
-      const fileSizeMb = Number.isFinite(Number(body.fileSizeMb)) ? Math.max(1, Number(body.fileSizeMb)) : 14.5;
-      const fileSizeBytes = Math.round(fileSizeMb * 1024 * 1024);
-      const r2ObjectKey = `cast/episodes/${slug}.${format.toLowerCase()}`;
+        ? Math.max(1, Math.round(Number(body.durationSec)))
+        : 0;
+      const fileSizeBytes =
+        Number.isFinite(Number(body.fileSizeBytes)) && Number(body.fileSizeBytes) > 0
+          ? Math.round(Number(body.fileSizeBytes))
+          : Number.isFinite(Number(body.fileSizeMb)) && Number(body.fileSizeMb) > 0
+            ? Math.round(Number(body.fileSizeMb) * 1024 * 1024)
+            : 0;
+      const r2ObjectKey =
+        typeof body.r2ObjectKey === 'string' &&
+        body.r2ObjectKey.startsWith('cast/episodes/') &&
+        !body.r2ObjectKey.includes('..')
+          ? body.r2ObjectKey
+          : '';
+      if (!r2ObjectKey || fileSizeBytes <= 0) {
+        return Response.json(
+          { error: 'Silakan unggah berkas audio terlebih dahulu sebelum menerbitkan episode.' },
+          { status: 400 }
+        );
+      }
+
       const episodeId = createId('ep');
       const publishedAt = new Date().toISOString();
 
@@ -1951,7 +2398,7 @@ export default {
           (episode_id, slug, show_name, title, host_name, owner_sub, description, category,
            visibility, r2_object_key, cover_object_key, audio_format, file_size_bytes,
            duration_sec, play_count, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)`
       )
         .bind(
           episodeId,
@@ -1971,32 +2418,53 @@ export default {
         )
         .run();
 
-      // Register companion entry in cast_links so owner can manage visibility/access/keys from Dashboard
-      await env.DB_CAST.prepare(
-        `INSERT OR IGNORE INTO cast_links
-          (id, slug, title, description, visibility, access_mode, pin_hash, allowed_emails_json,
-           owner_sub, owner_name, owner_email, is_active, is_revoked, require_key, access_keys_json,
-           expires_at, visit_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 1, 0, 0, '[]', NULL, 0, ?)`
+      // Upsert companion entry in cast_links so owner can manage visibility/access/keys from Dashboard
+      const existingOwnedLink = await env.DB_CAST.prepare(
+        `SELECT id FROM cast_links WHERE slug = ? AND (owner_sub = ? OR lower(owner_email) = ?) LIMIT 1`
       )
-        .bind(
-          `lnk-${episodeId}`,
-          slug,
-          title,
-          description.slice(0, 280),
-          visibility,
-          visibility === 'private' ? 'sso_only' : 'open',
-          user.sub,
-          user.name,
-          user.email,
-          publishedAt
+        .bind(slug, user.sub, user.email)
+        .first<{ id: string }>();
+
+      if (existingOwnedLink) {
+        await env.DB_CAST.prepare(
+          `UPDATE cast_links
+           SET title = ?, description = ?, visibility = ?, is_active = 1, is_revoked = 0
+           WHERE id = ?`
         )
-        .run();
+          .bind(title, description.slice(0, 280), visibility, existingOwnedLink.id)
+          .run();
+      } else {
+        await env.DB_CAST.prepare(
+          `INSERT OR IGNORE INTO cast_links
+            (id, slug, title, description, visibility, access_mode, pin_hash, allowed_emails_json,
+             owner_sub, owner_name, owner_email, is_active, is_revoked, require_key, access_keys_json,
+             expires_at, visit_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 1, 0, 0, '[]', NULL, 0, ?)`
+        )
+          .bind(
+            `lnk-${episodeId}`,
+            slug,
+            title,
+            description.slice(0, 280),
+            visibility,
+            visibility === 'private' ? 'sso_only' : 'open',
+            user.sub,
+            user.name,
+            user.email,
+            publishedAt
+          )
+          .run();
+      }
 
       await Promise.all([
-        visibility === 'public' ? purgeCastRssCache(env) : Promise.resolve(),
+        purgeCastRssCache(env),
         purgeLinkDescriptorCache(env, 'cast', slug),
-        syncMasterUserAndAudit(env, user, 'cast', 'episode.publish', episodeId, { slug, visibility, format }),
+        syncMasterUserAndAudit(env, user, 'cast', 'episode.publish', episodeId, {
+          slug,
+          visibility,
+          format,
+          fileSizeBytes,
+        }),
       ]);
 
       const inserted = await env.DB_CAST.prepare(`SELECT * FROM cast_episodes WHERE episode_id = ? LIMIT 1`)
@@ -2008,32 +2476,60 @@ export default {
       );
     }
 
-    // 10. VZ Cast — Increment Episode Play Count
+    // 10. VZ Cast — Increment Episode Play Count (Enforces Access Control on Private Episodes)
     const epPlayMatch = url.pathname.match(/^\/api\/cast\/episodes\/([a-zA-Z0-9_-]{2,80})\/play$/);
     if (epPlayMatch && request.method === 'POST') {
       const epId = epPlayMatch[1];
       if (!env.DB_CAST) return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
 
-      await env.DB_CAST.prepare(
-        `UPDATE cast_episodes SET play_count = play_count + 1 WHERE episode_id = ? OR slug = ?`
+      const epRow = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_episodes WHERE episode_id = ? OR slug = ? LIMIT 1`
       )
-        .bind(epId, epId)
+        .bind(epId, normalizeWorkerSlug(epId))
+        .first<WorkerCastEpisodeRow>();
+      if (!epRow) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
+
+      const companionRow = await env.DB_CAST.prepare(`SELECT * FROM cast_links WHERE slug = ? LIMIT 1`)
+        .bind(epRow.slug)
+        .first<WorkerLinkDbRow>();
+      const verifiedUser = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const rawGrant = request.headers.get('X-VZ-Grant') || url.searchParams.get('grant');
+      const decision = evaluateDirectCastAccess(
+        { visibility: epRow.visibility, ownerSub: epRow.owner_sub },
+        companionRow
+          ? {
+              visibility: companionRow.visibility,
+              isActive: companionRow.is_active === 1,
+              isRevoked: companionRow.is_revoked === 1,
+              expiresAt: companionRow.expires_at,
+              ownerSub: companionRow.owner_sub,
+              ownerEmail: companionRow.owner_email,
+              hasPin: Boolean(companionRow.pin_hash),
+              requireKey: companionRow.require_key === 1,
+              allowedEmails: parseAllowedEmailsJson(companionRow.allowed_emails_json),
+              accessMode: companionRow.access_mode,
+            }
+          : null,
+        verifiedUser,
+        { hasValidGateGrant: verifyCastAccessGrant(env, epRow.slug, rawGrant) }
+      );
+      if (!decision.allowed) {
+        return Response.json({ error: decision.reason || 'Akses ditolak.' }, { status: decision.httpStatus });
+      }
+
+      await env.DB_CAST.prepare(`UPDATE cast_episodes SET play_count = play_count + 1 WHERE episode_id = ?`)
+        .bind(epRow.episode_id)
         .run();
 
-      const row = await env.DB_CAST.prepare(
-        `SELECT episode_id, play_count FROM cast_episodes WHERE episode_id = ? OR slug = ? LIMIT 1`
-      )
-        .bind(epId, epId)
-        .first<{ episode_id: string; play_count: number }>();
-
-      if (!row) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
-      return Response.json({ id: row.episode_id, plays: row.play_count });
+      return Response.json({ id: epRow.episode_id, plays: Number(epRow.play_count || 0) + 1 });
     }
 
-    // 11. VZ Cast — Direct Episode Lookup by Slug or ID (Supports Unlisted Direct Links)
+    // 11. VZ Cast — Direct Episode Lookup by Slug or ID (Auth0 + AccessGate Enforced for Private/Revoked/Disabled)
     const epSlugMatch = url.pathname.match(/^\/api\/cast\/episodes\/([a-zA-Z0-9_-]{2,80})$/);
     if (epSlugMatch && request.method === 'GET') {
       if (!env.DB_CAST) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
       const rawKey = epSlugMatch[1];
       const normalized = normalizeWorkerSlug(rawKey);
       const row = await env.DB_CAST.prepare(
@@ -2042,19 +2538,164 @@ export default {
         .bind(normalized, rawKey)
         .first<WorkerCastEpisodeRow>();
       if (!row) return Response.json({ error: 'Episode tidak ditemukan.' }, { status: 404 });
-      return Response.json({ episode: mapDbRowToCastEpisode(row, resolveR2BaseUrl(env), 0) });
+
+      const companionRow = await env.DB_CAST.prepare(`SELECT * FROM cast_links WHERE slug = ? LIMIT 1`)
+        .bind(row.slug)
+        .first<WorkerLinkDbRow>();
+      const verifiedUser = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const rawGrant = request.headers.get('X-VZ-Grant') || url.searchParams.get('grant');
+      const hasValidGateGrant = verifyCastAccessGrant(env, row.slug, rawGrant);
+
+      const decision = evaluateDirectCastAccess(
+        { visibility: row.visibility, ownerSub: row.owner_sub },
+        companionRow
+          ? {
+              visibility: companionRow.visibility,
+              isActive: companionRow.is_active === 1,
+              isRevoked: companionRow.is_revoked === 1,
+              expiresAt: companionRow.expires_at,
+              ownerSub: companionRow.owner_sub,
+              ownerEmail: companionRow.owner_email,
+              hasPin: Boolean(companionRow.pin_hash),
+              requireKey: companionRow.require_key === 1,
+              allowedEmails: parseAllowedEmailsJson(companionRow.allowed_emails_json),
+              accessMode: companionRow.access_mode,
+            }
+          : null,
+        verifiedUser,
+        { hasValidGateGrant }
+      );
+
+      if (!decision.allowed) {
+        return Response.json(
+          {
+            requiresGate: decision.status === 'requires_gate',
+            status: decision.status,
+            error: decision.reason || 'Episode tidak dapat diakses.',
+            descriptor:
+              decision.status !== 'not_found' && companionRow
+                ? mapDbRowToSafeDescriptor('cast', companionRow)
+                : undefined,
+          },
+          { status: decision.httpStatus, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+
+      const episode = mapDbRowToCastEpisode(row, resolveR2BaseUrl(env), 0);
+      if (companionRow) {
+        episode.visibility = companionRow.visibility;
+        episode.accessMode = companionRow.access_mode;
+        episode.hasPin = Boolean(companionRow.pin_hash);
+      }
+      const mediaGrant =
+        episode.visibility === 'private' || companionRow?.require_key === 1 || companionRow?.pin_hash
+          ? rawGrant && hasValidGateGrant
+            ? rawGrant
+            : issueCastAccessGrant(env, row.slug)
+          : undefined;
+      return Response.json(
+        { episode, isOwner: decision.isOwner, mediaGrant },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
-    // 12. VZ Cast — Public Live Spaces & Authenticated Live Broadcast Start (DB_CAST)
+    // 12. VZ Cast — Public Live Spaces (Synchronized with cast_links!), Direct Lookup, Start & End
     if (url.pathname === '/api/cast/spaces' && request.method === 'GET') {
       if (!env.DB_CAST) return Response.json({ spaces: [] });
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
       const { results } = await env.DB_CAST.prepare(
-        `SELECT * FROM cast_live_spaces
-         WHERE visibility = 'public' AND status = 'live'
-         ORDER BY started_at DESC
+        `SELECT s.*
+         FROM cast_live_spaces s
+         LEFT JOIN cast_links l ON l.slug = s.slug
+         WHERE s.visibility = 'public'
+           AND s.status = 'live'
+           AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
+         ORDER BY s.started_at DESC
          LIMIT 50`
       ).all<WorkerCastSpaceRow>();
-      return Response.json({ spaces: results.map(mapDbRowToCastLiveSpace) });
+      return Response.json(
+        { spaces: results.map(mapDbRowToCastLiveSpace) },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    const spaceEndMatch = url.pathname.match(/^\/api\/cast\/spaces\/([a-zA-Z0-9_-]{2,80})\/end$/);
+    if (spaceEndMatch && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk mengakhiri siaran live.' }, { status: 401 });
+      }
+      if (!env.DB_CAST) return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+
+      const spaceKey = spaceEndMatch[1];
+      const existing = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_live_spaces WHERE space_id = ? OR slug = ? LIMIT 1`
+      )
+        .bind(spaceKey, normalizeWorkerSlug(spaceKey))
+        .first<WorkerCastSpaceRow>();
+      if (!existing) return Response.json({ error: 'Siaran live tidak ditemukan.' }, { status: 404 });
+      if (existing.owner_sub !== user.sub) {
+        return Response.json({ error: 'Hanya Host penyelenggara yang dapat mengakhiri siaran ini.' }, { status: 403 });
+      }
+
+      await env.DB_CAST.prepare(`UPDATE cast_live_spaces SET status = 'ended' WHERE space_id = ?`)
+        .bind(existing.space_id)
+        .run();
+      await syncMasterUserAndAudit(env, user, 'cast', 'space.end', existing.space_id, { slug: existing.slug });
+      return Response.json({ ended: true, spaceId: existing.space_id, slug: existing.slug });
+    }
+
+    const spaceSlugMatch = url.pathname.match(/^\/api\/cast\/spaces\/([a-zA-Z0-9_-]{2,80})$/);
+    if (spaceSlugMatch && request.method === 'GET') {
+      if (!env.DB_CAST) return Response.json({ error: 'Siaran tidak ditemukan.' }, { status: 404 });
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+      const rawKey = spaceSlugMatch[1];
+      const normalized = normalizeWorkerSlug(rawKey);
+      const row = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_live_spaces WHERE (slug = ? OR space_id = ?) AND status = 'live' LIMIT 1`
+      )
+        .bind(normalized, rawKey)
+        .first<WorkerCastSpaceRow>();
+      if (!row) return Response.json({ error: 'Siaran live tidak ditemukan.' }, { status: 404 });
+
+      const companionRow = await env.DB_CAST.prepare(`SELECT * FROM cast_links WHERE slug = ? LIMIT 1`)
+        .bind(row.slug)
+        .first<WorkerLinkDbRow>();
+      const verifiedUser = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const rawGrant = request.headers.get('X-VZ-Grant') || url.searchParams.get('grant');
+      const decision = evaluateDirectCastAccess(
+        { visibility: row.visibility, ownerSub: row.owner_sub },
+        companionRow
+          ? {
+              visibility: companionRow.visibility,
+              isActive: companionRow.is_active === 1,
+              isRevoked: companionRow.is_revoked === 1,
+              expiresAt: companionRow.expires_at,
+              ownerSub: companionRow.owner_sub,
+              ownerEmail: companionRow.owner_email,
+              hasPin: Boolean(companionRow.pin_hash),
+              requireKey: companionRow.require_key === 1,
+              allowedEmails: parseAllowedEmailsJson(companionRow.allowed_emails_json),
+              accessMode: companionRow.access_mode,
+            }
+          : null,
+        verifiedUser,
+        { hasValidGateGrant: verifyCastAccessGrant(env, row.slug, rawGrant) }
+      );
+      if (!decision.allowed) {
+        return Response.json(
+          {
+            requiresGate: decision.status === 'requires_gate',
+            status: decision.status,
+            error: decision.reason || 'Siaran tidak dapat diakses.',
+          },
+          { status: decision.httpStatus, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+      return Response.json(
+        { space: mapDbRowToCastLiveSpace(row), isOwner: decision.isOwner },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     if (url.pathname === '/api/cast/spaces' && request.method === 'POST') {
@@ -2068,6 +2709,7 @@ export default {
       if (!env.DB_CAST) {
         return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
       }
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
 
       const body = (await request.json().catch(() => ({}))) as {
         title?: string;
@@ -2096,12 +2738,12 @@ export default {
       if (customSlug) {
         slug = normalizeWorkerSlug(customSlug);
         const existingSpace = await env.DB_CAST.prepare(
-          `SELECT space_id FROM cast_live_spaces WHERE slug = ? LIMIT 1`
+          `SELECT space_id FROM cast_live_spaces WHERE slug = ? AND status = 'live' LIMIT 1`
         )
           .bind(slug)
           .first();
         if (existingSpace) {
-          return Response.json({ error: `Slug "${slug}" sudah dipakai oleh siaran live lain.` }, { status: 409 });
+          return Response.json({ error: `Slug "${slug}" sedang dipakai oleh siaran live aktif.` }, { status: 409 });
         }
       } else {
         slug = await generateUniqueCaseSensitiveSlug(env.DB_CAST, 'cast_live_spaces', 'space_id');
@@ -2130,11 +2772,35 @@ export default {
         )
         .run();
 
-      await syncMasterUserAndAudit(env, user, 'cast', 'space.create', spaceId, {
-        slug,
-        visibility,
-        isRecording,
-      });
+      await env.DB_CAST.prepare(
+        `INSERT OR IGNORE INTO cast_links
+          (id, slug, title, description, visibility, access_mode, pin_hash, allowed_emails_json,
+           owner_sub, owner_name, owner_email, is_active, is_revoked, require_key, access_keys_json,
+           expires_at, visit_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?, ?, 1, 0, 0, '[]', NULL, 0, ?)`
+      )
+        .bind(
+          `lnk-${spaceId}`,
+          slug,
+          title,
+          topic.slice(0, 280),
+          visibility,
+          visibility === 'private' ? 'sso_only' : 'open',
+          user.sub,
+          user.name,
+          user.email,
+          startedAt
+        )
+        .run();
+
+      await Promise.all([
+        purgeLinkDescriptorCache(env, 'cast', slug),
+        syncMasterUserAndAudit(env, user, 'cast', 'space.create', spaceId, {
+          slug,
+          visibility,
+          isRecording,
+        }),
+      ]);
 
       const inserted = await env.DB_CAST.prepare(`SELECT * FROM cast_live_spaces WHERE space_id = ? LIMIT 1`)
         .bind(spaceId)
@@ -2145,7 +2811,210 @@ export default {
       );
     }
 
-    // 13. VZ Cast Public RSS 2.0 Feed (RTC_CACHE_KV Edge Cache -> DB_CAST Fallback -> R2 Custom Domain CDN)
+    // 12b. VZ Room — Temporary 7-Day Recordings in R2 (`GET/POST /api/room/recordings`, Download & Delete)
+    if (url.pathname === '/api/room/recordings' && request.method === 'GET') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk melihat rekaman rapat Anda.' }, { status: 401 });
+      }
+      if (!env.DB_ROOM) return Response.json({ recordings: [] });
+      await purgeExpiredRoomRecordings(env, user.sub);
+      const { results } = await env.DB_ROOM.prepare(
+        `SELECT * FROM room_recordings
+         WHERE owner_sub = ?
+         ORDER BY created_at DESC
+         LIMIT 50`
+      )
+        .bind(user.sub)
+        .all<WorkerRoomRecordingRow>();
+      const nowMs = Date.now();
+      const active = results
+        .filter((row) => !isRecordingExpired(row.expires_at, nowMs))
+        .map((row) => mapDbRowToRoomRecording(row, nowMs));
+      return Response.json({ recordings: active }, { headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    if (url.pathname === '/api/room/recordings' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk menyimpan rekaman rapat.' }, { status: 401 });
+      }
+      if (!env.DB_ROOM || !env.RTC_MEDIA) {
+        return Response.json({ error: 'Layanan penyimpanan rekaman belum terhubung.' }, { status: 503 });
+      }
+      await ensureRoomRecordingsColumns(env.DB_ROOM);
+
+      const contentTypeHeader = request.headers.get('content-type') || '';
+      let mediaBytes: ArrayBuffer | null = null;
+      let rawMime = 'video/webm';
+      let roomSlug = '';
+      let title = '';
+      let durationSec = 0;
+
+      if (contentTypeHeader.includes('multipart/form-data')) {
+        const formData = await request.formData();
+        const fileEntry = formData.get('file');
+        roomSlug = normalizeWorkerSlug(String(formData.get('roomSlug') || ''));
+        title = String(formData.get('title') || '').trim().slice(0, 140);
+        durationSec = Math.max(0, Math.round(Number(formData.get('durationSec') || 0)));
+        if (fileEntry && typeof fileEntry !== 'string') {
+          rawMime = fileEntry.type || 'video/webm';
+          mediaBytes = await fileEntry.arrayBuffer();
+        }
+      } else {
+        rawMime = contentTypeHeader || 'video/webm';
+        roomSlug = normalizeWorkerSlug(url.searchParams.get('roomSlug') || '');
+        title = (url.searchParams.get('title') || '').trim().slice(0, 140);
+        durationSec = Math.max(0, Math.round(Number(url.searchParams.get('durationSec') || 0)));
+        mediaBytes = await request.arrayBuffer();
+      }
+
+      if (!mediaBytes) {
+        return Response.json({ error: 'Berkas rekaman tidak ditemukan.' }, { status: 400 });
+      }
+      const validation = validateMediaUploadMeta('room_recording', rawMime, mediaBytes.byteLength);
+      if (!validation.valid) {
+        return Response.json({ error: validation.reason || 'Format rekaman tidak valid.' }, { status: 400 });
+      }
+
+      const recordingId = createId('rec');
+      const ownerHash = (await sha256Hex(user.sub)).slice(0, 16);
+      const safeSlug = roomSlug || 'rapat';
+      const r2ObjectKey = `room/recordings/${ownerHash}/${recordingId}.${validation.extension}`;
+      const createdAt = new Date().toISOString();
+      const expiresAt = computeRoomRecordingExpiry(createdAt);
+      const finalTitle = title || `Rekaman Rapat ${safeSlug}`;
+
+      await env.RTC_MEDIA.put(r2ObjectKey, mediaBytes, {
+        httpMetadata: {
+          contentType: validation.normalizedMime,
+          contentDisposition: `attachment; filename="${safeSlug}-${recordingId}.${validation.extension}"`,
+        },
+      });
+
+      await env.DB_ROOM.prepare(
+        `INSERT INTO room_recordings
+          (recording_id, room_slug, session_id, owner_sub, title, visibility,
+           r2_object_key, mime_type, file_size_bytes, duration_sec, created_at, expires_at)
+         VALUES (?, ?, NULL, ?, ?, 'private', ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          recordingId,
+          safeSlug,
+          user.sub,
+          finalTitle,
+          r2ObjectKey,
+          validation.normalizedMime,
+          mediaBytes.byteLength,
+          durationSec,
+          createdAt,
+          expiresAt
+        )
+        .run();
+
+      await syncMasterUserAndAudit(env, user, 'room', 'recording.create', recordingId, {
+        roomSlug: safeSlug,
+        fileSizeBytes: mediaBytes.byteLength,
+        expiresAt,
+      });
+
+      return Response.json(
+        {
+          recording: mapDbRowToRoomRecording({
+            recording_id: recordingId,
+            room_slug: safeSlug,
+            owner_sub: user.sub,
+            title: finalTitle,
+            visibility: 'private',
+            r2_object_key: r2ObjectKey,
+            mime_type: validation.normalizedMime,
+            file_size_bytes: mediaBytes.byteLength,
+            duration_sec: durationSec,
+            created_at: createdAt,
+            expires_at: expiresAt,
+          }),
+        },
+        { status: 201 }
+      );
+    }
+
+    const roomRecDownloadMatch = url.pathname.match(/^\/api\/room\/recordings\/([a-zA-Z0-9_-]{3,80})\/download$/);
+    if (roomRecDownloadMatch && request.method === 'GET') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk mengunduh rekaman rapat.' }, { status: 401 });
+      }
+      if (!env.DB_ROOM || !env.RTC_MEDIA) {
+        return Response.json({ error: 'Penyimpanan rekaman tidak tersedia.' }, { status: 503 });
+      }
+      await ensureRoomRecordingsColumns(env.DB_ROOM);
+      const recId = roomRecDownloadMatch[1];
+      const row = await env.DB_ROOM.prepare(`SELECT * FROM room_recordings WHERE recording_id = ? LIMIT 1`)
+        .bind(recId)
+        .first<WorkerRoomRecordingRow>();
+      if (!row) return Response.json({ error: 'Rekaman rapat tidak ditemukan.' }, { status: 404 });
+      if (row.owner_sub !== user.sub) {
+        return Response.json({ error: 'Anda tidak memiliki izin mengunduh rekaman ini.' }, { status: 403 });
+      }
+
+      const expIso = row.expires_at || computeRoomRecordingExpiry(row.created_at);
+      if (isRecordingExpired(expIso)) {
+        try {
+          await env.RTC_MEDIA.delete(row.r2_object_key);
+        } catch {
+          // ignore
+        }
+        await env.DB_ROOM.prepare(`DELETE FROM room_recordings WHERE recording_id = ?`).bind(recId).run();
+        return Response.json(
+          { error: 'Masa simpan sementara 7 hari telah berakhir dan rekaman otomatis dihapus.' },
+          { status: 410 }
+        );
+      }
+
+      const obj = await env.RTC_MEDIA.get(row.r2_object_key);
+      if (!obj) return Response.json({ error: 'Berkas rekaman tidak ditemukan di penyimpanan R2.' }, { status: 404 });
+
+      const ext = (row.mime_type || '').includes('mp4') ? 'mp4' : 'webm';
+      const safeFileName = `${normalizeWorkerSlug(row.room_slug) || 'rapat'}-${recId}.${ext}`;
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': row.mime_type || obj.httpMetadata?.contentType || 'video/webm',
+          'Content-Disposition': `attachment; filename="${safeFileName}"`,
+          'Content-Length': String(obj.size),
+          'Cache-Control': 'private, no-store, max-age=0',
+        },
+      });
+    }
+
+    const roomRecDeleteMatch = url.pathname.match(/^\/api\/room\/recordings\/([a-zA-Z0-9_-]{3,80})$/);
+    if (roomRecDeleteMatch && request.method === 'DELETE') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk menghapus rekaman rapat.' }, { status: 401 });
+      }
+      if (!env.DB_ROOM) return Response.json({ error: 'Database belum terhubung.' }, { status: 503 });
+      const recId = roomRecDeleteMatch[1];
+      const row = await env.DB_ROOM.prepare(`SELECT * FROM room_recordings WHERE recording_id = ? LIMIT 1`)
+        .bind(recId)
+        .first<WorkerRoomRecordingRow>();
+      if (!row) return Response.json({ error: 'Rekaman tidak ditemukan.' }, { status: 404 });
+      if (row.owner_sub !== user.sub) {
+        return Response.json({ error: 'Anda tidak memiliki izin menghapus rekaman ini.' }, { status: 403 });
+      }
+      if (env.RTC_MEDIA && row.r2_object_key) {
+        try {
+          await env.RTC_MEDIA.delete(row.r2_object_key);
+        } catch {
+          // ignore
+        }
+      }
+      await env.DB_ROOM.prepare(`DELETE FROM room_recordings WHERE recording_id = ?`).bind(recId).run();
+      await syncMasterUserAndAudit(env, user, 'room', 'recording.delete', recId, { roomSlug: row.room_slug });
+      return Response.json({ deleted: true, id: recId });
+    }
+
+    // 13. VZ Cast Public RSS 2.0 Feed (RTC_CACHE_KV Edge Cache -> DB_CAST JOIN cast_links -> R2 Custom Domain CDN)
     if (url.pathname === '/api/cast/rss.xml' && request.method === 'GET' && env.DB_CAST) {
       if (env.RTC_CACHE_KV) {
         try {
@@ -2164,13 +3033,15 @@ export default {
         }
       }
 
-      const r2Base = resolveR2BaseUrl(env);
+      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
       const { results } = await env.DB_CAST.prepare(
-        `SELECT episode_id, slug, title, description, host_name, duration_sec,
-                file_size_bytes, audio_format, r2_object_key, published_at
-         FROM cast_episodes
-         WHERE visibility = 'public'
-         ORDER BY published_at DESC
+        `SELECT e.episode_id, e.slug, e.title, e.description, e.host_name, e.duration_sec,
+                e.file_size_bytes, e.audio_format, e.r2_object_key, e.published_at
+         FROM cast_episodes e
+         LEFT JOIN cast_links l ON l.slug = e.slug
+         WHERE e.visibility = 'public'
+           AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
+         ORDER BY e.published_at DESC
          LIMIT 100`
       ).all<{
         episode_id: string;
@@ -2187,7 +3058,6 @@ export default {
 
       const itemsXml = results
         .map((ep) => {
-          const objectPath = ep.r2_object_key.replace(/^\/+/, '');
           const mime =
             ep.audio_format === 'OPUS'
               ? 'audio/ogg'
@@ -2202,7 +3072,7 @@ export default {
       <description>${escapeXml(ep.description)}</description>
       <itunes:author>${escapeXml(ep.host_name)}</itunes:author>
       <itunes:duration>${ep.duration_sec}</itunes:duration>
-      <enclosure url="${escapeXml(`${r2Base}/${objectPath}`)}" length="${ep.file_size_bytes}" type="${mime}" />
+      <enclosure url="${escapeXml(`https://cast.vz.gay/api/cast/media/${encodeURIComponent(ep.slug)}`)}" length="${ep.file_size_bytes}" type="${mime}" />
     </item>`;
         })
         .join('\n');
@@ -2275,18 +3145,40 @@ ${itemsXml}
       });
     }
 
-    // 16. Cloudflare R2 Media Streaming Proxy (Unified Bucket: vz-rtc-media)
+    // 16. Cloudflare R2 Media Streaming Proxy — Strictly Blocks Private Room Recordings & Private/Revoked Cast Audio
     if (url.pathname.startsWith('/r2/')) {
       const objectKey = url.pathname.replace(/^\/r2\//, '');
       if (!objectKey || objectKey.includes('..') || objectKey.startsWith('/')) {
         return new Response('Invalid media key', { status: 400 });
+      }
+      if (objectKey.startsWith('room/recordings/')) {
+        return new Response('Rekaman rapat bersifat pribadi. Unduh melalui akun pemilik Anda.', { status: 403 });
+      }
+      if (objectKey.startsWith('cast/episodes/') && env.DB_CAST) {
+        await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+        const epCheck = await env.DB_CAST.prepare(
+          `SELECT e.visibility AS ep_vis, l.visibility AS link_vis, l.is_active, l.is_revoked
+           FROM cast_episodes e
+           LEFT JOIN cast_links l ON l.slug = e.slug
+           WHERE e.r2_object_key = ?
+           LIMIT 1`
+        )
+          .bind(objectKey)
+          .first<{ ep_vis: LinkVisibility; link_vis?: LinkVisibility | null; is_active?: number | null; is_revoked?: number | null }>();
+        const isPublic =
+          epCheck &&
+          epCheck.ep_vis === 'public' &&
+          (!epCheck.link_vis || (epCheck.link_vis === 'public' && epCheck.is_active === 1 && epCheck.is_revoked !== 1));
+        if (!isPublic) {
+          return new Response('Media bersifat pribadi. Gunakan pemutar terverifikasi di cast.vz.gay.', { status: 403 });
+        }
       }
       const obj = await env.RTC_MEDIA.get(objectKey);
       if (!obj) return new Response('Media not found', { status: 404 });
       return new Response(obj.body, {
         headers: {
           'Content-Type': obj.httpMetadata?.contentType || 'application/octet-stream',
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Cache-Control': 'public, max-age=3600',
         },
       });
     }
@@ -2296,7 +3188,7 @@ ${itemsXml}
       return Response.json({ error: 'Endpoint API tidak ditemukan.' }, { status: 404 });
     }
 
-    // 18. Serve React SPA Assets with SSR Per-Subdomain SEO Head, Vector Icons, JSON-LD & X-Robots-Tag Guard
+    // 18. Serve React SPA Assets with SSR Per-Subdomain SEO Head (Strictly Never Leaks Private/Revoked Metadata)
     const assetRes = await env.ASSETS.fetch(request);
     const contentType = assetRes.headers.get('content-type') || '';
     if (request.method === 'GET' && contentType.includes('text/html')) {
@@ -2307,17 +3199,37 @@ ${itemsXml}
 
         if (route.view === 'cast' && route.entityCode && env.DB_CAST) {
           try {
+            await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+            const cleanCode = normalizeWorkerSlug(route.entityCode);
             const epRow = await env.DB_CAST.prepare(
               `SELECT * FROM cast_episodes WHERE slug = ? OR episode_id = ? LIMIT 1`
             )
-              .bind(normalizeWorkerSlug(route.entityCode), route.entityCode)
+              .bind(cleanCode, route.entityCode)
               .first<WorkerCastEpisodeRow>();
-            if (epRow) {
+            const linkRow = await env.DB_CAST.prepare(
+              `SELECT visibility, is_active, is_revoked FROM cast_links WHERE slug = ? LIMIT 1`
+            )
+              .bind(epRow?.slug || cleanCode)
+              .first<{ visibility?: LinkVisibility; is_active?: number; is_revoked?: number }>();
+
+            const safeToExpose =
+              epRow &&
+              canExposeInPublicSsrMeta(epRow.visibility, linkRow
+                ? {
+                    visibility: linkRow.visibility,
+                    isActive: linkRow.is_active === 1,
+                    isRevoked: linkRow.is_revoked === 1,
+                  }
+                : null);
+
+            if (safeToExpose && epRow) {
               episodeForSeo = mapDbRowToCastEpisode(epRow, resolveR2BaseUrl(env), 0);
-              activeVisibility = episodeForSeo.visibility;
+              activeVisibility = 'public';
+            } else {
+              activeVisibility = linkRow?.is_revoked === 1 ? 'private' : linkRow?.visibility || epRow?.visibility || 'private';
             }
           } catch {
-            // ignore
+            activeVisibility = 'private';
           }
         } else if ((route.view === 'room' || route.view === 'talk') && route.entityCode) {
           const { db, table } = getServiceDb(env, route.view);

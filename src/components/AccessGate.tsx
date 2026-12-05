@@ -11,6 +11,7 @@ import {
   Loader2,
   Lock,
   LogIn,
+  Radio,
   ShieldCheck,
   User,
   UserCheck,
@@ -25,6 +26,7 @@ export interface AccessGrantedPayload {
   isGuest: boolean;
   isHost: boolean;
   descriptor: LinkPublicDescriptor;
+  mediaGrant?: string;
 }
 
 interface AccessGateProps {
@@ -66,10 +68,14 @@ export function AccessGate({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Real-time Waiting Room state
+  // Real-time Waiting Room & Recording Transparency State
   const [waitingState, setWaitingState] = useState<'none' | 'waiting' | 'denied'>('none');
   const [waitingName, setWaitingName] = useState('');
+  const [liveRecordingActive, setLiveRecordingActive] = useState(false);
   const waitingWsRef = useRef<WebSocket | null>(null);
+
+  const onDescriptorLoadedRef = useRef(onDescriptorLoaded);
+  onDescriptorLoadedRef.current = onDescriptorLoaded;
 
   useEffect(() => {
     const nextKey = (initialAccessKey || readUrlAccessKey()).trim();
@@ -85,6 +91,7 @@ export function AccessGate({
     setDescriptor(null);
     setErrorMsg(null);
     setWaitingState('none');
+    setLiveRecordingActive(false);
 
     fetch(`/api/links/resolve/${service}/${encodeURIComponent(slug)}`)
       .then(async (r) => {
@@ -102,7 +109,8 @@ export function AccessGate({
           setDescriptor(null);
         } else if (body?.descriptor) {
           setDescriptor(body.descriptor);
-          onDescriptorLoaded?.(body.descriptor);
+          setLiveRecordingActive(Boolean(body.descriptor.recordingEnabled));
+          onDescriptorLoadedRef.current?.(body.descriptor);
         }
         setLoadingDesc(false);
       })
@@ -115,7 +123,7 @@ export function AccessGate({
       waitingWsRef.current?.close();
       waitingWsRef.current = null;
     };
-  }, [service, slug, onDescriptorLoaded]);
+  }, [service, slug]);
 
   const enterWaitingRoomSocket = (
     name: string,
@@ -135,7 +143,7 @@ export function AccessGate({
 
     ws.onmessage = (event) => {
       try {
-        const msg = JSON.parse(event.data) as { type?: string };
+        const msg = JSON.parse(event.data) as { type?: string; isRecording?: boolean };
         if (msg.type === 'waiting-admitted') {
           ws.close();
           waitingWsRef.current = null;
@@ -150,6 +158,8 @@ export function AccessGate({
           ws.close();
           waitingWsRef.current = null;
           setWaitingState('denied');
+        } else if (msg.type === 'recording-state') {
+          setLiveRecordingActive(Boolean(msg.isRecording));
         }
       } catch {
         // ignore malformed frames
@@ -193,6 +203,7 @@ export function AccessGate({
         decision?: { status: string; allowed: boolean; reason: string };
         descriptor?: LinkPublicDescriptor;
         isHost?: boolean;
+        mediaGrant?: string;
       };
 
       if (res.status === 404 || data.notFound || data.decision?.status === 'not_found') {
@@ -211,6 +222,7 @@ export function AccessGate({
           isGuest: !isAuthenticated,
           isHost,
           descriptor: activeDesc,
+          mediaGrant: data.mediaGrant,
         });
         return;
       }
@@ -301,6 +313,9 @@ export function AccessGate({
     );
   }
 
+  const showRecordingBanner =
+    service === 'room' && (Boolean(descriptor.recordingEnabled) || liveRecordingActive);
+
   // Waiting Room live screen
   if (waitingState === 'waiting' || waitingState === 'denied') {
     return (
@@ -326,6 +341,26 @@ export function AccessGate({
             </h2>
           </div>
         </div>
+
+        {showRecordingBanner && (
+          <div
+            role="status"
+            data-testid="room-recording-banner"
+            className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex items-start gap-2.5"
+          >
+            <span className="mt-1 w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0" />
+            <div className="space-y-0.5 text-xs">
+              <p className="font-semibold text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 shrink-0" />
+                <span>Rapat ini sedang direkam oleh penyelenggara</span>
+              </p>
+              <p className="text-rose-700/90 dark:text-rose-300/90 leading-relaxed">
+                Rekaman rapat bersifat sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke
+                penyimpanan cloud penyelenggara.
+              </p>
+            </div>
+          </div>
+        )}
 
         {waitingState === 'waiting' ? (
           <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] p-4 space-y-2">
@@ -397,6 +432,26 @@ export function AccessGate({
       </div>
 
       <div className="p-6 space-y-5">
+        {showRecordingBanner && (
+          <div
+            role="status"
+            data-testid="room-recording-banner"
+            className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 flex items-start gap-2.5"
+          >
+            <span className="mt-1 w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0" />
+            <div className="space-y-0.5 text-xs">
+              <p className="font-semibold text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 shrink-0" />
+                <span>Rapat ini sedang direkam oleh penyelenggara</span>
+              </p>
+              <p className="text-rose-700/90 dark:text-rose-300/90 leading-relaxed">
+                Rekaman bersifat sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke layanan cloud.
+                Dengan bergabung, Anda mengetahui bahwa sesi ini direkam.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Auth0 Required Wall (Talk 1:1 Duo Rule, or Private SSO-Only / Email Allowlist) */}
         {descriptor.requiresAuth && !isAuthenticated ? (
           <div className="space-y-4">
@@ -407,7 +462,7 @@ export function AccessGate({
                   {service === 'talk'
                     ? 'Masuk dengan Akun vz.gay untuk Panggilan 1:1'
                     : descriptor.allowlistEnabled
-                      ? 'Ruang Khusus Daftar Undangan (Email SSO)'
+                      ? 'Akses Khusus Daftar Undangan (Email SSO)'
                       : 'Wajib Masuk dengan Akun vz.gay'}
                 </span>
               </div>
@@ -415,7 +470,7 @@ export function AccessGate({
                 {service === 'talk'
                   ? 'Demi privasi panggilan personal, VZ Talk mewajibkan penelpon dan penerima sama-sama masuk menggunakan akun vz.gay (Auth0 SSO).'
                   : descriptor.allowlistEnabled
-                    ? 'Penyelenggara membatasi ruang ini hanya untuk alamat email akun vz.gay yang terdaftar pada daftar undangan.'
+                    ? 'Penyelenggara membatasi tautan ini hanya untuk alamat email akun vz.gay yang terdaftar pada daftar undangan.'
                     : 'Tautan pribadi ini tidak menggunakan kode PIN tamu dan mewajibkan login Auth0 SSO.'}
               </p>
             </div>
@@ -453,7 +508,7 @@ export function AccessGate({
                 </div>
                 <UserCheck className="w-4 h-4 text-emerald-500 ml-auto shrink-0" />
               </div>
-            ) : (
+            ) : service === 'room' ? (
               /* Guest Nickname Field (Meet / Zoom style) */
               <div className="space-y-1.5">
                 <label
@@ -467,7 +522,7 @@ export function AccessGate({
                   <input
                     id="vz-guest-nickname"
                     type="text"
-                    required={service === 'room'}
+                    required
                     minLength={2}
                     maxLength={40}
                     value={guestNickname}
@@ -488,7 +543,7 @@ export function AccessGate({
                   untuk memakai profil terverifikasi Anda.
                 </p>
               </div>
-            )}
+            ) : null}
 
             {/* Personal One-Time / Quota-Limited Invite Key (?key=pk_...) */}
             {showKeyInput && (
@@ -527,7 +582,8 @@ export function AccessGate({
                   htmlFor="vz-access-pin"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Kode PIN Ruang{accessKey.trim() ? ' (Opsional jika ?key= valid)' : ''}
+                  {service === 'cast' ? 'Kode PIN Akses' : 'Kode PIN Ruang'}
+                  {accessKey.trim() ? ' (Opsional jika ?key= valid)' : ''}
                 </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -575,8 +631,9 @@ export function AccessGate({
 
             {/* Opt-In Privacy Assurance */}
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Kamera dan mikrofon dimulai dalam keadaan nonaktif. Browser tidak akan meminta izin perangkat sampai
-              Anda menekan tombol aktifkan secara manual di dalam ruang.
+              {service === 'cast'
+                ? 'Akses diverifikasi langsung di server sebelum audio atau siaran pribadi ditampilkan. Tautan pribadi tidak muncul di direktori publik maupun RSS.'
+                : 'Kamera dan mikrofon dimulai dalam keadaan nonaktif. Browser tidak akan meminta izin perangkat sampai Anda menekan tombol aktifkan secara manual di dalam ruang.'}
             </p>
 
             <div className="flex items-center gap-2.5 pt-1">
@@ -599,10 +656,16 @@ export function AccessGate({
                   {descriptor.waitingRoomEnabled
                     ? 'Masuk ke Ruang Tunggu'
                     : descriptor.requireKey || accessKey.trim()
-                      ? 'Verifikasi Kunci & Gabung'
+                      ? service === 'cast'
+                        ? 'Verifikasi Kunci & Buka'
+                        : 'Verifikasi Kunci & Gabung'
                       : descriptor.hasPin
-                        ? 'Verifikasi PIN & Gabung'
-                        : 'Gabung Sekarang'}
+                        ? service === 'cast'
+                          ? 'Verifikasi PIN & Buka'
+                          : 'Verifikasi PIN & Gabung'
+                        : service === 'cast'
+                          ? 'Buka Sekarang'
+                          : 'Gabung Sekarang'}
                 </span>
               </button>
             </div>
