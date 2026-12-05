@@ -1,0 +1,309 @@
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import {
+  ArrowUpRight,
+  BookOpen,
+  LayoutGrid,
+  Link2,
+  Menu,
+  PhoneCall,
+  Radio,
+  Video,
+  X,
+} from 'lucide-react';
+import type { ServiceType, ServiceView } from '../types/rtc';
+import { useAuth0Vz } from '../context/Auth0Context';
+
+interface TopBarProps {
+  activeView: ServiceView;
+  subdomainMode: 'hub' | ServiceType;
+  onNavigate: (view: ServiceView) => void;
+  onOpenAccount: () => void;
+}
+
+export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }: TopBarProps) {
+  const { lang, user, isAuthenticated } = useAuth0Vz();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: globalThis.MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSwitcherOpen(false);
+        setMobileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  // Brand wordmark adapts cleanly to active subdomain or active service view
+  const brandLabel =
+    activeView === 'talk' || subdomainMode === 'talk'
+      ? 'talk.vz.gay'
+      : activeView === 'room' || subdomainMode === 'room'
+        ? 'room.vz.gay'
+        : activeView === 'cast' || subdomainMode === 'cast'
+          ? 'cast.vz.gay'
+          : 'vz.gay';
+
+  // Focused navigation items per subdomain (with fast App Switcher for switching services)
+  const navItems: { view: ServiceView; href: string; label: string }[] =
+    subdomainMode === 'hub'
+      ? [
+          { view: 'hub', href: '/', label: lang === 'id' ? 'Beranda' : 'Home' },
+          { view: 'talk', href: '/talk', label: 'Talk' },
+          { view: 'room', href: '/room', label: 'Room' },
+          { view: 'cast', href: '/cast', label: 'Cast' },
+          { view: 'dashboard', href: '/dashboard', label: lang === 'id' ? 'Kelola' : 'Manage' },
+        ]
+      : [
+          {
+            view: subdomainMode,
+            href: `/${subdomainMode}`,
+            label:
+              subdomainMode === 'talk'
+                ? 'VZ Talk'
+                : subdomainMode === 'room'
+                  ? 'VZ Room'
+                  : 'Direktori Cast',
+          },
+          { view: 'dashboard', href: '/dashboard', label: lang === 'id' ? 'Kelola Tautan' : 'Manage Links' },
+          { view: 'guide', href: '/guide', label: lang === 'id' ? 'Panduan' : 'Guide' },
+          { view: 'changelog', href: '/changelog', label: 'Changelog' },
+        ];
+
+  const appSwitcherItems: {
+    view: ServiceView;
+    title: string;
+    domain: string;
+    desc: string;
+    icon: typeof PhoneCall;
+  }[] = [
+    {
+      view: 'talk',
+      title: 'VZ Talk',
+      domain: 'talk.vz.gay',
+      desc: 'Panggilan 1:1 privat',
+      icon: PhoneCall,
+    },
+    {
+      view: 'room',
+      title: 'VZ Room',
+      domain: 'room.vz.gay',
+      desc: 'Konferensi video 100+',
+      icon: Video,
+    },
+    {
+      view: 'cast',
+      title: 'VZ Cast',
+      domain: 'cast.vz.gay',
+      desc: 'Podcast live & direktori',
+      icon: Radio,
+    },
+    {
+      view: 'dashboard',
+      title: 'Kelola Tautan',
+      domain: 'Dashboard Akses',
+      desc: 'Publik, Unlisted & Pribadi',
+      icon: Link2,
+    },
+    {
+      view: 'guide',
+      title: 'Panduan',
+      domain: 'Dokumentasi Pengguna',
+      desc: 'Cara pakai & kebijakan akses',
+      icon: BookOpen,
+    },
+  ];
+
+  const handleLink = (e: MouseEvent<HTMLAnchorElement>, view: ServiceView) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    setMobileMenuOpen(false);
+    setSwitcherOpen(false);
+    onNavigate(view);
+  };
+
+  return (
+    <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-[#232732] bg-white/95 dark:bg-[#0B0D11]/95 backdrop-blur-md">
+      <div className="max-w-[1200px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+        {/* Zone 1: Focused Brand Wordmark + Fast App Switcher */}
+        <div className="flex items-center gap-3 shrink-0" ref={switcherRef}>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setSwitcherOpen((o) => !o)}
+              aria-label="Buka pengalih layanan VZ Talk, Room & Cast"
+              aria-expanded={switcherOpen}
+              className="w-9 h-9 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-[#232732] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#161A23] transition-colors cursor-pointer"
+            >
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+
+            {switcherOpen && (
+              <div
+                role="menu"
+                aria-label="Pengalih Layanan VZ"
+                className="absolute left-0 mt-2 w-72 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] shadow-xl p-2 z-50 space-y-1"
+              >
+                {appSwitcherItems.map((app) => {
+                  const Icon = app.icon;
+                  const active = activeView === app.view;
+                  return (
+                    <button
+                      key={app.view}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setSwitcherOpen(false);
+                        onNavigate(app.view);
+                      }}
+                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#181C26]'
+                      }`}
+                    >
+                      <span className="w-8 h-8 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] flex items-center justify-center shrink-0">
+                        <Icon className="w-4 h-4" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold truncate">{app.title}</span>
+                        <span className="block text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {app.domain} · {app.desc}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732]">
+                  <a
+                    href="https://vz.gay/services"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center justify-between px-3 py-2 rounded-lg text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-[#181C26] transition-colors"
+                  >
+                    <span>Semua Layanan vz.gay</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <a
+            href={subdomainMode === 'hub' ? '/' : `/${subdomainMode}`}
+            onClick={(e) => handleLink(e, subdomainMode === 'hub' ? 'hub' : subdomainMode)}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+          >
+            {brandLabel}
+          </a>
+        </div>
+
+        {/* Zone 2: Clean Single-Line Navigation Links */}
+        <nav
+          aria-label="Navigasi utama"
+          className="hidden md:flex items-center gap-7 text-sm font-medium"
+        >
+          {navItems.map((item) => {
+            const isActive = activeView === item.view;
+            return (
+              <a
+                key={item.view}
+                href={item.href}
+                onClick={(e) => handleLink(e, item.view)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`relative py-1 whitespace-nowrap shrink-0 transition-colors duration-150 ${
+                  isActive
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {item.label}
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-0 -bottom-[21px] h-[2px] bg-blue-600 dark:bg-blue-500"
+                  />
+                )}
+              </a>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: Single Primary Auth0 Account Button + Mobile Drawer Toggle */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenAccount}
+            aria-label={isAuthenticated && user ? `MyAccount (${user.name})` : 'Masuk dengan MyAccount'}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span>{isAuthenticated && user ? user.avatarInitials : 'MyAccount'}</span>
+            <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            aria-label={mobileMenuOpen ? 'Tutup menu navigasi' : 'Buka menu navigasi'}
+            aria-expanded={mobileMenuOpen}
+            className="md:hidden inline-flex items-center justify-center w-10 h-10 rounded-lg border border-slate-200 dark:border-[#232732] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#161A23] transition-colors cursor-pointer"
+          >
+            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Mobile Navigation Drawer */}
+      {mobileMenuOpen && (
+        <nav
+          aria-label="Navigasi seluler"
+          className="md:hidden border-t border-slate-200 dark:border-[#232732] bg-white dark:bg-[#101319] px-4 py-3 space-y-1"
+        >
+          {navItems.map((item) => {
+            const isActive = activeView === item.view;
+            return (
+              <a
+                key={item.view}
+                href={item.href}
+                onClick={(e) => handleLink(e, item.view)}
+                className={`block px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  isActive
+                    ? 'bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]'
+                }`}
+              >
+                {item.label}
+              </a>
+            );
+          })}
+          <a
+            href="/guide"
+            onClick={(e) => handleLink(e, 'guide')}
+            className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
+          >
+            Panduan Penggunaan
+          </a>
+          <a
+            href="/changelog"
+            onClick={(e) => handleLink(e, 'changelog')}
+            className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
+          >
+            Changelog (v0.2.0-dev)
+          </a>
+        </nav>
+      )}
+    </header>
+  );
+}

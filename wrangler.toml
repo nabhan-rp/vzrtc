@@ -1,0 +1,85 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "vztalk"
+main = "cloudflare/worker-rtc.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+# ==============================================================================
+# Canonical 3-in-1 Production Subdomain Routes on Zone "vz.gay"
+# Specific routes take precedence over catch-all *.vz.gay/* on vz-wildcard-proxy
+# ==============================================================================
+routes = [
+  { pattern = "talk.vz.gay/*", zone_name = "vz.gay" },
+  { pattern = "room.vz.gay/*", zone_name = "vz.gay" },
+  { pattern = "cast.vz.gay/*", zone_name = "vz.gay" }
+]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/api/*",
+  "/ws/*",
+  "!/assets/*",
+  "!/favicon.svg"
+]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+# Cloudflare Workers Paid — 30s CPU time limit for signaling/RSS/API orchestration
+[limits]
+cpu_ms = 30000
+
+# ==============================================================================
+# Durable Objects (3 Dedicated Real-Time Signaling & State Classes)
+# ==============================================================================
+[[durable_objects.bindings]]
+name = "TALK_SIGNALING"
+class_name = "TalkSignalingDO"
+
+[[durable_objects.bindings]]
+name = "ROOM_CONFERENCE"
+class_name = "ConferenceRoomDO"
+
+[[durable_objects.bindings]]
+name = "CAST_STAGE"
+class_name = "CastStageDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TalkSignalingDO", "ConferenceRoomDO", "CastStageDO"]
+
+# ==============================================================================
+# Cloudflare D1 (Unified User/Room/Episode Metadata) & R2 (Zero-Egress Cast Audio)
+# Replace placeholder database_id before running `npx wrangler deploy`
+# ==============================================================================
+[[d1_databases]]
+binding = "DB"
+database_name = "vz-rtc-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "CAST_MEDIA"
+bucket_name = "vz-cast-media"
+
+# ==============================================================================
+# Public Environment Variables (Secrets stored via `npx wrangler secret put`)
+# Required Secrets: CALLS_APP_SECRET, TURN_SERVICE_TOKEN
+# ==============================================================================
+[vars]
+APP_TALK_DOMAIN = "talk.vz.gay"
+APP_ROOM_DOMAIN = "room.vz.gay"
+APP_CAST_DOMAIN = "cast.vz.gay"
+AUTH0_DOMAIN = "accounts.vz.gay"
+AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
+AUTH0_AUDIENCE = ""
+CALLS_APP_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_REALTIME_SFU_APP_ID"
+TURN_SERVICE_ID = "REPLACE_WITH_YOUR_CLOUDFLARE_TURN_SERVICE_ID"
+CAST_R2_PUBLIC_URL = "https://media.cast.vz.gay"
+MAX_WEBCAM_QUALITY_LEVEL = "480"
+COMPANY_NAME = "PT Galeri Langkah Bahagia Yuwana"
+COMPANY_BRAND = "vz.gay"

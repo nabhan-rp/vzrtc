@@ -1,0 +1,6 @@
+{
+  "name": "VZ Talk, Room & Cast",
+  "description": "Grup layanan komunikasi suara, video, dan podcast terpadu ekosistem vz.gay: panggilan 1:1 privat (talk.vz.gay), konferensi video grup (room.vz.gay), dan siaran podcast live serta direktori episode (cast.vz.gay).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

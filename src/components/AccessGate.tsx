@@ -1,0 +1,529 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Clock,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  Link2,
+  Loader2,
+  Lock,
+  LogIn,
+  ShieldCheck,
+  User,
+  UserCheck,
+  UserPlus,
+} from 'lucide-react';
+import type { LinkPublicDescriptor, ServiceType } from '../types/rtc';
+import { useAuth0Vz } from '../context/Auth0Context';
+import { buildCanonicalShareUrl } from '../utils/routing';
+
+export interface AccessGrantedPayload {
+  displayName: string;
+  isGuest: boolean;
+  isHost: boolean;
+  descriptor: LinkPublicDescriptor;
+}
+
+interface AccessGateProps {
+  service: ServiceType;
+  slug: string;
+  onDescriptorLoaded?: (descriptor: LinkPublicDescriptor) => void;
+  onAccessGranted: (payload: AccessGrantedPayload) => void;
+  onBack?: () => void;
+}
+
+export function AccessGate({
+  service,
+  slug,
+  onDescriptorLoaded,
+  onAccessGranted,
+  onBack,
+}: AccessGateProps) {
+  const { user, isAuthenticated, isLoading: authLoading, login, signup, authFetch } = useAuth0Vz();
+
+  const [descriptor, setDescriptor] = useState<LinkPublicDescriptor | null>(null);
+  const [loadingDesc, setLoadingDesc] = useState(true);
+  const [guestNickname, setGuestNickname] = useState('');
+  const [pin, setPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Real-time Waiting Room state
+  const [waitingState, setWaitingState] = useState<'none' | 'waiting' | 'denied'>('none');
+  const [waitingName, setWaitingName] = useState('');
+  const waitingWsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingDesc(true);
+    setErrorMsg(null);
+    setWaitingState('none');
+
+    fetch(`/api/links/resolve/${service}/${encodeURIComponent(slug)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { descriptor?: LinkPublicDescriptor } | null) => {
+        if (cancelled) return;
+        if (data?.descriptor) {
+          setDescriptor(data.descriptor);
+          onDescriptorLoaded?.(data.descriptor);
+        }
+        setLoadingDesc(false);
+      })
+      .catch(() => {
+        if (!cancelled) setLoadingDesc(false);
+      });
+
+    return () => {
+      cancelled = true;
+      waitingWsRef.current?.close();
+      waitingWsRef.current = null;
+    };
+  }, [service, slug, onDescriptorLoaded]);
+
+  const enterWaitingRoomSocket = (
+    name: string,
+    desc: LinkPublicDescriptor,
+    isGuest: boolean
+  ) => {
+    waitingWsRef.current?.close();
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const clientId = `wait-${Math.random().toString(36).slice(2, 8)}`;
+    const wsUrl = `${protocol}//${window.location.host}/ws/${service}/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientId)}&name=${encodeURIComponent(name)}&role=waiting`;
+
+    setWaitingName(name);
+    setWaitingState('waiting');
+
+    const ws = new WebSocket(wsUrl);
+    waitingWsRef.current = ws;
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as { type?: string };
+        if (msg.type === 'waiting-admitted') {
+          ws.close();
+          waitingWsRef.current = null;
+          setWaitingState('none');
+          onAccessGranted({
+            displayName: name,
+            isGuest,
+            isHost: false,
+            descriptor: desc,
+          });
+        } else if (msg.type === 'waiting-denied') {
+          ws.close();
+          waitingWsRef.current = null;
+          setWaitingState('denied');
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!descriptor) return;
+    setErrorMsg(null);
+
+    const trimmedNick = guestNickname.trim();
+    if (service === 'room' && !isAuthenticated && trimmedNick.length < 2) {
+      setErrorMsg('Masukkan nama panggilan minimal 2 karakter untuk bergabung sebagai tamu.');
+      return;
+    }
+    if (descriptor.hasPin && !pin.trim()) {
+      setErrorMsg('Masukkan kode PIN akses yang diberikan oleh penyelenggara.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await authFetch(`/api/links/verify/${service}/${encodeURIComponent(slug)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pin: pin.trim() || undefined,
+          guestNickname: trimmedNick || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        decision?: { status: string; allowed: boolean; reason: string };
+        descriptor?: LinkPublicDescriptor;
+        isHost?: boolean;
+      };
+
+      const activeDesc = data.descriptor || descriptor;
+      const resolvedName = isAuthenticated && user ? user.name : trimmedNick || 'Tamu';
+      const isHost = Boolean(data.isHost);
+
+      if (data.decision?.allowed || (data.decision?.status === 'waiting_room' && isHost)) {
+        onAccessGranted({
+          displayName: resolvedName,
+          isGuest: !isAuthenticated,
+          isHost,
+          descriptor: activeDesc,
+        });
+        return;
+      }
+
+      if (data.decision?.status === 'waiting_room') {
+        enterWaitingRoomSocket(resolvedName, activeDesc, !isAuthenticated);
+        return;
+      }
+
+      setErrorMsg(data.decision?.reason || 'Akses ditolak. Periksa kembali kredensial Anda.');
+    } catch {
+      setErrorMsg('Gagal memverifikasi tautan. Periksa koneksi internet Anda lalu coba lagi.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const cancelWaiting = () => {
+    waitingWsRef.current?.close();
+    waitingWsRef.current = null;
+    setWaitingState('none');
+  };
+
+  const canonicalUrl = buildCanonicalShareUrl(service, slug);
+
+  if (loadingDesc || authLoading) {
+    return (
+      <div className="max-w-lg mx-auto my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-8 text-center">
+        <Loader2 className="w-6 h-6 animate-spin text-blue-600 mx-auto mb-3" />
+        <p className="text-sm text-slate-600 dark:text-slate-400">Memeriksa kebijakan akses tautan...</p>
+      </div>
+    );
+  }
+
+  if (!descriptor) {
+    return (
+      <div className="max-w-lg mx-auto my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-8 text-center space-y-4">
+        <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+        <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+          Tautan Tidak Dapat Dimuat
+        </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-400">
+          Pastikan alamat tautan benar atau minta tautan undangan terbaru dari penyelenggara.
+        </p>
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Kembali</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // Disabled or Expired Link
+  if (!descriptor.isActive || descriptor.isExpired) {
+    return (
+      <div className="max-w-lg mx-auto my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-8 space-y-4">
+        <div className="w-11 h-11 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+          <Lock className="w-5 h-5" />
+        </div>
+        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+          {descriptor.isExpired ? 'Tautan Sudah Kedaluwarsa' : 'Tautan Dinonaktifkan'}
+        </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          {descriptor.isExpired
+            ? 'Masa berlaku tautan undangan ini telah berakhir. Hubungi penyelenggara untuk mendapatkan tautan baru.'
+            : 'Pemilik tautan telah menonaktifkan akses untuk sementara waktu.'}
+        </p>
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Kembali</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // Waiting Room live screen
+  if (waitingState === 'waiting' || waitingState === 'denied') {
+    return (
+      <div className="max-w-lg mx-auto my-10 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-8 space-y-5">
+        <div className="flex items-center gap-3">
+          <div
+            className={`w-11 h-11 rounded-xl flex items-center justify-center ${
+              waitingState === 'denied'
+                ? 'bg-rose-500/10 text-rose-500'
+                : 'bg-blue-600/10 text-blue-600 dark:text-blue-400'
+            }`}
+          >
+            {waitingState === 'denied' ? (
+              <AlertCircle className="w-5 h-5" />
+            ) : (
+              <Clock className="w-5 h-5 animate-pulse" />
+            )}
+          </div>
+          <div>
+            <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Ruang Tunggu VZ Room</p>
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              {descriptor.title}
+            </h2>
+          </div>
+        </div>
+
+        {waitingState === 'waiting' ? (
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] p-4 space-y-2">
+            <p className="text-sm font-medium text-slate-900 dark:text-white">
+              Menunggu persetujuan Host ({descriptor.ownerName})...
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Anda masuk antrean sebagai <strong className="text-slate-900 dark:text-white">{waitingName}</strong>.
+              Halaman akan langsung terhubung begitu Host menekan tombol Izinkan. Kamera dan mikrofon tetap nonaktif
+              sampai Anda menyalakannya sendiri.
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-300">
+            Permintaan bergabung Anda ditolak oleh Host ruang rapat ini.
+          </div>
+        )}
+
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={cancelWaiting}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Batal & Kembali</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const visibilityBadge =
+    descriptor.visibility === 'public'
+      ? { icon: Globe, label: 'Publik (Terindeks)' }
+      : descriptor.visibility === 'unlisted'
+        ? { icon: Link2, label: 'Tidak Publik (Hanya Tautan)' }
+        : { icon: Lock, label: 'Pribadi' };
+  const VisIcon = visibilityBadge.icon;
+
+  return (
+    <div className="max-w-lg mx-auto my-8 sm:my-12 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden shadow-sm">
+      <div className="px-6 py-5 border-b border-slate-200 dark:border-[#232732] space-y-2">
+        <div className="flex items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+            <VisIcon className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+            <span>{visibilityBadge.label}</span>
+          </span>
+          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
+            {canonicalUrl.replace(/^https:\/\//, '')}
+          </span>
+        </div>
+
+        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white leading-snug">
+          {descriptor.title}
+        </h2>
+        {descriptor.description && (
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            {descriptor.description}
+          </p>
+        )}
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Penyelenggara: <span className="font-medium text-slate-700 dark:text-slate-200">{descriptor.ownerName}</span>
+        </p>
+      </div>
+
+      <div className="p-6 space-y-5">
+        {/* Auth0 Required Wall (Talk 1:1 Duo Rule, or Private SSO-Only / Email Allowlist) */}
+        {descriptor.requiresAuth && !isAuthenticated ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-blue-200 dark:border-blue-500/25 bg-blue-50/70 dark:bg-blue-500/10 p-4 space-y-1.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-blue-800 dark:text-blue-300">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>
+                  {service === 'talk'
+                    ? 'Masuk dengan Akun vz.gay untuk Panggilan 1:1'
+                    : descriptor.allowlistEnabled
+                      ? 'Ruang Khusus Daftar Undangan (Email SSO)'
+                      : 'Wajib Masuk dengan Akun vz.gay'}
+                </span>
+              </div>
+              <p className="text-xs text-blue-700/90 dark:text-blue-200/80 leading-relaxed">
+                {service === 'talk'
+                  ? 'Demi privasi panggilan personal, VZ Talk mewajibkan penelpon dan penerima sama-sama masuk menggunakan akun vz.gay (Auth0 SSO).'
+                  : descriptor.allowlistEnabled
+                    ? 'Penyelenggara membatasi ruang ini hanya untuk alamat email akun vz.gay yang terdaftar pada daftar undangan.'
+                    : 'Tautan pribadi ini tidak menggunakan kode PIN tamu dan mewajibkan login Auth0 SSO.'}
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() => void login()}
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors cursor-pointer"
+              >
+                <LogIn className="w-4 h-4" />
+                <span>Masuk dengan Auth0</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void signup()}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] text-sm font-medium transition-colors cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Daftar</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            {/* Authenticated User Chip */}
+            {isAuthenticated && user ? (
+              <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] px-3.5 py-2.5">
+                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
+                  {user.avatarInitials}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{user.name}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user.email}</p>
+                </div>
+                <UserCheck className="w-4 h-4 text-emerald-500 ml-auto shrink-0" />
+              </div>
+            ) : (
+              /* Guest Nickname Field (Meet / Zoom style) */
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="vz-guest-nickname"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Nama Panggilan (Tamu)
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="vz-guest-nickname"
+                    type="text"
+                    required={service === 'room'}
+                    minLength={2}
+                    maxLength={40}
+                    value={guestNickname}
+                    onChange={(e) => setGuestNickname(e.target.value)}
+                    placeholder="Contoh: Budi Santoso"
+                    className="w-full pl-9 pr-3 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Atau{' '}
+                  <button
+                    type="button"
+                    onClick={() => void login()}
+                    className="text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                  >
+                    masuk dengan akun vz.gay
+                  </button>{' '}
+                  untuk memakai profil terverifikasi Anda.
+                </p>
+              </div>
+            )}
+
+            {/* PIN Passcode Input (Zoom Hybrid) */}
+            {descriptor.hasPin && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="vz-access-pin"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Kode PIN Ruang
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="vz-access-pin"
+                    type={showPin ? 'text' : 'password'}
+                    required
+                    value={pin}
+                    onChange={(e) => setPin(e.target.value)}
+                    placeholder="Masukkan PIN dari penyelenggara"
+                    className="w-full pl-9 pr-10 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-sm font-mono text-slate-900 dark:text-white placeholder:font-sans placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPin((v) => !v)}
+                    aria-label={showPin ? 'Sembunyikan PIN' : 'Tampilkan PIN'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Waiting Room Info */}
+            {descriptor.waitingRoomEnabled && (
+              <div className="rounded-lg border border-amber-200 dark:border-amber-500/25 bg-amber-50/70 dark:bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                <Clock className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Ruang Tunggu aktif. Setelah menekan Gabung, Host akan meninjau dan mengizinkan Anda masuk.
+                </span>
+              </div>
+            )}
+
+            {/* Error Alert */}
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            {/* Opt-In Privacy Assurance */}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Kamera dan mikrofon dimulai dalam keadaan nonaktif. Browser tidak akan meminta izin perangkat sampai
+              Anda menekan tombol aktifkan secara manual di dalam ruang.
+            </p>
+
+            <div className="flex items-center gap-2.5 pt-1">
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-[#2A3040] text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+                >
+                  Kembali
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={submitting}
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
+              >
+                {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {descriptor.waitingRoomEnabled
+                    ? 'Masuk ke Ruang Tunggu'
+                    : descriptor.hasPin
+                      ? 'Verifikasi PIN & Gabung'
+                      : 'Gabung Sekarang'}
+                </span>
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

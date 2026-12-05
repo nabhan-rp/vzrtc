@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="id" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VZ Talk, Room &amp; Cast — Komunikasi Real-Time 3-in-1 | vz.gay</title>
+    <meta
+      name="description"
+      content="Grup layanan komunikasi suara, video, dan podcast terpadu ekosistem vz.gay: panggilan 1:1 privat (talk.vz.gay), konferensi video grup (room.vz.gay), dan siaran podcast live serta direktori episode (cast.vz.gay)."
+    />
+    <meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0B0D11" media="(prefers-color-scheme: dark)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="vz.gay" />
+    <meta property="og:title" content="VZ Talk, Room &amp; Cast — Komunikasi Real-Time 3-in-1 | vz.gay" />
+    <meta
+      property="og:description"
+      content="Panggilan 1:1 privat, konferensi video 100+ peserta dengan Ruang Tunggu & PIN tamu, serta direktori podcast publik dan siaran audio live dalam satu ekosistem vz.gay."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('vz_theme') || 'dark';
+          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = saved === 'dark' || (saved === 'system' && prefersDark);
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#FAFAFA] text-slate-900 dark:bg-[#0B0D11] dark:text-slate-100 antialiased selection:bg-blue-600 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

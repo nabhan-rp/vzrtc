@@ -1,0 +1,1207 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express, { type Request, type Response } from 'express';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer as createViteServer } from 'vite';
+import {
+  doesLinkRequireAuth,
+  evaluateLinkAccess,
+  filterPublicDirectoryItems,
+  parseAllowlistEmails,
+} from './src/utils/accessPolicy';
+import { normalizeRoomCode } from './src/utils/routing';
+import type {
+  AccessMode,
+  CastEpisode,
+  CastLiveSpace,
+  LinkPublicDescriptor,
+  LinkVisibility,
+  ManagedLink,
+  ServiceType,
+} from './src/types/rtc';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const AUTH0_DOMAIN = (process.env.VITE_AUTH0_DOMAIN || 'accounts.vz.gay').trim();
+const AUTH0_CLIENT_ID = (process.env.VITE_AUTH0_CLIENT_ID || 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im').trim();
+
+// ==============================================================================
+// Server-side scrypt PIN hashing (never exposes plaintext or hash to clients)
+// ==============================================================================
+function hashPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin.trim(), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPinHash(pin: string, storedHash: string | null): boolean {
+  if (!storedHash || !pin) return false;
+  const [salt, expectedHex] = storedHash.split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(pin.trim(), salt, 32);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+// ==============================================================================
+// Verified Auth0 Identity Resolution (caches valid /userinfo responses briefly)
+// ==============================================================================
+interface VerifiedAuth0User {
+  sub: string;
+  email: string;
+  name: string;
+  cachedUntil: number;
+}
+
+const tokenCache = new Map<string, VerifiedAuth0User>();
+
+async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length < 16) return null;
+
+  const cached = tokenCache.get(token);
+  if (cached && cached.cachedUntil > Date.now()) {
+    return cached;
+  }
+
+  try {
+    const res = await fetch(`https://${AUTH0_DOMAIN}/userinfo`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const profile = (await res.json()) as { sub?: string; email?: string; name?: string; nickname?: string };
+    if (!profile.sub) return null;
+    const verified: VerifiedAuth0User = {
+      sub: profile.sub,
+      email: (profile.email || '').toLowerCase(),
+      name: profile.name || profile.nickname || profile.email || 'Pengguna vz.gay',
+      cachedUntil: Date.now() + 5 * 60 * 1000,
+    };
+    tokenCache.set(token, verified);
+    return verified;
+  } catch {
+    return null;
+  }
+}
+
+// ==============================================================================
+// In-Memory Authoritative Stores (Mirror of Cloudflare D1 tables in schema.sql)
+// ==============================================================================
+interface ManagedLinkInternal extends ManagedLink {
+  pinHash: string | null;
+}
+
+const COVER_EDGE = '/src/assets/images/cast_cover_edge_architecture_1796452173706.jpg';
+const COVER_MIC = '/src/assets/images/cast_cover_indie_makers_1796452175197.jpg';
+const COVER_WAVE = '/src/assets/images/cast_cover_open_web_1796452175702.jpg';
+
+const managedLinksStore: ManagedLinkInternal[] = [
+  {
+    id: 'lnk-room-terbuka',
+    service: 'room',
+    slug: 'diskusi-komunitas-vz',
+    title: 'Ruang Diskusi Komunitas vz.gay',
+    description: 'Ruang rapat publik terbuka untuk sesi tanya jawab dan kolaborasi komunitas.',
+    visibility: 'public',
+    accessMode: 'open',
+    hasPin: false,
+    pinHash: null,
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Tim vz.gay',
+    ownerEmail: 'admin@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-01T08:00:00Z',
+    visitCount: 142,
+  },
+  {
+    id: 'lnk-room-pin',
+    service: 'room',
+    slug: 'rapat-pin-tim',
+    title: 'Rapat Sinkronisasi Produk (Akses PIN)',
+    description: 'Tamu dapat bergabung cukup dengan nama panggilan dan PIN ruang dari penyelenggara.',
+    visibility: 'private',
+    accessMode: 'pin',
+    hasPin: true,
+    pinHash: hashPin('2026'),
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    ownerEmail: 'owner@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-02T09:30:00Z',
+    visitCount: 38,
+  },
+  {
+    id: 'lnk-room-wait',
+    service: 'room',
+    slug: 'wawancara-kandidat',
+    title: 'Ruang Wawancara & Konsultasi (Ruang Tunggu)',
+    description: 'Tamu menunggu persetujuan Host sebelum bergabung ke ruang panggilan.',
+    visibility: 'private',
+    accessMode: 'waiting_room',
+    hasPin: false,
+    pinHash: null,
+    waitingRoomEnabled: true,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Alya Kusuma',
+    ownerEmail: 'alya@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-03T04:15:00Z',
+    visitCount: 19,
+  },
+  {
+    id: 'lnk-room-allowlist',
+    service: 'room',
+    slug: 'rapat-internal-inti',
+    title: 'Rapat Internal Tim Inti (Allowlist SSO)',
+    description: 'Khusus akun vz.gay yang emailnya terdaftar pada daftar undangan resmi.',
+    visibility: 'private',
+    accessMode: 'allowlist',
+    hasPin: false,
+    pinHash: null,
+    waitingRoomEnabled: false,
+    allowedEmails: ['owner@vz.gay', 'alya@vz.gay', 'nabhanraflipratama.publik@gmail.com'],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    ownerEmail: 'owner@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-03T10:00:00Z',
+    visitCount: 12,
+  },
+  {
+    id: 'lnk-talk-privat',
+    service: 'talk',
+    slug: 'konsultasi-cepat',
+    title: 'Panggilan 1:1 Konsultasi Cepat',
+    description: 'Tautan telepon suara & video 1 lawan 1 khusus pengguna yang masuk dengan akun vz.gay.',
+    visibility: 'unlisted',
+    accessMode: 'open',
+    hasPin: false,
+    pinHash: null,
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Nabhan Rafli',
+    ownerEmail: 'owner@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-03T11:20:00Z',
+    visitCount: 27,
+  },
+  {
+    id: 'lnk-cast-pub-1',
+    service: 'cast',
+    slug: 'suara-komunitas-vz',
+    title: 'Suara Komunitas vz.gay',
+    description: 'Direktori publik podcast obrolan produk, desain, dan ekosistem digital terbuka.',
+    visibility: 'public',
+    accessMode: 'open',
+    hasPin: false,
+    pinHash: null,
+    waitingRoomEnabled: false,
+    allowedEmails: [],
+    ownerSub: 'auth0|vz-official',
+    ownerName: 'Alya Kusuma',
+    ownerEmail: 'alya@vz.gay',
+    isActive: true,
+    expiresAt: null,
+    createdAt: '2026-12-01T12:00:00Z',
+    visitCount: 410,
+  },
+];
+
+const episodesStore: CastEpisode[] = [
+  {
+    id: 'ep-desain-produk-01',
+    slug: 'merancang-komunikasi-ringan-dan-privat',
+    title: 'Merancang Pengalaman Komunikasi Video yang Ringan dan Menghormati Privasi',
+    showName: 'Suara Ekosistem VZ',
+    hostName: 'Nabhan Rafli',
+    ownerSub: 'auth0|vz-official',
+    description:
+      'Bagaimana merancang ruang rapat video agar tetap mulus pada ratusan peserta sekaligus memastikan izin kamera dan mikrofon selalu berada penuh di tangan pengguna.',
+    category: 'Produk & Desain',
+    visibility: 'public',
+    accessMode: 'open',
+    publishedAt: '2026-12-01',
+    durationSec: 2340,
+    fileSizeMb: 28.4,
+    format: 'OPUS',
+    coverUrl: COVER_EDGE,
+    plays: 1420,
+    synthSeed: 0,
+  },
+  {
+    id: 'ep-kolaborasi-02',
+    slug: 'etika-rapat-daring-dan-ruang-tunggu',
+    title: 'Etika Rapat Daring Modern: Dari Tautan Sekali Klik hingga Ruang Tunggu Host',
+    showName: 'Suara Ekosistem VZ',
+    hostName: 'Raka Pratama & Nadya Putri',
+    ownerSub: 'auth0|vz-official',
+    description:
+      'Membahas keseimbangan antara kemudahan tamu bergabung dengan nama panggilan dan keamanan ruang rapat pribadi menggunakan kode PIN serta daftar undangan.',
+    category: 'Kolaborasi',
+    visibility: 'public',
+    accessMode: 'open',
+    publishedAt: '2026-11-24',
+    durationSec: 1860,
+    fileSizeMb: 21.8,
+    format: 'M4A',
+    coverUrl: COVER_MIC,
+    plays: 985,
+    synthSeed: 1,
+  },
+  {
+    id: 'ep-kreator-audio-03',
+    slug: 'membangun-komunitas-melalui-podcast-live',
+    title: 'Membangun Komunitas Interaktif Lewat Siaran Audio Live & Arsip RSS',
+    showName: 'Studio Kreator VZ',
+    hostName: 'Alya Kusuma',
+    ownerSub: 'auth0|vz-official',
+    description:
+      'Tips mengelola panggung diskusi suara interaktif agar pendengar aktif bertanya serta mendistribusikan ulang rekaman ke berbagai pemutar podcast via RSS 2.0.',
+    category: 'Kreator Audio',
+    visibility: 'public',
+    accessMode: 'open',
+    publishedAt: '2026-11-15',
+    durationSec: 2710,
+    fileSizeMb: 34.2,
+    format: 'OPUS',
+    coverUrl: COVER_WAVE,
+    plays: 1190,
+    synthSeed: 2,
+  },
+  {
+    id: 'ep-unlisted-04',
+    slug: 'rekaman-internal-review-desember',
+    title: 'Rekaman Review Roadmap Desember (Tautan Tidak Publik)',
+    showName: 'Arsip Internal VZ',
+    hostName: 'Nabhan Rafli',
+    ownerSub: 'auth0|vz-official',
+    description:
+      'Episode berstatus Tidak Publik — tersembunyi dari direktori publik dan feed RSS, hanya dapat dibuka melalui tautan langsung.',
+    category: 'Internal',
+    visibility: 'unlisted',
+    accessMode: 'open',
+    publishedAt: '2026-12-03',
+    durationSec: 1420,
+    fileSizeMb: 17.5,
+    format: 'M4A',
+    coverUrl: COVER_EDGE,
+    plays: 44,
+    synthSeed: 3,
+  },
+];
+
+const liveSpacesStore: CastLiveSpace[] = [
+  {
+    id: 'space-komunitas-vz',
+    slug: 'ngobrol-produk-ekosistem-vz',
+    title: 'Ngobrol Produk & Rilis Dev VZ Talk, Room & Cast',
+    topic: 'Tanya Jawab Terbuka · Komunitas vz.gay',
+    hostName: 'Nabhan Rafli',
+    ownerSub: 'auth0|vz-official',
+    visibility: 'public',
+    accessMode: 'open',
+    startedAt: new Date(Date.now() - 28 * 60 * 1000).toISOString(),
+    isRecording: true,
+    listenersCount: 64,
+    speakers: [
+      {
+        id: 'sp-nabhan',
+        name: 'Nabhan Rafli',
+        role: 'host',
+        micOn: true,
+        isSpeaking: true,
+        handRaised: false,
+        accentColor: '#2563EB',
+      },
+      {
+        id: 'sp-alya',
+        name: 'Alya Kusuma',
+        role: 'co-host',
+        micOn: true,
+        isSpeaking: false,
+        handRaised: false,
+        accentColor: '#4F46E5',
+      },
+      {
+        id: 'sp-dimas',
+        name: 'Dimas Setiawan',
+        role: 'speaker',
+        micOn: false,
+        isSpeaking: false,
+        handRaised: false,
+        accentColor: '#059669',
+      },
+    ],
+  },
+  {
+    id: 'space-kreator-malam',
+    slug: 'bincang-kreator-audio-indie',
+    title: 'Bincang Santai Kreator Audio & Komunitas Independen',
+    topic: 'Diskusi Terbuka · Studio Kreator',
+    hostName: 'Raka Pratama',
+    ownerSub: 'auth0|vz-official',
+    visibility: 'public',
+    accessMode: 'open',
+    startedAt: new Date(Date.now() - 52 * 60 * 1000).toISOString(),
+    isRecording: true,
+    listenersCount: 41,
+    speakers: [
+      {
+        id: 'sp-raka',
+        name: 'Raka Pratama',
+        role: 'host',
+        micOn: true,
+        isSpeaking: true,
+        handRaised: false,
+        accentColor: '#0284C7',
+      },
+      {
+        id: 'sp-nadya',
+        name: 'Nadya Putri',
+        role: 'speaker',
+        micOn: true,
+        isSpeaking: false,
+        handRaised: false,
+        accentColor: '#D97706',
+      },
+    ],
+  },
+];
+
+function toPublicLink(link: ManagedLinkInternal): ManagedLink {
+  const { pinHash: _ignored, ...safe } = link;
+  return safe;
+}
+
+function toLinkDescriptor(link: ManagedLinkInternal): LinkPublicDescriptor {
+  const isExpired = Boolean(link.expiresAt && Date.now() > Date.parse(link.expiresAt));
+  const requiresAuth = doesLinkRequireAuth(link);
+  return {
+    id: link.id,
+    service: link.service,
+    slug: link.slug,
+    title: link.title,
+    description: link.description,
+    visibility: link.visibility,
+    accessMode: link.accessMode,
+    hasPin: link.hasPin,
+    waitingRoomEnabled: link.waitingRoomEnabled,
+    allowlistEnabled: link.allowedEmails.length > 0 || link.accessMode === 'allowlist',
+    ownerName: link.ownerName,
+    isActive: link.isActive,
+    isExpired,
+    requiresAuth,
+    guestAllowed: !requiresAuth,
+  };
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+// ==============================================================================
+// Real WebSocket Signaling, Room Presence & Waiting Room Admission Hub
+// ==============================================================================
+interface SocketClient {
+  ws: WebSocket;
+  clientId: string;
+  name: string;
+  role: 'host' | 'participant' | 'waiting';
+  channelType: ServiceType;
+  channelId: string;
+  meta: Record<string, unknown>;
+}
+
+const channels = new Map<string, Map<string, SocketClient>>();
+
+function getChannelKey(type: ServiceType, id: string): string {
+  return `${type}:${id}`;
+}
+
+function broadcastToChannel(
+  channelKey: string,
+  payload: Record<string, unknown>,
+  excludeClientId?: string,
+  onlyRoles?: Array<'host' | 'participant' | 'waiting'>
+): void {
+  const members = channels.get(channelKey);
+  if (!members) return;
+  const serialized = JSON.stringify(payload);
+  for (const [cid, client] of members.entries()) {
+    if (excludeClientId && cid === excludeClientId) continue;
+    if (onlyRoles && !onlyRoles.includes(client.role)) continue;
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(serialized);
+    }
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  // 1. Ecosystem Public Runtime Config
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      domain: AUTH0_DOMAIN,
+      clientId: AUTH0_CLIENT_ID,
+      audience: process.env.VITE_AUTH0_AUDIENCE || '',
+      talkDomain: process.env.VITE_TALK_DOMAIN || 'talk.vz.gay',
+      roomDomain: process.env.VITE_ROOM_DOMAIN || 'room.vz.gay',
+      castDomain: process.env.VITE_CAST_DOMAIN || 'cast.vz.gay',
+      portalUrl: 'https://vz.gay/services',
+    });
+  });
+
+  // 2. ICE Credentials Endpoint (called ONLY on explicit media / call start)
+  app.post('/api/rtc/turn-credentials', async (_req, res) => {
+    const turnId = process.env.TURN_SERVICE_ID;
+    const turnToken = process.env.TURN_SERVICE_TOKEN;
+
+    if (turnId && turnToken) {
+      try {
+        const cfRes = await fetch(
+          `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnId)}/credentials/generate-ice-servers`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${turnToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ttl: 86400 }),
+          }
+        );
+        if (cfRes.ok) {
+          const data = (await cfRes.json()) as { iceServers?: unknown };
+          return res.json({
+            iceServers: data.iceServers ?? [{ urls: 'stun:stun.cloudflare.com:3478' }],
+          });
+        }
+      } catch {
+        // Fallback to STUN below
+      }
+    }
+
+    return res.json({
+      iceServers: [
+        { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:stun.l.google.com:19302' },
+      ],
+    });
+  });
+
+  // 3. Managed Links — Public Directory & Safe Resolver
+  app.get('/api/links/public', (req, res) => {
+    const service = req.query.service;
+    const publicLinks = filterPublicDirectoryItems(managedLinksStore)
+      .filter((l) => l.isActive)
+      .filter((l) => !service || l.service === service)
+      .map(toLinkDescriptor);
+    res.json({ links: publicLinks });
+  });
+
+  app.get('/api/links/resolve/:service/:slug', (req, res) => {
+    const service = req.params.service as ServiceType;
+    const slug = normalizeRoomCode(req.params.slug);
+    const found = managedLinksStore.find((l) => l.service === service && l.slug === slug);
+    if (!found) {
+      // Unregistered ad-hoc code: Talk requires Auth0, Room allows Guest + Nickname
+      return res.json({
+        found: false,
+        descriptor: {
+          id: `adhoc-${service}-${slug}`,
+          service,
+          slug,
+          title: service === 'talk' ? `Panggilan ${slug}` : `Ruang ${slug}`,
+          description: '',
+          visibility: 'unlisted',
+          accessMode: 'open',
+          hasPin: false,
+          waitingRoomEnabled: false,
+          allowlistEnabled: false,
+          ownerName: 'Sesi Instan',
+          isActive: true,
+          isExpired: false,
+          requiresAuth: service === 'talk',
+          guestAllowed: service !== 'talk',
+        } satisfies LinkPublicDescriptor,
+      });
+    }
+    res.json({ found: true, descriptor: toLinkDescriptor(found) });
+  });
+
+  // 4. Managed Links — Server-Side Hybrid Access Verification
+  app.post('/api/links/verify/:service/:slug', async (req: Request, res: Response) => {
+    const service = req.params.service as ServiceType;
+    const slug = normalizeRoomCode(req.params.slug);
+    const { pin, guestNickname } = (req.body ?? {}) as { pin?: string; guestNickname?: string };
+
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const found = managedLinksStore.find((l) => l.service === service && l.slug === slug);
+
+    if (!found) {
+      const decision = evaluateLinkAccess(
+        {
+          service,
+          visibility: 'unlisted',
+          accessMode: 'open',
+          hasPin: false,
+          waitingRoomEnabled: false,
+          allowedEmails: [],
+          isActive: true,
+          expiresAt: null,
+        },
+        {
+          isAuthenticated: Boolean(verifiedUser),
+          userEmail: verifiedUser?.email,
+          guestNickname,
+        }
+      );
+      return res.status(decision.allowed ? 200 : 403).json({
+        decision,
+        verifiedUser: verifiedUser ? { name: verifiedUser.name, email: verifiedUser.email } : null,
+      });
+    }
+
+    const pinValid = found.hasPin
+      ? typeof pin === 'string' && pin.trim().length > 0
+        ? verifyPinHash(pin, found.pinHash)
+        : undefined
+      : undefined;
+
+    const decision = evaluateLinkAccess(found, {
+      isAuthenticated: Boolean(verifiedUser),
+      userEmail: verifiedUser?.email,
+      guestNickname,
+      pinValid,
+    });
+
+    if (decision.allowed) {
+      found.visitCount += 1;
+    }
+
+    const statusCode =
+      decision.allowed || decision.status === 'waiting_room'
+        ? 200
+        : decision.status === 'require_auth'
+          ? 401
+          : 403;
+
+    return res.status(statusCode).json({
+      decision,
+      descriptor: toLinkDescriptor(found),
+      isHost: Boolean(verifiedUser && (verifiedUser.sub === found.ownerSub || verifiedUser.email === found.ownerEmail)),
+    });
+  });
+
+  // 5. Managed Links — Authenticated Dashboard CRUD (Requires Verified Auth0 SSO)
+  app.get('/api/links/mine', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Silakan masuk dengan akun vz.gay (Auth0 SSO) untuk mengelola tautan.' });
+    }
+    const mine = managedLinksStore
+      .filter((l) => l.ownerSub === verifiedUser.sub || l.ownerEmail === verifiedUser.email)
+      .map(toPublicLink);
+    return res.json({ links: mine });
+  });
+
+  app.post('/api/links', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk membuat tautan baru.' });
+    }
+
+    const body = (req.body ?? {}) as {
+      service?: ServiceType;
+      slug?: string;
+      title?: string;
+      description?: string;
+      visibility?: LinkVisibility;
+      accessMode?: AccessMode;
+      pin?: string;
+      waitingRoomEnabled?: boolean;
+      allowedEmails?: string | string[];
+      expiresAt?: string | null;
+    };
+
+    const service: ServiceType =
+      body.service === 'talk' || body.service === 'room' || body.service === 'cast'
+        ? body.service
+        : 'room';
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (title.length < 3) {
+      return res.status(400).json({ error: 'Judul tautan minimal 3 karakter.' });
+    }
+
+    const rawSlug = typeof body.slug === 'string' && body.slug.trim() ? body.slug : title;
+    const slug = normalizeRoomCode(rawSlug);
+    if (slug.length < 3) {
+      return res.status(400).json({ error: 'Slug tautan minimal 3 karakter huruf/angka.' });
+    }
+    if (managedLinksStore.some((l) => l.service === service && l.slug === slug)) {
+      return res.status(409).json({ error: `Slug "${slug}" sudah dipakai pada layanan ini.` });
+    }
+
+    // Talk 1:1 cannot be publicly indexed (always unlisted or private)
+    let visibility: LinkVisibility =
+      body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private'
+        ? body.visibility
+        : 'unlisted';
+    if (service === 'talk' && visibility === 'public') {
+      visibility = 'unlisted';
+    }
+
+    const allowedEmails = Array.isArray(body.allowedEmails)
+      ? parseAllowlistEmails(body.allowedEmails.join(','))
+      : typeof body.allowedEmails === 'string'
+        ? parseAllowlistEmails(body.allowedEmails)
+        : [];
+
+    const rawPin = typeof body.pin === 'string' ? body.pin.trim() : '';
+    if (rawPin && (rawPin.length < 4 || rawPin.length > 16)) {
+      return res.status(400).json({ error: 'PIN harus terdiri dari 4 hingga 16 karakter.' });
+    }
+
+    const waitingRoomEnabled = Boolean(body.waitingRoomEnabled && service === 'room');
+    let accessMode: AccessMode = 'open';
+    if (visibility === 'private') {
+      if (allowedEmails.length > 0) accessMode = 'allowlist';
+      else if (rawPin) accessMode = 'pin';
+      else if (waitingRoomEnabled) accessMode = 'waiting_room';
+      else accessMode = 'sso_only';
+    }
+
+    const created: ManagedLinkInternal = {
+      id: `lnk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      service,
+      slug,
+      title,
+      description: typeof body.description === 'string' ? body.description.trim().slice(0, 280) : '',
+      visibility,
+      accessMode,
+      hasPin: Boolean(rawPin && visibility === 'private'),
+      pinHash: rawPin && visibility === 'private' ? hashPin(rawPin) : null,
+      waitingRoomEnabled: visibility === 'private' && waitingRoomEnabled,
+      allowedEmails: visibility === 'private' ? allowedEmails : [],
+      ownerSub: verifiedUser.sub,
+      ownerName: verifiedUser.name,
+      ownerEmail: verifiedUser.email,
+      isActive: true,
+      expiresAt: typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt : null,
+      createdAt: new Date().toISOString(),
+      visitCount: 0,
+    };
+
+    managedLinksStore.unshift(created);
+    return res.status(201).json({ link: toPublicLink(created) });
+  });
+
+  app.patch('/api/links/:id', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengubah tautan.' });
+    }
+    const target = managedLinksStore.find((l) => l.id === req.params.id);
+    if (!target) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
+    if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengubah tautan ini.' });
+    }
+
+    const body = (req.body ?? {}) as {
+      title?: string;
+      description?: string;
+      visibility?: LinkVisibility;
+      pin?: string;
+      clearPin?: boolean;
+      waitingRoomEnabled?: boolean;
+      allowedEmails?: string | string[];
+      isActive?: boolean;
+      expiresAt?: string | null;
+    };
+
+    if (typeof body.title === 'string' && body.title.trim().length >= 3) {
+      target.title = body.title.trim();
+    }
+    if (typeof body.description === 'string') {
+      target.description = body.description.trim().slice(0, 280);
+    }
+    if (typeof body.isActive === 'boolean') {
+      target.isActive = body.isActive;
+    }
+    if (body.visibility === 'public' || body.visibility === 'unlisted' || body.visibility === 'private') {
+      target.visibility = target.service === 'talk' && body.visibility === 'public' ? 'unlisted' : body.visibility;
+    }
+    if (body.clearPin) {
+      target.hasPin = false;
+      target.pinHash = null;
+    } else if (typeof body.pin === 'string' && body.pin.trim()) {
+      const p = body.pin.trim();
+      if (p.length < 4 || p.length > 16) {
+        return res.status(400).json({ error: 'PIN harus 4–16 karakter.' });
+      }
+      target.hasPin = true;
+      target.pinHash = hashPin(p);
+    }
+    if (typeof body.waitingRoomEnabled === 'boolean' && target.service === 'room') {
+      target.waitingRoomEnabled = body.waitingRoomEnabled;
+    }
+    if (body.allowedEmails !== undefined) {
+      target.allowedEmails = Array.isArray(body.allowedEmails)
+        ? parseAllowlistEmails(body.allowedEmails.join(','))
+        : parseAllowlistEmails(body.allowedEmails);
+    }
+    if (body.expiresAt !== undefined) {
+      target.expiresAt = body.expiresAt && body.expiresAt.trim() ? body.expiresAt : null;
+    }
+
+    if (target.visibility !== 'private') {
+      target.accessMode = 'open';
+      target.hasPin = false;
+      target.pinHash = null;
+      target.waitingRoomEnabled = false;
+      target.allowedEmails = [];
+    } else if (target.allowedEmails.length > 0) {
+      target.accessMode = 'allowlist';
+    } else if (target.hasPin) {
+      target.accessMode = 'pin';
+    } else if (target.waitingRoomEnabled) {
+      target.accessMode = 'waiting_room';
+    } else {
+      target.accessMode = 'sso_only';
+    }
+
+    return res.json({ link: toPublicLink(target) });
+  });
+
+  app.delete('/api/links/:id', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menghapus tautan.' });
+    }
+    const idx = managedLinksStore.findIndex((l) => l.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tautan tidak ditemukan.' });
+    const target = managedLinksStore[idx];
+    if (target.ownerSub !== verifiedUser.sub && target.ownerEmail !== verifiedUser.email) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus tautan ini.' });
+    }
+    managedLinksStore.splice(idx, 1);
+    return res.json({ deleted: true, id: target.id });
+  });
+
+  // 6. VZ Cast Public Directory & Direct Episode Lookup
+  app.get('/api/cast/episodes', (_req, res) => {
+    // Public directory strictly returns ONLY visibility === 'public'
+    res.json({ episodes: filterPublicDirectoryItems(episodesStore) });
+  });
+
+  app.get('/api/cast/episodes/:slug', (req, res) => {
+    const slug = normalizeRoomCode(req.params.slug);
+    const ep = episodesStore.find((item) => item.slug === slug || item.id === req.params.slug);
+    if (!ep) return res.status(404).json({ error: 'Episode tidak ditemukan.' });
+    return res.json({ episode: ep });
+  });
+
+  app.post('/api/cast/episodes', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res
+        .status(401)
+        .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat menerbitkan episode podcast.' });
+    }
+
+    const { title, showName, description, category, durationSec, format, fileSizeMb, visibility } =
+      req.body ?? {};
+    if (typeof title !== 'string' || title.trim().length < 3) {
+      return res.status(400).json({ error: 'Judul episode minimal 3 karakter.' });
+    }
+
+    const covers = [COVER_EDGE, COVER_MIC, COVER_WAVE];
+    const slug = normalizeRoomCode(title) || `episode-${Date.now().toString(36)}`;
+    const fmt: 'OPUS' | 'M4A' | 'MP3' =
+      format === 'M4A' || format === 'MP3' || format === 'OPUS' ? format : 'OPUS';
+    const vis: LinkVisibility =
+      visibility === 'public' || visibility === 'unlisted' || visibility === 'private'
+        ? visibility
+        : 'public';
+
+    const newEpisode: CastEpisode = {
+      id: `ep-${Date.now().toString(36)}`,
+      slug,
+      title: title.trim(),
+      showName: typeof showName === 'string' && showName.trim() ? showName.trim() : 'Studio VZ Cast',
+      hostName: verifiedUser.name,
+      ownerSub: verifiedUser.sub,
+      description:
+        typeof description === 'string' && description.trim()
+          ? description.trim()
+          : 'Episode audio yang diterbitkan melalui VZ Cast.',
+      category: typeof category === 'string' && category.trim() ? category.trim() : 'Produk & Desain',
+      visibility: vis,
+      accessMode: vis === 'private' ? 'sso_only' : 'open',
+      publishedAt: new Date().toISOString().slice(0, 10),
+      durationSec: Number.isFinite(Number(durationSec)) ? Math.max(60, Number(durationSec)) : 1200,
+      fileSizeMb: Number.isFinite(Number(fileSizeMb)) ? Math.max(1, Number(fileSizeMb)) : 14.5,
+      format: fmt,
+      coverUrl: covers[episodesStore.length % covers.length],
+      plays: 1,
+      synthSeed: episodesStore.length,
+    };
+
+    episodesStore.unshift(newEpisode);
+
+    // Also register into Managed Links so owner can edit visibility/access in Dashboard
+    managedLinksStore.unshift({
+      id: `lnk-${newEpisode.id}`,
+      service: 'cast',
+      slug: newEpisode.slug,
+      title: newEpisode.title,
+      description: newEpisode.description,
+      visibility: vis,
+      accessMode: vis === 'private' ? 'sso_only' : 'open',
+      hasPin: false,
+      pinHash: null,
+      waitingRoomEnabled: false,
+      allowedEmails: [],
+      ownerSub: verifiedUser.sub,
+      ownerName: verifiedUser.name,
+      ownerEmail: verifiedUser.email,
+      isActive: true,
+      expiresAt: null,
+      createdAt: new Date().toISOString(),
+      visitCount: 0,
+    });
+
+    return res.status(201).json({ episode: newEpisode });
+  });
+
+  app.post('/api/cast/episodes/:id/play', (req, res) => {
+    const ep = episodesStore.find((item) => item.id === req.params.id);
+    if (!ep) return res.status(404).json({ error: 'Episode tidak ditemukan.' });
+    ep.plays += 1;
+    return res.json({ id: ep.id, plays: ep.plays });
+  });
+
+  // 7. VZ Cast Podcast 2.0 RSS XML Feed (Strictly PUBLIC episodes only)
+  app.get('/api/cast/rss.xml', (_req, res) => {
+    const r2Base = process.env.CAST_R2_PUBLIC_URL || 'https://media.cast.vz.gay';
+    const publicEpisodes = filterPublicDirectoryItems(episodesStore);
+    const itemsXml = publicEpisodes
+      .map(
+        (ep) => `    <item>
+      <title>${escapeXml(ep.title)}</title>
+      <link>https://cast.vz.gay/e/${escapeXml(ep.slug)}</link>
+      <guid isPermaLink="false">${escapeXml(ep.id)}</guid>
+      <pubDate>${new Date(ep.publishedAt).toUTCString()}</pubDate>
+      <description>${escapeXml(ep.description)}</description>
+      <itunes:author>${escapeXml(ep.hostName)}</itunes:author>
+      <itunes:duration>${ep.durationSec}</itunes:duration>
+      <enclosure url="${escapeXml(`${r2Base}/episodes/${ep.slug}.${ep.format.toLowerCase()}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
+    </item>`
+      )
+      .join('\n');
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>VZ Cast — Direktori Podcast Ekosistem vz.gay</title>
+    <link>https://cast.vz.gay</link>
+    <language>id-ID</language>
+    <description>Katalog publik episode audio dan arsip siaran interaktif dari cast.vz.gay.</description>
+    <itunes:author>PT Galeri Langkah Bahagia Yuwana (galbay)</itunes:author>
+${itemsXml}
+  </channel>
+</rss>`;
+    res.setHeader('Content-Type', 'application/rss+xml; charset=utf-8');
+    res.send(xml);
+  });
+
+  // 8. VZ Cast Public Live Spaces (Create requires verified Auth0 SSO)
+  app.get('/api/cast/spaces', (_req, res) => {
+    res.json({ spaces: filterPublicDirectoryItems(liveSpacesStore) });
+  });
+
+  app.post('/api/cast/spaces', async (req, res) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res
+        .status(401)
+        .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat memulai siaran podcast live.' });
+    }
+
+    const { title, topic, isRecording, visibility } = req.body ?? {};
+    if (typeof title !== 'string' || title.trim().length < 3) {
+      return res.status(400).json({ error: 'Judul ruang siaran minimal 3 karakter.' });
+    }
+    const vis: LinkVisibility =
+      visibility === 'public' || visibility === 'unlisted' || visibility === 'private'
+        ? visibility
+        : 'public';
+    const slug = normalizeRoomCode(title) || `siaran-${Date.now().toString(36)}`;
+
+    const created: CastLiveSpace = {
+      id: `space-${Date.now().toString(36)}`,
+      slug,
+      title: title.trim(),
+      topic: typeof topic === 'string' && topic.trim() ? topic.trim() : 'Diskusi Terbuka · VZ Cast',
+      hostName: verifiedUser.name,
+      ownerSub: verifiedUser.sub,
+      visibility: vis,
+      accessMode: vis === 'private' ? 'sso_only' : 'open',
+      startedAt: new Date().toISOString(),
+      isRecording: Boolean(isRecording),
+      listenersCount: 1,
+      speakers: [
+        {
+          id: `sp-${Date.now().toString(36)}`,
+          name: verifiedUser.name,
+          role: 'host',
+          micOn: false, // Opt-in mic starts OFF
+          isSpeaking: false,
+          handRaised: false,
+          accentColor: '#2563EB',
+        },
+      ],
+    };
+
+    liveSpacesStore.unshift(created);
+    return res.status(201).json({ space: created });
+  });
+
+  // Mount Vite dev middleware or production static assets
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const reqUrl = new URL(request.url || '/', 'http://localhost:3000');
+    const match = reqUrl.pathname.match(/^\/ws\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
+    if (!match) {
+      socket.destroy();
+      return;
+    }
+
+    const channelType = match[1] as ServiceType;
+    const channelId = match[2];
+    const clientId = reqUrl.searchParams.get('clientId') || `u-${Math.random().toString(36).slice(2, 8)}`;
+    const name = reqUrl.searchParams.get('name') || 'Peserta';
+    const rawRole = reqUrl.searchParams.get('role');
+    const role: 'host' | 'participant' | 'waiting' =
+      rawRole === 'host' || rawRole === 'waiting' ? rawRole : 'participant';
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      const channelKey = getChannelKey(channelType, channelId);
+      if (!channels.has(channelKey)) {
+        channels.set(channelKey, new Map());
+      }
+      const members = channels.get(channelKey)!;
+      const client: SocketClient = {
+        ws,
+        clientId,
+        name,
+        role,
+        channelType,
+        channelId,
+        meta: { micOn: false, camOn: false, handRaised: false },
+      };
+      members.set(clientId, client);
+
+      if (role === 'waiting') {
+        // Notify hosts in the room that a guest is knocking in Waiting Room
+        broadcastToChannel(
+          channelKey,
+          {
+            type: 'waiting-knock',
+            clientId,
+            name,
+            requestedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+          },
+          clientId,
+          ['host', 'participant']
+        );
+      } else {
+        const activePeers = Array.from(members.values())
+          .filter((m) => m.role !== 'waiting')
+          .map((m) => ({ clientId: m.clientId, name: m.name, role: m.role, meta: m.meta }));
+        const waitingList = Array.from(members.values())
+          .filter((m) => m.role === 'waiting')
+          .map((m) => ({
+            clientId: m.clientId,
+            name: m.name,
+            requestedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+          }));
+
+        ws.send(
+          JSON.stringify({
+            type: 'init',
+            channelType,
+            channelId,
+            clientId,
+            peers: activePeers,
+            waitingList,
+          })
+        );
+
+        broadcastToChannel(
+          channelKey,
+          { type: 'peer-joined', clientId, name, role, meta: client.meta },
+          clientId,
+          ['host', 'participant']
+        );
+      }
+
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          const msgType = typeof msg.type === 'string' ? msg.type : '';
+
+          // Host admits or denies a waiting-room guest
+          if ((msgType === 'admit-guest' || msgType === 'deny-guest') && typeof msg.targetId === 'string') {
+            const guest = members.get(msg.targetId);
+            if (!guest) return;
+            if (msgType === 'admit-guest') {
+              guest.role = 'participant';
+              if (guest.ws.readyState === WebSocket.OPEN) {
+                guest.ws.send(JSON.stringify({ type: 'waiting-admitted' }));
+              }
+              broadcastToChannel(
+                channelKey,
+                { type: 'peer-joined', clientId: guest.clientId, name: guest.name, role: 'participant', meta: guest.meta },
+                guest.clientId,
+                ['host', 'participant']
+              );
+            } else {
+              if (guest.ws.readyState === WebSocket.OPEN) {
+                guest.ws.send(JSON.stringify({ type: 'waiting-denied' }));
+              }
+              members.delete(guest.clientId);
+            }
+            return;
+          }
+
+          if (client.role === 'waiting') return;
+
+          if (msgType === 'state-update' && msg.meta && typeof msg.meta === 'object') {
+            client.meta = { ...client.meta, ...(msg.meta as Record<string, unknown>) };
+            broadcastToChannel(
+              channelKey,
+              { type: 'state-update', clientId, name: client.name, meta: client.meta },
+              clientId,
+              ['host', 'participant']
+            );
+            return;
+          }
+
+          if (msgType === 'chat' && typeof msg.text === 'string' && msg.text.trim()) {
+            const chatPayload = {
+              type: 'chat',
+              id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              senderId: clientId,
+              senderName: client.name,
+              text: msg.text.trim().slice(0, 500),
+              timestamp: new Date().toLocaleTimeString('id-ID', {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+            };
+            broadcastToChannel(channelKey, chatPayload, undefined, ['host', 'participant']);
+            return;
+          }
+
+          if (msgType === 'reaction' && typeof msg.emoji === 'string') {
+            broadcastToChannel(
+              channelKey,
+              {
+                type: 'reaction',
+                id: `rx-${Date.now().toString(36)}`,
+                emoji: msg.emoji.slice(0, 8),
+                senderName: client.name,
+              },
+              undefined,
+              ['host', 'participant']
+            );
+            return;
+          }
+
+          if (msgType === 'offer' || msgType === 'answer' || msgType === 'ice-candidate' || msgType === 'hangup') {
+            const targetId = typeof msg.targetId === 'string' ? msg.targetId : undefined;
+            if (targetId) {
+              const target = members.get(targetId);
+              if (target && target.ws.readyState === WebSocket.OPEN) {
+                target.ws.send(JSON.stringify({ ...msg, fromId: clientId, fromName: client.name }));
+              }
+            } else {
+              broadcastToChannel(
+                channelKey,
+                { ...msg, fromId: clientId, fromName: client.name },
+                clientId,
+                ['host', 'participant']
+              );
+            }
+          }
+        } catch {
+          // Ignore malformed JSON frames
+        }
+      });
+
+      ws.on('close', () => {
+        members.delete(clientId);
+        broadcastToChannel(
+          channelKey,
+          { type: client.role === 'waiting' ? 'waiting-left' : 'peer-left', clientId, name: client.name },
+          undefined,
+          ['host', 'participant']
+        );
+        if (members.size === 0) {
+          channels.delete(channelKey);
+        }
+      });
+    });
+  });
+
+  const PORT = Number(process.env.PORT) || 3000;
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`[VZ Talk, Room & Cast] Listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

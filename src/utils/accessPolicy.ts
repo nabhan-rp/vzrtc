@@ -1,0 +1,188 @@
+import type { AccessMode, LinkVisibility, ServiceType } from '../types/rtc';
+
+export interface AccessPolicySpec {
+  service: ServiceType;
+  visibility: LinkVisibility;
+  accessMode: AccessMode;
+  hasPin: boolean;
+  waitingRoomEnabled: boolean;
+  allowedEmails: string[];
+  isActive: boolean;
+  expiresAt: string | null;
+}
+
+export interface AccessEvaluationInput {
+  isAuthenticated: boolean;
+  userEmail?: string | null;
+  guestNickname?: string;
+  pinValid?: boolean;
+  now?: Date;
+}
+
+export type AccessDecisionStatus =
+  | 'allowed'
+  | 'waiting_room'
+  | 'require_auth'
+  | 'require_nickname'
+  | 'require_pin'
+  | 'invalid_pin'
+  | 'not_in_allowlist'
+  | 'inactive'
+  | 'expired';
+
+export interface AccessDecision {
+  status: AccessDecisionStatus;
+  allowed: boolean;
+  reason: string;
+}
+
+/**
+ * Determines whether a given link requires Auth0 SSO login before entry.
+ * Rules confirmed with product owner:
+ * 1. VZ Talk (1:1): ALWAYS requires Auth0 login for both caller & callee (Google Duo model).
+ * 2. VZ Room & VZ Cast:
+ *    - Public & Unlisted: Guests allowed (with Nickname for Room).
+ *    - Private with PIN or Waiting Room (and no Allowlist): Guests allowed (Zoom/Meet/Teams hybrid).
+ *    - Private with SSO-Only or Email Allowlist: Auth0 login strictly required.
+ */
+export function doesLinkRequireAuth(spec: Pick<AccessPolicySpec, 'service' | 'visibility' | 'accessMode' | 'hasPin' | 'waitingRoomEnabled' | 'allowedEmails'>): boolean {
+  if (spec.service === 'talk') {
+    return true;
+  }
+  if (spec.visibility !== 'private') {
+    return false;
+  }
+  if (spec.accessMode === 'allowlist' || spec.allowedEmails.length > 0) {
+    return true;
+  }
+  if (spec.accessMode === 'sso_only') {
+    return true;
+  }
+  // Private link protected by PIN or Waiting Room allows guests (Zoom / Meet / Teams hybrid)
+  if (spec.accessMode === 'pin' || spec.accessMode === 'waiting_room' || spec.hasPin || spec.waitingRoomEnabled) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Evaluates whether a caller/visitor may enter a managed link, wait in Waiting Room,
+ * or must authenticate / provide a PIN / provide a Nickname.
+ */
+export function evaluateLinkAccess(
+  spec: AccessPolicySpec,
+  input: AccessEvaluationInput
+): AccessDecision {
+  if (!spec.isActive) {
+    return {
+      status: 'inactive',
+      allowed: false,
+      reason: 'Tautan ini telah dinonaktifkan oleh pemiliknya.',
+    };
+  }
+
+  if (spec.expiresAt) {
+    const nowMs = (input.now ?? new Date()).getTime();
+    const expMs = Date.parse(spec.expiresAt);
+    if (!Number.isNaN(expMs) && nowMs > expMs) {
+      return {
+        status: 'expired',
+        allowed: false,
+        reason: 'Masa berlaku tautan ini telah berakhir.',
+      };
+    }
+  }
+
+  const requiresAuth = doesLinkRequireAuth(spec);
+  if (requiresAuth && !input.isAuthenticated) {
+    return {
+      status: 'require_auth',
+      allowed: false,
+      reason:
+        spec.service === 'talk'
+          ? 'Panggilan 1:1 VZ Talk mewajibkan login akun vz.gay (Auth0 SSO) untuk kedua pihak.'
+          : 'Tautan pribadi ini mewajibkan login akun vz.gay (Auth0 SSO).',
+    };
+  }
+
+  // Email SSO Allowlist check
+  if (spec.visibility === 'private' && (spec.accessMode === 'allowlist' || spec.allowedEmails.length > 0)) {
+    const normalizedAllowed = spec.allowedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean);
+    const visitorEmail = (input.userEmail || '').trim().toLowerCase();
+    if (!visitorEmail || !normalizedAllowed.includes(visitorEmail)) {
+      return {
+        status: 'not_in_allowlist',
+        allowed: false,
+        reason: 'Email akun Anda belum terdaftar dalam daftar undangan (Allowlist) ruang ini.',
+      };
+    }
+  }
+
+  // Guest nickname requirement for VZ Room
+  if (spec.service === 'room' && !input.isAuthenticated) {
+    const nick = (input.guestNickname || '').trim();
+    if (nick.length < 2) {
+      return {
+        status: 'require_nickname',
+        allowed: false,
+        reason: 'Masukkan nama panggilan (minimal 2 karakter) untuk bergabung sebagai tamu.',
+      };
+    }
+  }
+
+  // PIN verification for PIN-protected private links
+  if (spec.visibility === 'private' && (spec.accessMode === 'pin' || spec.hasPin)) {
+    if (input.pinValid === undefined) {
+      return {
+        status: 'require_pin',
+        allowed: false,
+        reason: 'Masukkan kode PIN akses yang diberikan oleh penyelenggara.',
+      };
+    }
+    if (!input.pinValid) {
+      return {
+        status: 'invalid_pin',
+        allowed: false,
+        reason: 'Kode PIN tidak sesuai. Periksa kembali kode dari penyelenggara.',
+      };
+    }
+  }
+
+  // Waiting Room check (host approval required before entering active stage)
+  if (spec.service === 'room' && spec.visibility === 'private' && (spec.accessMode === 'waiting_room' || spec.waitingRoomEnabled)) {
+    return {
+      status: 'waiting_room',
+      allowed: false,
+      reason: 'Menunggu persetujuan Host di Ruang Tunggu.',
+    };
+  }
+
+  return {
+    status: 'allowed',
+    allowed: true,
+    reason: 'Akses disetujui.',
+  };
+}
+
+/**
+ * Only items explicitly marked as 'public' appear in Public Directories and Podcast 2.0 RSS feeds.
+ */
+export function filterPublicDirectoryItems<T extends { visibility: LinkVisibility }>(items: T[]): T[] {
+  return items.filter((item) => item.visibility === 'public');
+}
+
+/**
+ * Normalizes comma/newline separated allowlist email strings into deduplicated lowercase emails.
+ */
+export function parseAllowlistEmails(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\n,;]+/)) {
+    const cleaned = part.trim().toLowerCase();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned) && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
+}
