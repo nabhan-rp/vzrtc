@@ -72,7 +72,7 @@ export function Footer({ onNavigate }: FooterProps) {
             onClick={(e) => handleClick(e, 'changelog')}
             className="hover:text-slate-900 dark:hover:text-white transition-colors font-mono text-xs cursor-pointer"
           >
-            v0.2.0-dev
+            v0.3.0-dev
           </a>
           <a
             href="https://vz.gay/services"

@@ -14,13 +14,9 @@ import {
 } from 'lucide-react';
 import type { ServiceType, ServiceView } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
+import { usePwaInstall } from '../context/PwaInstallContext';
 import type { RtcAppIdentity } from '../utils/ogSvgGenerator';
 import { resolveServiceNavigationAction } from '../utils/routing';
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
-}
 
 interface TopBarProps {
   activeView: ServiceView;
@@ -31,9 +27,9 @@ interface TopBarProps {
 
 export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }: TopBarProps) {
   const { lang, user, isAuthenticated } = useAuth0Vz();
+  const { isInstalled, triggerInstall } = usePwaInstall();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -48,17 +44,11 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
         setMobileMenuOpen(false);
       }
     };
-    const onBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredInstallPrompt(e as BeforeInstallPromptEvent);
-    };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
-    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     return () => {
       document.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKey);
-      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
     };
   }, []);
 
@@ -171,11 +161,9 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
   };
 
   const handleInstallPwa = async () => {
-    if (!deferredInstallPrompt) return;
-    await deferredInstallPrompt.prompt();
-    await deferredInstallPrompt.userChoice;
-    setDeferredInstallPrompt(null);
     setSwitcherOpen(false);
+    setMobileMenuOpen(false);
+    await triggerInstall(brandLabel, activeBrandKey);
   };
 
   return (
@@ -242,14 +230,16 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                     </a>
                   );
                 })}
-                {deferredInstallPrompt && (
+                {!isInstalled && (
                   <button
                     type="button"
                     onClick={() => void handleInstallPwa()}
                     className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/10 transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5 shrink-0" />
-                    <span>Pasang Aplikasi {brandLabel} (PWA)</span>
+                    <span>
+                      {lang === 'id' ? `Pasang ${brandLabel} (PWA)` : `Install ${brandLabel} (PWA)`}
+                    </span>
                   </button>
                 )}
                 <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732]">
@@ -312,8 +302,23 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
           })}
         </nav>
 
-        {/* Zone 3: Single Primary Auth0 Account Button + Mobile Drawer Toggle */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Zone 3: Install PWA Utility + Primary Auth0 Account Button + Mobile Drawer Toggle */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {!isInstalled && (
+            <button
+              type="button"
+              onClick={() => void handleInstallPwa()}
+              aria-label={
+                lang === 'id' ? `Pasang aplikasi ${brandLabel}` : `Install ${brandLabel} app`
+              }
+              title={lang === 'id' ? `Pasang ${brandLabel} sebagai aplikasi` : `Install ${brandLabel}`}
+              className="inline-flex items-center justify-center gap-1.5 h-10 px-2.5 sm:px-3.5 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] hover:text-slate-900 dark:hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+              <span className="hidden sm:inline">{lang === 'id' ? 'Pasang' : 'Install'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenAccount}
@@ -324,7 +329,7 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                   ? 'Masuk ke VZ RTC'
                   : 'Sign in to VZ RTC'
             }
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>
@@ -385,9 +390,23 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                 onClick={(e) => handleLink(e, 'changelog')}
                 className="block px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#161A23]"
               >
-                Changelog (v0.2.0-dev)
+                Changelog (v0.3.0-dev)
               </a>
             </>
+          )}
+          {!isInstalled && (
+            <div className="pt-2 mt-1 border-t border-slate-200 dark:border-[#232732]">
+              <button
+                type="button"
+                onClick={() => void handleInstallPwa()}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-blue-500/35 bg-blue-600/10 text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/15 transition-colors cursor-pointer"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>
+                  {lang === 'id' ? `Pasang Aplikasi ${brandLabel}` : `Install ${brandLabel} App`}
+                </span>
+              </button>
+            </div>
           )}
         </nav>
       )}

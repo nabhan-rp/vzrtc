@@ -121,7 +121,7 @@ export function computeRtcSeoMetadata(params: {
 
   const robots = resolveRobotsMeta(view, episode ? episode.visibility : activeVisibility);
   const faviconUrl = `/api/app-icon.svg?app=${meta.key}&v=2`;
-  const appleTouchIconUrl = `/api/app-icon.svg?app=${meta.key}&maskable=1&v=2`;
+  const appleTouchIconUrl = `/pwa-icons/${meta.key}-180.png`;
   const manifestUrl = `/manifest.webmanifest?app=${meta.key}`;
   const ogImageUrl = `${origin}/api/og-card.svg?app=${encodeURIComponent(meta.key)}&title=${encodeURIComponent(
     title.replace(/\s*\|\s*.*$/, '')

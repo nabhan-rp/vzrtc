@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import type { CastEpisode } from '../types/rtc';
 import {
@@ -12,6 +14,7 @@ import {
   renderOgCardSvg,
   resolveRtcAppIdentity,
 } from './ogSvgGenerator';
+import { detectPwaEnvironment } from './pwaPlatform';
 import {
   buildLlmsDiscoveryText,
   buildMultiSubdomainSitemapXml,
@@ -59,15 +62,33 @@ test('renderOgCardSvg generates 1200x630 social preview card with escaped title 
   assert.ok(og.includes('cast.vz.gay'));
 });
 
-test('buildSubdomainWebManifest produces valid per-subdomain PWA manifest', () => {
+test('buildSubdomainWebManifest produces valid per-subdomain PWA manifest with PNG & vector icons', () => {
   const manifest = buildSubdomainWebManifest('room.vz.gay') as {
     short_name: string;
     theme_color: string;
-    icons: Array<{ src: string; purpose: string }>;
+    icons: Array<{ src: string; type?: string; sizes?: string; purpose: string }>;
   };
   assert.equal(manifest.short_name, 'VZ Room');
   assert.equal(manifest.theme_color, '#4F46E5');
-  assert.ok(manifest.icons.some((i) => i.src.includes('app=room') && i.purpose === 'maskable'));
+  assert.ok(
+    manifest.icons.some(
+      (i) => i.src === '/pwa-icons/room-192.png' && i.type === 'image/png' && i.sizes === '192x192'
+    )
+  );
+  assert.ok(
+    manifest.icons.some(
+      (i) => i.src === '/pwa-icons/room-512.png' && i.type === 'image/png' && i.sizes === '512x512'
+    )
+  );
+  assert.ok(
+    manifest.icons.some(
+      (i) =>
+        i.src === '/pwa-icons/room-maskable-512.png' &&
+        i.type === 'image/png' &&
+        i.purpose === 'maskable'
+    )
+  );
+  assert.ok(manifest.icons.some((i) => i.src.includes('app=room') && i.type === 'image/svg+xml'));
 });
 
 test('computeRtcSeoMetadata and injectSsrSeoIntoHtml populate title, vector icon, OG card, and JSON-LD', () => {
@@ -103,6 +124,7 @@ test('computeRtcSeoMetadata and injectSsrSeoIntoHtml populate title, vector icon
   assert.equal(seo.appIdentity, 'cast');
   assert.equal(seo.robots, 'index, follow');
   assert.ok(seo.faviconUrl.includes('/api/app-icon.svg?app=cast&v=2'));
+  assert.equal(seo.appleTouchIconUrl, '/pwa-icons/cast-180.png');
   assert.ok(seo.jsonLd.some((node: Record<string, unknown>) => node['@type'] === 'PodcastEpisode'));
 
   const template = '<!doctype html><html><head><title>Old</title></head><body><div id="root"></div></body></html>';
@@ -111,6 +133,7 @@ test('computeRtcSeoMetadata and injectSsrSeoIntoHtml populate title, vector icon
   assert.ok(injected.includes('application/ld+json'));
   assert.ok(injected.includes('hreflang="id-ID"'));
   assert.ok(injected.includes('/api/og-card.svg?app=cast'));
+  assert.ok(injected.includes('/pwa-icons/cast-180.png'));
 });
 
 test('buildRobotsTxt, buildMultiSubdomainSitemapXml, and buildLlmsDiscoveryText expose AI crawler rules', () => {
@@ -179,3 +202,78 @@ test('sanitizeSsoReturnTo blocks open redirects and dangerous schemes while pres
   assert.equal(normalizeSsoEmail('  Admin@VZ.GAY '), 'admin@vz.gay');
   assert.equal(normalizeSsoEmail('not-an-email'), '');
 });
+
+test('detectPwaEnvironment identifies iOS Safari, iPadOS, Android Chrome, Desktop Edge/Firefox, standalone, and iframe', () => {
+  const iosSafari = detectPwaEnvironment({
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+    isStandalone: false,
+    isInIframe: false,
+  });
+  assert.equal(iosSafari.platform, 'ios');
+  assert.equal(iosSafari.browser, 'safari');
+  assert.equal(iosSafari.isStandalone, false);
+
+  const ipadOs = detectPwaEnvironment({
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+    maxTouchPoints: 5,
+    isStandalone: true,
+    isInIframe: false,
+  });
+  assert.equal(ipadOs.platform, 'ios');
+  assert.equal(ipadOs.browser, 'safari');
+  assert.equal(ipadOs.isStandalone, true);
+
+  const androidChrome = detectPwaEnvironment({
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+    isStandalone: false,
+    isInIframe: false,
+  });
+  assert.equal(androidChrome.platform, 'android');
+  assert.equal(androidChrome.browser, 'chrome');
+
+  const desktopEdge = detectPwaEnvironment({
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0',
+    isStandalone: false,
+    isInIframe: true,
+  });
+  assert.equal(desktopEdge.platform, 'desktop');
+  assert.equal(desktopEdge.browser, 'edge');
+  assert.equal(desktopEdge.isInIframe, true);
+
+  const desktopFirefox = detectPwaEnvironment({
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
+    isStandalone: false,
+    isInIframe: false,
+  });
+  assert.equal(desktopFirefox.platform, 'desktop');
+  assert.equal(desktopFirefox.browser, 'firefox');
+});
+
+test('public/sw.js and all 16 per-subdomain PWA PNG icons exist with valid PNG headers', () => {
+  const swPath = path.resolve(process.cwd(), 'public', 'sw.js');
+  assert.ok(fs.existsSync(swPath), 'public/sw.js must exist');
+  const swText = fs.readFileSync(swPath, 'utf8');
+  assert.ok(swText.includes('skipWaiting'));
+  assert.ok(swText.includes('/ws/'));
+  assert.ok(swText.includes('/api/'));
+
+  const apps = ['talk', 'room', 'cast', 'hub'];
+  const variants = ['180', '192', '512', 'maskable-512'];
+  for (const app of apps) {
+    for (const variant of variants) {
+      const iconPath = path.resolve(process.cwd(), 'public', 'pwa-icons', `${app}-${variant}.png`);
+      assert.ok(fs.existsSync(iconPath), `Missing PNG icon: ${app}-${variant}.png`);
+      const header = fs.readFileSync(iconPath).subarray(0, 8);
+      assert.deepEqual(
+        Array.from(header),
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        `Invalid PNG signature for ${app}-${variant}.png`
+      );
+    }
+  }
+});
+

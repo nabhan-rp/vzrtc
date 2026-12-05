@@ -47,6 +47,7 @@ import {
   buildSubdomainWebManifest,
   renderAppIconSvg,
   renderOgCardSvg,
+  resolveRtcAppIdentity,
 } from '../src/utils/ogSvgGenerator';
 import {
   buildLlmsDiscoveryText,
@@ -527,16 +528,39 @@ export default {
     }
 
     // 1c. Dynamic Vector App Icons (Favicon, Mobile Tab Icon, PWA Icon) & 1200x630 OpenGraph Card SVG
+    if (url.pathname === '/sw.js' && request.method === 'GET') {
+      const swAsset = await env.ASSETS.fetch(new Request(new URL('/sw.js', url.origin), { method: 'GET' }));
+      if (swAsset.ok) {
+        const headers = new Headers(swAsset.headers);
+        headers.set('Content-Type', 'application/javascript; charset=utf-8');
+        headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+        headers.set('Service-Worker-Allowed', '/');
+        return new Response(swAsset.body, { status: 200, headers });
+      }
+    }
+
+    if (url.pathname === '/apple-touch-icon.png' && request.method === 'GET') {
+      const identity = resolveRtcAppIdentity(url.searchParams.get('app'), url.hostname);
+      const pngReq = new Request(new URL(`/pwa-icons/${identity}-180.png`, url.origin), { method: 'GET' });
+      const pngRes = await env.ASSETS.fetch(pngReq);
+      if (pngRes.ok) {
+        const headers = new Headers(pngRes.headers);
+        headers.set('Content-Type', 'image/png');
+        headers.set('Cache-Control', 'public, max-age=86400');
+        headers.set('Vary', 'Host');
+        return new Response(pngRes.body, { status: 200, headers });
+      }
+    }
+
     if (
       (url.pathname === '/api/app-icon.svg' ||
         url.pathname === '/icon.svg' ||
         url.pathname === '/favicon.svg' ||
-        url.pathname === '/favicon.ico' ||
-        url.pathname === '/apple-touch-icon.png') &&
+        url.pathname === '/favicon.ico') &&
       request.method === 'GET'
     ) {
       const appKey = url.searchParams.get('app');
-      const maskable = url.searchParams.get('maskable') === '1' || url.pathname === '/apple-touch-icon.png';
+      const maskable = url.searchParams.get('maskable') === '1';
       const svg = renderAppIconSvg(appKey, { maskable, hostname: url.hostname });
       return new Response(svg, {
         headers: {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Auth0VzBridgeProvider } from './context/Auth0Context';
+import { PwaInstallProvider } from './context/PwaInstallContext';
 import { TopBar } from './components/TopBar';
 import { Footer } from './components/Footer';
 import { HubOverview } from './components/HubOverview';
@@ -10,9 +11,12 @@ import { DashboardView } from './components/DashboardView';
 import { GuideView } from './components/GuideView';
 import { ChangelogView } from './components/ChangelogView';
 import { AccountModal } from './components/AccountModal';
+import { PwaInstallGuideModal } from './components/PwaInstallGuideModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import type { LinkVisibility, ServiceType, ServiceView } from './types/rtc';
 import { vzAudioEngine } from './utils/audioSynth';
 import { rtcMemoryCollector } from './utils/memoryManager';
+import type { RtcAppIdentity } from './utils/ogSvgGenerator';
 import {
   resolveAppRoute,
   resolveCrossSubdomainRedirect,
@@ -115,6 +119,22 @@ function AppShell() {
     [navigate]
   );
 
+  const activeBrandKey: RtcAppIdentity =
+    route.subdomainMode === 'talk' || route.subdomainMode === 'room' || route.subdomainMode === 'cast'
+      ? route.subdomainMode
+      : route.view === 'talk' || route.view === 'room' || route.view === 'cast'
+        ? route.view
+        : 'hub';
+
+  const brandLabel =
+    activeBrandKey === 'talk'
+      ? 'VZ Talk'
+      : activeBrandKey === 'room'
+        ? 'VZ Room'
+        : activeBrandKey === 'cast'
+          ? 'VZ Cast'
+          : 'VZ RTC';
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100 transition-colors duration-200">
       <TopBar
@@ -158,7 +178,12 @@ function AppShell() {
           setAccountOpen(false);
           navigate('dashboard');
         }}
+        brandKey={activeBrandKey}
+        brandLabel={brandLabel}
       />
+
+      <PwaInstallGuideModal />
+      <OfflineIndicator />
     </div>
   );
 }
@@ -166,7 +191,9 @@ function AppShell() {
 export default function App() {
   return (
     <Auth0VzBridgeProvider>
-      <AppShell />
+      <PwaInstallProvider>
+        <AppShell />
+      </PwaInstallProvider>
     </Auth0VzBridgeProvider>
   );
 }

@@ -17,6 +17,7 @@ import {
   buildSubdomainWebManifest,
   renderAppIconSvg,
   renderOgCardSvg,
+  resolveRtcAppIdentity,
 } from './src/utils/ogSvgGenerator';
 import {
   generateRandomSlug,
@@ -1420,13 +1421,36 @@ ${itemsXml}
   });
 
   // ============================================================================
-  // Vector Brand Icons, OpenGraph 1200x630 Card, PWA Manifest & AI Crawler SEO
+  // Vector Brand Icons, PNG Apple Touch Icon, Service Worker, OG Card & SEO
   // ============================================================================
+  app.get('/sw.js', (_req: Request, res: Response) => {
+    const swPath = path.resolve(__dirname, 'public', 'sw.js');
+    if (fs.existsSync(swPath)) {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', '/');
+      return res.sendFile(swPath);
+    }
+    return res.status(404).end();
+  });
+
+  app.get('/apple-touch-icon.png', (req: Request, res: Response) => {
+    const requestedApp = typeof req.query.app === 'string' ? req.query.app : null;
+    const identity = resolveRtcAppIdentity(requestedApp, req.hostname);
+    const pngPath = path.resolve(__dirname, 'public', 'pwa-icons', `${identity}-180.png`);
+    if (fs.existsSync(pngPath)) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(pngPath);
+    }
+    return res.status(404).end();
+  });
+
   app.get(
-    ['/api/app-icon.svg', '/icon.svg', '/favicon.svg', '/favicon.ico', '/apple-touch-icon.png'],
+    ['/api/app-icon.svg', '/icon.svg', '/favicon.svg', '/favicon.ico'],
     (req: Request, res: Response) => {
       const requestedApp = typeof req.query.app === 'string' ? req.query.app : null;
-      const maskable = req.query.maskable === '1' || req.path === '/apple-touch-icon.png';
+      const maskable = req.query.maskable === '1';
       const svg = renderAppIconSvg(requestedApp, { maskable, hostname: req.hostname });
       res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
       res.setHeader('Cache-Control', 'public, max-age=86400');
