@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS room_recordings (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Index hemat Rows Read & Rows Written (Partial Index hanya mengindeks ruang publik aktif)
 CREATE INDEX IF NOT EXISTS idx_room_links_owner ON room_links(owner_sub, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_room_links_public ON room_links(visibility, is_active, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_room_links_public ON room_links(created_at DESC)
+  WHERE visibility = 'public' AND is_active = 1;
+CREATE INDEX IF NOT EXISTS idx_room_sessions_slug ON room_sessions(room_slug, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_room_recordings_slug ON room_recordings(room_slug, created_at DESC);

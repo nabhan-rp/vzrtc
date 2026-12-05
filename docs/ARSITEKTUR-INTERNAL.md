@@ -24,6 +24,12 @@ Terisolasi penuh dari `KV_LINKS` dan `KV_CACHE` milik `vzmail` (`links.vz.gay`) 
 | `RTC_CACHE_KV` | `vzrtc-cache-kv` | `rtc:auth0:<sha256_hex>` | 300 dtk | Cache respons `/userinfo` Auth0 lintas isolate; Bearer token selalu di-hash SHA-256 sebelum dijadikan key. |
 | `RTC_CACHE_KV` | `vzrtc-cache-kv` | `rtc:cast:rss:v1` | 120 dtk | Cache XML RSS 2.0 episode publik (`X-Cache: HIT\|MISS`); dihapus via `purgeCastRssCache()` saat episode publik baru diterbitkan. |
 | `RTC_CACHE_KV` | `vzrtc-cache-kv` | `rtc:pinrl:<ip>:<service>:<slug>` | 60 dtk | Penghitung anti brute-force PIN (maks. 5 percobaan gagal per menit → HTTP 429 dengan header `Retry-After`); dihapus saat PIN valid. |
+| `RTC_CACHE_KV` | `vzrtc-cache-kv` | `rtc:cfg:maintenance` | 60 dtk | Cache status `maintenance_mode` dari `DB_MASTER.global_config` agar `/api/config` tidak membebani baca D1 pada setiap kunjungan halaman. |
+| `RTC_CACHE_KV` | `vzrtc-cache-kv` | `rtc:usersync:<sha256_sub>` | 3600 dtk | Throttle upsert profil Auth0 ke `DB_MASTER.users` maksimal 1×/jam per pengguna untuk menghemat D1 *Rows Written* (sementara `audit_logs` tetap dicatat penuh). |
+
+- **Optimasi Index D1 (Hemat Rows Read & Rows Written)**:
+  - Query Dashboard (`GET /api/links/mine`) menggunakan `WHERE owner_sub = ? ORDER BY created_at DESC` murni agar langsung menembak `idx_*_links_owner` tanpa *full table scan* dan tanpa index tambahan `owner_email`.
+  - Seluruh direktori publik (`room_links`, `cast_links`, `cast_episodes`, `cast_live_spaces`) dan `db_shards` memakai **SQLite Partial Index** (`WHERE visibility = 'public' ...` / `WHERE is_active = 1`) sehingga baris privat, *unlisted*, atau siaran selesai tidak menambah beban *Rows Written*.
 
 ## 3. Alur Keamanan & Kontrol Akses
 

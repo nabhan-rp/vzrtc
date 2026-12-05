@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE INDEX IF NOT EXISTS idx_db_shards_active ON db_shards(service) WHERE is_active = 1;
 CREATE INDEX IF NOT EXISTS idx_audit_service_time ON audit_logs(service, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_actor_time ON audit_logs(actor_sub, created_at DESC);
 

@@ -35,5 +35,6 @@ CREATE TABLE IF NOT EXISTS talk_sessions (
   transport_mode TEXT NOT NULL DEFAULT 'p2p'
 );
 
+-- Query Dashboard menggunakan owner_sub tunggal (tanpa OR owner_email) agar langsung index seek & hemat Rows Written
 CREATE INDEX IF NOT EXISTS idx_talk_links_owner ON talk_links(owner_sub, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_talk_sessions_slug ON talk_sessions(link_slug, started_at DESC);

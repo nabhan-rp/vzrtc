@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS cast_live_spaces (
   ended_at TEXT
 );
 
+-- Index hemat Rows Read & Rows Written (Partial Index khusus item publik & ruang live aktif)
 CREATE INDEX IF NOT EXISTS idx_cast_links_owner ON cast_links(owner_sub, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_cast_episodes_public ON cast_episodes(visibility, published_at DESC);
-CREATE INDEX IF NOT EXISTS idx_cast_spaces_public ON cast_live_spaces(visibility, status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cast_links_public ON cast_links(created_at DESC)
+  WHERE visibility = 'public' AND is_active = 1;
+CREATE INDEX IF NOT EXISTS idx_cast_episodes_public ON cast_episodes(published_at DESC)
+  WHERE visibility = 'public';
+CREATE INDEX IF NOT EXISTS idx_cast_episodes_owner ON cast_episodes(owner_sub, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cast_spaces_public ON cast_live_spaces(started_at DESC)
+  WHERE visibility = 'public' AND status = 'live';

@@ -105,8 +105,11 @@ const KV_LINK_TTL_SEC = 300;
 const KV_AUTH0_TTL_SEC = 300;
 const KV_RSS_TTL_SEC = 120;
 const KV_PIN_RL_TTL_SEC = 60;
+const KV_USER_SYNC_TTL_SEC = 3600;
+const KV_MAINTENANCE_TTL_SEC = 60;
 const PIN_RATE_LIMIT_MAX_ATTEMPTS = 5;
 const KV_CAST_RSS_KEY = 'rtc:cast:rss:v1';
+const KV_MAINTENANCE_KEY = 'rtc:cfg:maintenance';
 
 function buildLinkKvKey(service: ServiceType, slug: string): string {
   return `rtc:link:${service}:${slug}`;
@@ -184,9 +187,9 @@ export async function purgeCastRssCache(env: Env): Promise<void> {
 }
 
 /**
- * Syncs authenticated Auth0 user profile into DB_MASTER.users and appends a structured
- * audit log entry to DB_MASTER.audit_logs. Non-blocking so transient master errors never
- * break primary service operations.
+ * Syncs authenticated Auth0 user profile into DB_MASTER.users (throttled to 1x/hour per user
+ * via RTC_CACHE_KV to save D1 Rows Written) and appends a structured audit log entry to
+ * DB_MASTER.audit_logs on every mutation. Non-blocking if DB_MASTER isn't migrated yet.
  */
 async function syncMasterUserAndAudit(
   env: Env,
@@ -198,17 +201,41 @@ async function syncMasterUserAndAudit(
 ): Promise<void> {
   if (!env.DB_MASTER) return;
   try {
-    await env.DB_MASTER.prepare(
-      `INSERT INTO users (auth0_sub, email, display_name, avatar_url, last_seen_at)
-       VALUES (?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(auth0_sub) DO UPDATE SET
-         email = excluded.email,
-         display_name = excluded.display_name,
-         avatar_url = COALESCE(excluded.avatar_url, users.avatar_url),
-         last_seen_at = datetime('now')`
-    )
-      .bind(user.sub, user.email || `${user.sub}@users.vz.gay`, user.name, user.picture || null)
-      .run();
+    let shouldUpsertUser = true;
+    let userSyncKey: string | null = null;
+    if (env.RTC_CACHE_KV) {
+      try {
+        userSyncKey = `rtc:usersync:${await sha256Hex(user.sub)}`;
+        const synced = (await env.RTC_CACHE_KV.get(userSyncKey, 'text')) as string | null;
+        if (synced === '1') {
+          shouldUpsertUser = false;
+        }
+      } catch {
+        shouldUpsertUser = true;
+      }
+    }
+
+    if (shouldUpsertUser) {
+      await env.DB_MASTER.prepare(
+        `INSERT INTO users (auth0_sub, email, display_name, avatar_url, last_seen_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(auth0_sub) DO UPDATE SET
+           email = excluded.email,
+           display_name = excluded.display_name,
+           avatar_url = COALESCE(excluded.avatar_url, users.avatar_url),
+           last_seen_at = datetime('now')`
+      )
+        .bind(user.sub, user.email || `${user.sub}@users.vz.gay`, user.name, user.picture || null)
+        .run();
+
+      if (env.RTC_CACHE_KV && userSyncKey) {
+        try {
+          await env.RTC_CACHE_KV.put(userSyncKey, '1', { expirationTtl: KV_USER_SYNC_TTL_SEC });
+        } catch {
+          // Non-fatal cache write
+        }
+      }
+    }
 
     await env.DB_MASTER.prepare(
       `INSERT INTO audit_logs (id, actor_sub, actor_email, service, action, target_id, detail_json)
@@ -408,15 +435,36 @@ export default {
       return stub.fetch(request);
     }
 
-    // 2. Runtime Public Config (reads global overrides from DB_MASTER if available)
+    // 2. Runtime Public Config (caches DB_MASTER.global_config maintenance_mode for 60s in RTC_CACHE_KV)
     if (url.pathname === '/api/config' && request.method === 'GET') {
       let maintenanceMode = false;
-      if (env.DB_MASTER) {
+      let resolvedFromKv = false;
+      if (env.RTC_CACHE_KV) {
+        try {
+          const cachedMaint = (await env.RTC_CACHE_KV.get(KV_MAINTENANCE_KEY, 'text')) as string | null;
+          if (cachedMaint === 'true' || cachedMaint === 'false') {
+            maintenanceMode = cachedMaint === 'true';
+            resolvedFromKv = true;
+          }
+        } catch {
+          // Fall through to DB_MASTER
+        }
+      }
+      if (!resolvedFromKv && env.DB_MASTER) {
         try {
           const row = await env.DB_MASTER.prepare(
             `SELECT config_value FROM global_config WHERE config_key = 'maintenance_mode'`
           ).first<{ config_value: string }>();
           maintenanceMode = row?.config_value === 'true';
+          if (env.RTC_CACHE_KV) {
+            try {
+              await env.RTC_CACHE_KV.put(KV_MAINTENANCE_KEY, maintenanceMode ? 'true' : 'false', {
+                expirationTtl: KV_MAINTENANCE_TTL_SEC,
+              });
+            } catch {
+              // Non-fatal cache write
+            }
+          }
         } catch {
           // ignore if schema not yet migrated
         }
@@ -480,13 +528,14 @@ export default {
 
       const queryOwned = async (db: D1DatabaseBinding | undefined, service: ServiceType, table: string) => {
         if (!db) return [] as ManagedLink[];
+        // Uses idx_*_links_owner(owner_sub, created_at DESC) directly — zero full table scan
         const { results } = await db
           .prepare(
             `SELECT * FROM ${table}
-             WHERE owner_sub = ? OR owner_email = ?
+             WHERE owner_sub = ?
              ORDER BY created_at DESC`
           )
-          .bind(user.sub, user.email)
+          .bind(user.sub)
           .all<WorkerLinkDbRow>();
         return results.map((row) => mapDbRowToManagedLink(service, row));
       };
