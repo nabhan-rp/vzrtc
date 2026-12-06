@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS room_links (
   require_key INTEGER NOT NULL DEFAULT 0,
   access_keys_json TEXT NOT NULL DEFAULT '[]',
   recording_enabled INTEGER NOT NULL DEFAULT 0,
+  e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+  export_policy TEXT NOT NULL DEFAULT 'host_only' CHECK (export_policy IN ('host_only', 'admins_only', 'everyone')),
   expires_at TEXT,
   visit_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))

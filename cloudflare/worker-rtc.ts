@@ -67,6 +67,25 @@ import {
   computeRtcSeoMetadata,
   injectSsrSeoIntoHtml,
 } from '../src/utils/seoManager';
+import {
+  BB_PIN_COMBINATIONS,
+  buildTalkIdCallRoomSlug,
+  evaluateTalkIdCreation,
+  evaluateTalkIdReuse,
+  generateTalkIdCode,
+  MAX_ACTIVE_TALK_IDS_PER_ACCOUNT,
+  MAX_LIFETIME_TALK_IDS_PER_ACCOUNT,
+  matchesUnifiedAllowlist,
+  normalizeTalkIdCode,
+  ZANGI_NUMBER_COMBINATIONS,
+} from '../src/utils/talkIdPolicy';
+import {
+  MAX_EPHEMERAL_CHAT_FILE_BYTES,
+  parseSafeVzDeskShortcutUrl,
+  sanitizeDownloadFilename,
+  validateChatUploadFile,
+} from '../src/utils/vzDeskCatalog';
+import type { TalkIdRecord, TalkIdStyle } from '../src/types/rtc';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -180,6 +199,8 @@ async function ensureLinkTableColumns(db: D1DatabaseBinding | undefined, table: 
   ];
   if (table === 'room_links') {
     alterStatements.push(`ALTER TABLE room_links ADD COLUMN recording_enabled INTEGER NOT NULL DEFAULT 0`);
+    alterStatements.push(`ALTER TABLE room_links ADD COLUMN e2ee_enabled INTEGER NOT NULL DEFAULT 0`);
+    alterStatements.push(`ALTER TABLE room_links ADD COLUMN export_policy TEXT NOT NULL DEFAULT 'host_only'`);
   }
   for (const stmt of alterStatements) {
     try {
@@ -187,6 +208,86 @@ async function ensureLinkTableColumns(db: D1DatabaseBinding | undefined, table: 
     } catch {
       // Column already exists
     }
+  }
+}
+
+async function ensureTalkIdsTable(db: D1DatabaseBinding | undefined): Promise<void> {
+  if (!db || migratedLinkTables.has('talk_ids')) return;
+  migratedLinkTables.add('talk_ids');
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS talk_ids (
+      id TEXT PRIMARY KEY,
+      talk_code TEXT NOT NULL UNIQUE,
+      normalized_code TEXT NOT NULL UNIQUE,
+      style TEXT NOT NULL DEFAULT 'bb_pin',
+      label TEXT NOT NULL DEFAULT 'Utama',
+      owner_sub TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      revoked_at TEXT,
+      replaced_by_code TEXT,
+      require_key INTEGER NOT NULL DEFAULT 0,
+      access_keys_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_talk_ids_owner_active ON talk_ids(owner_sub, created_at DESC) WHERE status = 'active'`,
+    `CREATE INDEX IF NOT EXISTS idx_talk_ids_owner_revoked ON talk_ids(owner_sub, revoked_at DESC) WHERE status = 'revoked'`,
+  ];
+  for (const stmt of statements) {
+    try {
+      await db.prepare(stmt).run();
+    } catch {
+      // Already exists
+    }
+  }
+}
+
+interface WorkerTalkIdRow {
+  id: string;
+  talk_code: string;
+  normalized_code: string;
+  style: TalkIdStyle;
+  label: string;
+  owner_sub: string;
+  display_name: string;
+  status: 'active' | 'revoked';
+  revoked_at?: string | null;
+  replaced_by_code?: string | null;
+  require_key?: number | null;
+  access_keys_json?: string | null;
+  created_at: string;
+}
+
+function mapTalkIdRow(row: WorkerTalkIdRow): TalkIdRecord {
+  return {
+    id: row.id,
+    talkCode: row.talk_code,
+    normalizedCode: row.normalized_code,
+    style: row.style === 'zangi_number' ? 'zangi_number' : 'bb_pin',
+    label: row.label || 'Utama',
+    ownerSub: row.owner_sub,
+    displayName: row.display_name || 'Pengguna vz.gay',
+    status: row.status === 'revoked' ? 'revoked' : 'active',
+    revokedAt: row.revoked_at ?? null,
+    replacedByCode: row.replaced_by_code ?? null,
+    requireKey: row.require_key === 1,
+    accessKeys: parseAccessKeysJson(row.access_keys_json),
+    createdAt: row.created_at,
+  };
+}
+
+async function getActiveTalkIdsForOwner(env: Env, ownerSub: string): Promise<string[]> {
+  if (!env.DB_TALK || !ownerSub) return [];
+  try {
+    await ensureTalkIdsTable(env.DB_TALK);
+    const { results } = await env.DB_TALK.prepare(
+      `SELECT normalized_code FROM talk_ids WHERE owner_sub = ? AND status = 'active'`
+    )
+      .bind(ownerSub)
+      .all<{ normalized_code: string }>();
+    return results.map((r) => r.normalized_code).filter(Boolean);
+  } catch {
+    return [];
   }
 }
 
@@ -2013,13 +2114,16 @@ export default {
       if (descriptor.allowlistEnabled) {
         const allowlist = parseAllowedEmailsJson(row.allowed_emails_json);
         const userEmail = verifiedUser?.email.toLowerCase() || '';
-        if (!isHost && !allowlist.includes(userEmail)) {
+        const activeTalkIds = verifiedUser ? await getActiveTalkIdsForOwner(env, verifiedUser.sub) : [];
+        const allowMatch = matchesUnifiedAllowlist(allowlist, userEmail, activeTalkIds);
+        if (!isHost && !allowMatch.matched) {
           return Response.json(
             {
               decision: {
                 status: 'forbidden_allowlist',
                 allowed: false,
-                reason: 'Alamat email akun Anda tidak terdaftar pada daftar undangan ruang ini.',
+                reason:
+                  'Email SSO maupun VZ Talk ID aktif akun Anda tidak terdaftar pada daftar undangan ruang ini.',
               },
               descriptor,
               isHost: false,
@@ -3517,6 +3621,567 @@ ${itemsXml}
     }
 
     // 17. Clean JSON 404 for Unknown /api/* Endpoints (Prevents SPA HTML Fallback on API Misses)
+    // ============================================================================
+    // 17b. VZ Talk ID Management (Max 5 Concurrent Active IDs / SSO, Tombstone, ?key=)
+    // ============================================================================
+    if ((url.pathname === '/api/talk/ids' || url.pathname === '/api/talk/ids/mine') && request.method === 'GET') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk mengelola VZ Talk ID.' }, { status: 401 });
+      }
+      if (!env.DB_TALK) {
+        return Response.json({ error: 'Database VZ Talk belum terhubung.' }, { status: 503 });
+      }
+      await ensureTalkIdsTable(env.DB_TALK);
+      const { results } = await env.DB_TALK.prepare(
+        `SELECT * FROM talk_ids WHERE owner_sub = ? ORDER BY created_at DESC`
+      )
+        .bind(user.sub)
+        .all<WorkerTalkIdRow>();
+      const mapped = results.map(mapTalkIdRow);
+      return Response.json({
+        activeIds: mapped.filter((r) => r.status === 'active'),
+        revokedIds: mapped.filter((r) => r.status === 'revoked'),
+        limits: {
+          maxActive: MAX_ACTIVE_TALK_IDS_PER_ACCOUNT,
+          maxLifetime: MAX_LIFETIME_TALK_IDS_PER_ACCOUNT,
+          bbPinCombinations: BB_PIN_COMBINATIONS,
+          zangiCombinations: ZANGI_NUMBER_COMBINATIONS,
+        },
+      });
+    }
+
+    if (url.pathname === '/api/talk/ids' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO.' }, { status: 401 });
+      }
+      if (!env.DB_TALK) {
+        return Response.json({ error: 'Database VZ Talk belum terhubung.' }, { status: 503 });
+      }
+      await ensureTalkIdsTable(env.DB_TALK);
+
+      const body = (await request.json().catch(() => ({}))) as {
+        style?: TalkIdStyle;
+        label?: string;
+        displayName?: string;
+        requireKey?: boolean;
+      };
+      const style: TalkIdStyle = body.style === 'zangi_number' ? 'zangi_number' : 'bb_pin';
+      const label = (typeof body.label === 'string' ? body.label.trim() : '').slice(0, 40) || 'Utama';
+      const displayName =
+        (typeof body.displayName === 'string' ? body.displayName.trim() : '').slice(0, 60) || user.name;
+      const requireKey = Boolean(body.requireKey);
+
+      const { results: existingRows } = await env.DB_TALK.prepare(
+        `SELECT status FROM talk_ids WHERE owner_sub = ?`
+      )
+        .bind(user.sub)
+        .all<{ status: 'active' | 'revoked' }>();
+      const decision = evaluateTalkIdCreation(existingRows);
+      if (!decision.allowed) {
+        return Response.json({ error: decision.reason }, { status: 400 });
+      }
+
+      let code = '';
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const candidate = generateTalkIdCode(style);
+        const conflict = await env.DB_TALK.prepare(
+          `SELECT id FROM talk_ids WHERE normalized_code = ? LIMIT 1`
+        )
+          .bind(candidate)
+          .first();
+        if (!conflict) {
+          code = candidate;
+          break;
+        }
+      }
+      if (!code) {
+        return Response.json({ error: 'Gagal menghasilkan VZ Talk ID unik, silakan coba lagi.' }, { status: 503 });
+      }
+
+      const id = createId('tid');
+      const createdAt = new Date().toISOString();
+      const initialKeys = requireKey ? generatePersonalAccessKeys(1, [], label, 1) : [];
+
+      await env.DB_TALK.prepare(
+        `INSERT INTO talk_ids
+          (id, talk_code, normalized_code, style, label, owner_sub, display_name, status, require_key, access_keys_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
+      )
+        .bind(
+          id,
+          code,
+          code,
+          style,
+          label,
+          user.sub,
+          displayName,
+          requireKey ? 1 : 0,
+          JSON.stringify(initialKeys),
+          createdAt
+        )
+        .run();
+
+      const row = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(id).first<WorkerTalkIdRow>();
+      return Response.json({ talkId: row ? mapTalkIdRow(row) : null }, { status: 201 });
+    }
+
+    const talkIdActionMatch = url.pathname.match(/^\/api\/talk\/ids\/([a-zA-Z0-9_-]{3,80})(?:\/(revoke|rotate|reuse|keys)(?:\/([a-zA-Z0-9_-]{4,80}))?)?$/);
+    if (talkIdActionMatch && env.DB_TALK) {
+      const targetId = talkIdActionMatch[1];
+      const action = talkIdActionMatch[2] || '';
+      const subKey = talkIdActionMatch[3] || '';
+      if (targetId !== 'mine' && targetId !== 'resolve' && targetId !== 'verify') {
+        const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+        if (!user) {
+          return Response.json({ error: 'Wajib login Auth0 SSO.' }, { status: 401 });
+        }
+        await ensureTalkIdsTable(env.DB_TALK);
+        const row = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ? LIMIT 1`)
+          .bind(targetId)
+          .first<WorkerTalkIdRow>();
+        if (!row) {
+          return Response.json({ error: 'VZ Talk ID tidak ditemukan.' }, { status: 404 });
+        }
+        if (row.owner_sub !== user.sub) {
+          return Response.json(
+            { error: 'VZ Talk ID ini milik akun lain dan terkunci oleh Tombstone pemilik aslinya.' },
+            { status: 403 }
+          );
+        }
+
+        if (!action && request.method === 'PATCH') {
+          const body = (await request.json().catch(() => ({}))) as {
+            label?: string;
+            displayName?: string;
+            requireKey?: boolean;
+          };
+          const nextLabel =
+            typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 40) : row.label;
+          const nextDisplay =
+            typeof body.displayName === 'string' && body.displayName.trim()
+              ? body.displayName.trim().slice(0, 60)
+              : row.display_name;
+          const nextRequireKey =
+            typeof body.requireKey === 'boolean' ? (body.requireKey ? 1 : 0) : Number(row.require_key || 0);
+          await env.DB_TALK.prepare(
+            `UPDATE talk_ids SET label = ?, display_name = ?, require_key = ? WHERE id = ?`
+          )
+            .bind(nextLabel, nextDisplay, nextRequireKey, row.id)
+            .run();
+          const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+        }
+
+        if (action === 'revoke' && request.method === 'POST') {
+          const nowIso = new Date().toISOString();
+          await env.DB_TALK.prepare(
+            `UPDATE talk_ids SET status = 'revoked', revoked_at = ? WHERE id = ?`
+          )
+            .bind(nowIso, row.id)
+            .run();
+          const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+        }
+
+        if (action === 'reuse' && request.method === 'POST') {
+          const activeCountRow = await env.DB_TALK.prepare(
+            `SELECT COUNT(*) AS cnt FROM talk_ids WHERE owner_sub = ? AND status = 'active'`
+          )
+            .bind(user.sub)
+            .first<{ cnt: number }>();
+          const decision = evaluateTalkIdReuse(
+            { ownerSub: row.owner_sub, status: row.status },
+            user.sub,
+            Number(activeCountRow?.cnt || 0)
+          );
+          if (!decision.allowed) {
+            return Response.json({ error: decision.reason }, { status: 400 });
+          }
+          await env.DB_TALK.prepare(
+            `UPDATE talk_ids SET status = 'active', revoked_at = NULL WHERE id = ?`
+          )
+            .bind(row.id)
+            .run();
+          const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+        }
+
+        if (action === 'rotate' && request.method === 'POST') {
+          const body = (await request.json().catch(() => ({}))) as { style?: TalkIdStyle };
+          const nextStyle: TalkIdStyle =
+            body.style === 'zangi_number' || body.style === 'bb_pin' ? body.style : row.style;
+          const { results: allRows } = await env.DB_TALK.prepare(
+            `SELECT status FROM talk_ids WHERE owner_sub = ?`
+          )
+            .bind(user.sub)
+            .all<{ status: 'active' | 'revoked' }>();
+          if (allRows.length >= MAX_LIFETIME_TALK_IDS_PER_ACCOUNT) {
+            return Response.json(
+              { error: 'Kuota riwayat tombstone akun tercapai. Gunakan tombol Aktifkan Kembali (Reuse).' },
+              { status: 400 }
+            );
+          }
+
+          let newCode = '';
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            const candidate = generateTalkIdCode(nextStyle);
+            const conflict = await env.DB_TALK.prepare(
+              `SELECT id FROM talk_ids WHERE normalized_code = ? LIMIT 1`
+            )
+              .bind(candidate)
+              .first();
+            if (!conflict) {
+              newCode = candidate;
+              break;
+            }
+          }
+          if (!newCode) {
+            return Response.json({ error: 'Gagal membuat VZ Talk ID baru.' }, { status: 503 });
+          }
+          const nowIso = new Date().toISOString();
+          await env.DB_TALK.prepare(
+            `UPDATE talk_ids SET status = 'revoked', revoked_at = ?, replaced_by_code = ? WHERE id = ?`
+          )
+            .bind(nowIso, newCode, row.id)
+            .run();
+
+          const newId = createId('tid');
+          await env.DB_TALK.prepare(
+            `INSERT INTO talk_ids
+              (id, talk_code, normalized_code, style, label, owner_sub, display_name, status, require_key, access_keys_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
+          )
+            .bind(
+              newId,
+              newCode,
+              newCode,
+              nextStyle,
+              row.label,
+              user.sub,
+              row.display_name,
+              Number(row.require_key || 0),
+              row.access_keys_json || '[]',
+              nowIso
+            )
+            .run();
+          const created = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(newId).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: created ? mapTalkIdRow(created) : null, previousCode: row.talk_code });
+        }
+
+        if (action === 'keys' && request.method === 'POST') {
+          const body = (await request.json().catch(() => ({}))) as {
+            action?: 'generate' | 'revoke_key' | 'toggle_require';
+            key?: string;
+            count?: number;
+            maxUses?: number;
+            labelPrefix?: string;
+            requireKey?: boolean;
+          };
+          const currentKeys = parseAccessKeysJson(row.access_keys_json);
+          if (body.action === 'revoke_key' && typeof body.key === 'string') {
+            const nextKeys = currentKeys.map((k) =>
+              k.key === body.key ? { ...k, isRevoked: true } : k
+            );
+            await env.DB_TALK.prepare(`UPDATE talk_ids SET access_keys_json = ? WHERE id = ?`)
+              .bind(JSON.stringify(nextKeys), row.id)
+              .run();
+            const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+            return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+          }
+          if (body.action === 'toggle_require' && typeof body.requireKey === 'boolean') {
+            await env.DB_TALK.prepare(`UPDATE talk_ids SET require_key = ? WHERE id = ?`)
+              .bind(body.requireKey ? 1 : 0, row.id)
+              .run();
+            const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+            return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+          }
+          const nextKeys = generatePersonalAccessKeys(
+            Math.max(1, Math.min(20, Number(body.count) || 1)),
+            currentKeys,
+            typeof body.labelPrefix === 'string' ? body.labelPrefix : row.label,
+            Math.max(1, Math.min(500, Number(body.maxUses) || 1))
+          );
+          const nextRequire = typeof body.requireKey === 'boolean' ? (body.requireKey ? 1 : 0) : 1;
+          await env.DB_TALK.prepare(
+            `UPDATE talk_ids SET access_keys_json = ?, require_key = ? WHERE id = ?`
+          )
+            .bind(JSON.stringify(nextKeys), nextRequire, row.id)
+            .run();
+          const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null }, { status: 201 });
+        }
+
+        if (action === 'keys' && subKey && request.method === 'DELETE') {
+          const currentKeys = parseAccessKeysJson(row.access_keys_json).map((k) =>
+            k.key === subKey ? { ...k, isRevoked: true } : k
+          );
+          await env.DB_TALK.prepare(`UPDATE talk_ids SET access_keys_json = ? WHERE id = ?`)
+            .bind(JSON.stringify(currentKeys), row.id)
+            .run();
+          const updated = await env.DB_TALK.prepare(`SELECT * FROM talk_ids WHERE id = ?`).bind(row.id).first<WorkerTalkIdRow>();
+          return Response.json({ talkId: updated ? mapTalkIdRow(updated) : null });
+        }
+      }
+    }
+
+    const talkIdResolveMatch = url.pathname.match(/^\/api\/talk\/ids\/(resolve|verify)\/([^/]+)$/);
+    if (talkIdResolveMatch && env.DB_TALK) {
+      const mode = talkIdResolveMatch[1];
+      const rawCode = decodeURIComponent(talkIdResolveMatch[2] || '');
+      const normalized = normalizeTalkIdCode(rawCode);
+      if (!normalized) {
+        return Response.json({ found: false, error: 'Format VZ Talk ID tidak valid.' }, { status: 404 });
+      }
+      await ensureTalkIdsTable(env.DB_TALK);
+      const row = await env.DB_TALK.prepare(
+        `SELECT * FROM talk_ids WHERE normalized_code = ? LIMIT 1`
+      )
+        .bind(normalized)
+        .first<WorkerTalkIdRow>();
+
+      if (!row || row.status === 'revoked') {
+        return Response.json(
+          {
+            found: false,
+            isRevoked: row?.status === 'revoked',
+            error: 'VZ Talk ID tidak ditemukan atau telah dicabut pemiliknya.',
+          },
+          { status: 404 }
+        );
+      }
+
+      if (mode === 'resolve' && request.method === 'GET') {
+        // Strictly NEVER exposes owner_email or owner_sub
+        return Response.json({
+          found: true,
+          talkCode: row.talk_code,
+          style: row.style,
+          label: row.label,
+          displayName: row.display_name,
+          requireKey: row.require_key === 1,
+          isActive: row.status === 'active',
+          callRoomSlug: buildTalkIdCallRoomSlug(row.normalized_code),
+        });
+      }
+
+      if (mode === 'verify' && request.method === 'POST') {
+        const caller = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+        if (!caller) {
+          return Response.json(
+            { allowed: false, error: 'Wajib login akun vz.gay (Auth0 SSO) untuk menghubungi VZ Talk ID.' },
+            { status: 401 }
+          );
+        }
+        const body = (await request.json().catch(() => ({}))) as { key?: string };
+        const submittedKey = typeof body.key === 'string' ? body.key.trim() : '';
+        const keys = parseAccessKeysJson(row.access_keys_json);
+        const isOwner = caller.sub === row.owner_sub;
+
+        if (!isOwner && (row.require_key === 1 || submittedKey)) {
+          if (!submittedKey) {
+            return Response.json(
+              {
+                allowed: false,
+                requireKey: true,
+                error: 'VZ Talk ID ini mewajibkan Kunci Undangan (?key=) sekali atau beberapa pakai.',
+              },
+              { status: 403 }
+            );
+          }
+          const idx = keys.findIndex((k) => k.key === submittedKey);
+          if (idx === -1 || keys[idx].isRevoked) {
+            return Response.json(
+              { allowed: false, error: 'Kunci undangan (?key=) tidak valid atau sudah dicabut.' },
+              { status: 403 }
+            );
+          }
+          if (keys[idx].usedCount >= keys[idx].maxUses) {
+            return Response.json(
+              { allowed: false, error: 'Kuota pemakaian kunci undangan (?key=) ini sudah habis.' },
+              { status: 403 }
+            );
+          }
+          keys[idx] = {
+            ...keys[idx],
+            usedCount: keys[idx].usedCount + 1,
+            lastUsedAt: new Date().toISOString(),
+          };
+          await env.DB_TALK.prepare(`UPDATE talk_ids SET access_keys_json = ? WHERE id = ?`)
+            .bind(JSON.stringify(keys), row.id)
+            .run();
+        }
+
+        return Response.json({
+          allowed: true,
+          talkCode: row.talk_code,
+          displayName: row.display_name,
+          label: row.label,
+          callRoomSlug: buildTalkIdCallRoomSlug(row.normalized_code),
+          isOwner,
+        });
+      }
+    }
+
+    // ============================================================================
+    // 17c. VZ Room Ephemeral Chat Media & VZ Desk File Upload / Download / Cleanup (R2)
+    // ============================================================================
+    const roomChatUploadMatch = url.pathname.match(/^\/api\/room\/([a-zA-Z0-9_-]{2,80})\/chat-files$/);
+    if (roomChatUploadMatch) {
+      const roomSlug = normalizeWorkerSlug(roomChatUploadMatch[1]);
+      if (request.method === 'POST') {
+        if (!env.RTC_MEDIA) {
+          return Response.json({ error: 'Penyimpanan sementara R2 belum terhubung.' }, { status: 503 });
+        }
+        const ct = request.headers.get('content-type') || '';
+        let fileBytes: ArrayBuffer | null = null;
+        let fileName = 'berkas-sesi.bin';
+        let declaredMime = 'application/octet-stream';
+        let encrypted = false;
+        let ivBase64 = '';
+        let scope = 'everyone';
+        let targetId = '';
+        let uploadedBy = 'Peserta';
+        let vzDeskShortcutUrl = '';
+
+        if (ct.includes('multipart/form-data')) {
+          const fd = await request.formData();
+          const fileEntry = fd.get('file');
+          if (fileEntry && typeof fileEntry !== 'string') {
+            fileName = fileEntry.name || fileName;
+            declaredMime = fileEntry.type || declaredMime;
+            fileBytes = await fileEntry.arrayBuffer();
+          }
+          if (typeof fd.get('fileName') === 'string' && String(fd.get('fileName')).trim()) {
+            fileName = String(fd.get('fileName'));
+          }
+          encrypted = fd.get('encrypted') === '1' || fd.get('encrypted') === 'true';
+          ivBase64 = typeof fd.get('ivBase64') === 'string' ? String(fd.get('ivBase64')) : '';
+          scope = typeof fd.get('scope') === 'string' ? String(fd.get('scope')) : 'everyone';
+          targetId = typeof fd.get('targetId') === 'string' ? String(fd.get('targetId')) : '';
+          uploadedBy = typeof fd.get('uploadedBy') === 'string' ? String(fd.get('uploadedBy')).slice(0, 60) : 'Peserta';
+        } else {
+          fileName = url.searchParams.get('fileName') || fileName;
+          declaredMime = ct || declaredMime;
+          fileBytes = await request.arrayBuffer();
+        }
+
+        if (!fileBytes) {
+          return Response.json({ error: 'Berkas tidak ditemukan.' }, { status: 400 });
+        }
+
+        const validation = validateChatUploadFile(
+          fileName,
+          fileBytes.byteLength,
+          declaredMime,
+          MAX_EPHEMERAL_CHAT_FILE_BYTES
+        );
+        if (!validation.valid) {
+          return Response.json({ error: validation.reason || 'Berkas tidak diizinkan.' }, { status: 400 });
+        }
+
+        if (!encrypted && validation.extension === '.vzdesk' && fileBytes.byteLength <= 64 * 1024) {
+          const text = new TextDecoder().decode(fileBytes);
+          vzDeskShortcutUrl = parseSafeVzDeskShortcutUrl(text) || '';
+        }
+
+        const fileId = createId('cf');
+        const safeName = sanitizeDownloadFilename(validation.sanitizedName);
+        const r2Key = `room/ephemeral/${roomSlug}/${fileId}-${safeName}`;
+        await env.RTC_MEDIA.put(r2Key, fileBytes, {
+          httpMetadata: {
+            contentType: encrypted ? 'application/octet-stream' : validation.effectiveMimeType,
+            contentDisposition: `attachment; filename="${safeName.replace(/"/g, '')}"`,
+          },
+        });
+
+        // Register ephemeral object key with the room's Durable Object so it gets auto-purged when session ends
+        if (env.ROOM_CONFERENCE) {
+          try {
+            const doId = env.ROOM_CONFERENCE.idFromName(roomSlug);
+            await env.ROOM_CONFERENCE.get(doId).fetch(
+              new Request('https://do.internal/internal/ephemeral-file', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ r2Key }),
+              })
+            );
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        const downloadUrl = `/api/room/${encodeURIComponent(roomSlug)}/chat-files/${encodeURIComponent(fileId)}?name=${encodeURIComponent(safeName)}`;
+        return Response.json(
+          {
+            attachment: {
+              id: fileId,
+              fileName: safeName,
+              extension: validation.extension,
+              mimeType: validation.effectiveMimeType,
+              sizeBytes: fileBytes.byteLength,
+              downloadUrl,
+              isImage: validation.isImage,
+              isMedia: validation.isMedia,
+              vzDeskAppName: validation.vzDeskApp?.appName,
+              vzDeskSubdomain: validation.vzDeskApp?.subdomain,
+              vzDeskCategory: validation.vzDeskApp?.category,
+              vzDeskShortcutUrl: vzDeskShortcutUrl || undefined,
+              encrypted,
+              ivBase64: ivBase64 || undefined,
+              uploadedBy,
+              uploadedAt: new Date().toISOString(),
+              scope: scope === 'admins' || scope === 'dm' ? scope : 'everyone',
+              targetId: targetId || undefined,
+            },
+          },
+          { status: 201 }
+        );
+      }
+
+      if (request.method === 'DELETE') {
+        if (env.ROOM_CONFERENCE) {
+          try {
+            const doId = env.ROOM_CONFERENCE.idFromName(roomSlug);
+            await env.ROOM_CONFERENCE.get(doId).fetch(
+              new Request('https://do.internal/internal/ephemeral-cleanup', { method: 'POST' })
+            );
+          } catch {
+            // ignore
+          }
+        }
+        return Response.json({ ok: true });
+      }
+    }
+
+    const roomChatDownloadMatch = url.pathname.match(
+      /^\/api\/room\/([a-zA-Z0-9_-]{2,80})\/chat-files\/([a-zA-Z0-9_-]{3,80})$/
+    );
+    if (roomChatDownloadMatch && request.method === 'GET') {
+      if (!env.RTC_MEDIA) {
+        return new Response('Berkas sesi tidak tersedia (404)', { status: 404 });
+      }
+      const roomSlug = normalizeWorkerSlug(roomChatDownloadMatch[1]);
+      const fileId = roomChatDownloadMatch[2];
+      const safeName = sanitizeDownloadFilename(url.searchParams.get('name') || 'berkas-sesi.bin');
+      const r2Key = `room/ephemeral/${roomSlug}/${fileId}-${safeName}`;
+      const obj = await env.RTC_MEDIA.get(r2Key);
+      if (!obj) {
+        return new Response('Berkas sementara tidak ditemukan atau sesi telah berakhir (404).', {
+          status: 404,
+          headers: { 'X-Robots-Tag': 'noindex, nofollow' },
+        });
+      }
+      const headers = new Headers();
+      headers.set('Content-Type', obj.httpMetadata?.contentType || 'application/octet-stream');
+      headers.set('Content-Disposition', `attachment; filename="${safeName.replace(/"/g, '')}"`);
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+      headers.set('Cache-Control', 'no-store');
+      return new Response(obj.body, { status: 200, headers });
+    }
+
     if (url.pathname.startsWith('/api/')) {
       return Response.json({ error: 'Endpoint API tidak ditemukan.' }, { status: 404 });
     }

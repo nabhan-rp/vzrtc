@@ -30,6 +30,7 @@ import {
   Share2,
   ShieldCheck,
   Square,
+  Trash2,
   Upload,
   UploadCloud,
   UserCheck,
@@ -43,6 +44,7 @@ import { useOptInMedia } from '../hooks/useOptInMedia';
 import type {
   CastEpisode,
   CastLiveSpace,
+  CastRole,
   CastSpeaker,
   ChatMessage,
   LinkPublicDescriptor,
@@ -62,6 +64,11 @@ import {
   normalizeRoomCode,
 } from '../utils/routing';
 import { buildRecordingFilename, MAX_MEDIA_UPLOAD_BYTES } from '../utils/recordingAndCastPolicy';
+import {
+  CAST_ROLE_META,
+  getCastPermissions,
+  normalizeCastRole,
+} from '../utils/rolesAndPermissions';
 import { vzAudioEngine } from '../utils/audioSynth';
 import { AdaptiveLruCache, rtcMemoryCollector } from '../utils/memoryManager';
 import { VzCastDirectView } from './VzCastDirectView';
@@ -140,11 +147,12 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
   // Public Live Interactive Spaces
   const [spaces, setSpaces] = useState<CastLiveSpace[]>([]);
   const [activeSpace, setActiveSpace] = useState<CastLiveSpace | null>(null);
-  const [myRole, setMyRole] = useState<'host' | 'speaker' | 'listener'>('listener');
+  const [myRole, setMyRole] = useState<CastRole>('listener');
   const [myHandRaised, setMyHandRaised] = useState(false);
   const [handQueue, setHandQueue] = useState<{ id: string; name: string }[]>([]);
   const [spaceChat, setSpaceChat] = useState<ChatMessage[]>([]);
   const [spaceChatText, setSpaceChatText] = useState('');
+  const castPerms = useMemo(() => getCastPermissions(myRole), [myRole]);
 
   // Real Opt-In Live Space MediaRecorder State
   const [isSpaceRecordingLive, setIsSpaceRecordingLive] = useState(false);
@@ -710,7 +718,8 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
       vzAudioEngine.playChime('join');
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws/cast/${encodeURIComponent(space.id)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(speakerDisplayName)}`;
+      const initialRole: CastRole = asHost ? 'host' : 'listener';
+      const wsUrl = `${proto}//${window.location.host}/ws/cast/${encodeURIComponent(space.id)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(speakerDisplayName)}&role=${initialRole}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -722,12 +731,48 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               id: String(msg.id || Date.now()),
               senderId: String(msg.senderId || ''),
               senderName: String(msg.senderName || 'Pendengar'),
+              senderRole: msg.senderRole ? normalizeCastRole(msg.senderRole) : 'listener',
               text: String(msg.text || ''),
               timestamp: String(msg.timestamp || ''),
             };
             setSpaceChat((prev) =>
               prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
             );
+          } else if (msg.type === 'chat-deleted') {
+            const mid = String(msg.messageId || '');
+            setSpaceChat((prev) => prev.filter((m) => m.id !== mid));
+          } else if (msg.type === 'role-updated') {
+            const targetId = String(msg.targetId || '');
+            const nextRole = normalizeCastRole(msg.role);
+            if (targetId === clientIdRef.current) {
+              setMyRole(nextRole);
+              if (nextRole !== 'listener') setMyHandRaised(false);
+            } else {
+              setActiveSpace((prev) => {
+                if (!prev) return prev;
+                if (nextRole === 'listener') {
+                  return { ...prev, speakers: prev.speakers.filter((s) => s.id !== targetId) };
+                }
+                const exists = prev.speakers.some((s) => s.id === targetId);
+                return {
+                  ...prev,
+                  speakers: exists
+                    ? prev.speakers.map((s) => (s.id === targetId ? { ...s, role: nextRole } : s))
+                    : [
+                        ...prev.speakers,
+                        {
+                          id: targetId,
+                          name: String(msg.targetName || 'Pembicara'),
+                          role: nextRole,
+                          micOn: false,
+                          isSpeaking: false,
+                          handRaised: false,
+                          accentColor: nextRole === 'moderator' ? '#7C3AED' : '#059669',
+                        },
+                      ],
+                };
+              });
+            }
           }
         } catch {
           // ignore
@@ -938,21 +983,27 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     }
   };
 
-  const promoteToSpeaker = (person: { id: string; name: string }) => {
-    if (!activeSpace) return;
+  const promoteToSpeaker = (person: { id: string; name: string }, targetRole: CastRole = 'speaker') => {
+    if (!activeSpace || !castPerms.canManageHandQueue) return;
     setHandQueue((prev) => prev.filter((q) => q.id !== person.id));
+    if (wsRef.current?.readyState === WebSocket.OPEN && castPerms.canAssignRoles) {
+      wsRef.current.send(
+        JSON.stringify({ type: 'role-assign', targetId: person.id, role: targetRole })
+      );
+    }
     if (person.id === clientIdRef.current) {
-      setMyRole('speaker');
+      setMyRole(targetRole);
       setMyHandRaised(false);
     } else {
       const added: CastSpeaker = {
         id: person.id,
         name: person.name,
-        role: 'speaker',
+        role: targetRole,
         micOn: false,
         isSpeaking: false,
         handRaised: false,
-        accentColor: '#059669',
+        accentColor:
+          targetRole === 'moderator' ? '#7C3AED' : targetRole === 'collaborator' ? '#0284C7' : '#059669',
       };
       setActiveSpace((prev) =>
         prev && !prev.speakers.some((s) => s.id === added.id)
@@ -961,6 +1012,31 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
       );
     }
     vzAudioEngine.playChime('join');
+  };
+
+  const handleAssignCastRole = (targetId: string, nextRole: CastRole) => {
+    if (!activeSpace || !castPerms.canAssignRoles) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'role-assign', targetId, role: nextRole }));
+    }
+    setActiveSpace((prev) => {
+      if (!prev) return prev;
+      if (nextRole === 'listener') {
+        return { ...prev, speakers: prev.speakers.filter((s) => s.id !== targetId) };
+      }
+      return {
+        ...prev,
+        speakers: prev.speakers.map((s) => (s.id === targetId ? { ...s, role: nextRole } : s)),
+      };
+    });
+  };
+
+  const handleDeleteSpaceChat = (messageId: string) => {
+    if (!castPerms.canModerateChat) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'chat-delete', messageId }));
+    }
+    setSpaceChat((prev) => prev.filter((m) => m.id !== messageId));
   };
 
   const handleSendSpaceChat = (e: FormEvent) => {
@@ -976,6 +1052,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
           id: `sc-${Date.now()}`,
           senderId: clientIdRef.current,
           senderName: speakerDisplayName,
+          senderRole: myRole,
           text: trimmed,
           timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
         },
@@ -999,6 +1076,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
         list.push({
           ...sp,
           name: `${speakerDisplayName} (Anda)`,
+          role: 'host',
           micOn: media.micOn,
           isSpeaking: media.micOn,
           isLocalUser: true,
@@ -1012,11 +1090,12 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
       list.push({
         id: clientIdRef.current,
         name: `${speakerDisplayName} (Anda)`,
-        role: myRole === 'host' ? 'host' : 'speaker',
+        role: myRole,
         micOn: media.micOn,
         isSpeaking: media.micOn,
         handRaised: false,
-        accentColor: '#2563EB',
+        accentColor:
+          myRole === 'moderator' ? '#7C3AED' : myRole === 'collaborator' ? '#0284C7' : '#2563EB',
         isLocalUser: true,
       });
     }
@@ -1721,11 +1800,17 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                       </div>
                     )}
 
-                    {/* Deduplicated Speakers Grid */}
+                    {/* Deduplicated Speakers Grid + Moderator / Collaborator Role Controls */}
                     <div className="space-y-3">
-                      <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                        Panggung Pembicara ({stageSpeakers.length})
-                      </h3>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          Panggung Pembicara ({stageSpeakers.length}) · Peran Anda:{' '}
+                          <span className="text-blue-600 dark:text-blue-400">{CAST_ROLE_META[myRole].label}</span>
+                        </h3>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Moderator: moderasi antrean &amp; diskusi · Collaborator: penyiar &amp; rekaman
+                        </span>
+                      </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                         {stageSpeakers.map((sp) => (
                           <div
@@ -1762,21 +1847,30 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                                     : 'text-slate-500 dark:text-slate-400'
                                 }`}
                               >
-                                {sp.role === 'host'
-                                  ? 'Host'
-                                  : sp.role === 'co-host'
-                                    ? 'Co-Host'
-                                    : 'Pembicara'}{' '}
-                                · {sp.micOn ? 'Mic Aktif' : 'Bisu'}
+                                {CAST_ROLE_META[normalizeCastRole(sp.role)].label} ·{' '}
+                                {sp.micOn ? 'Mic Aktif' : 'Bisu'}
                               </p>
                             </div>
+                            {castPerms.canAssignRoles && !sp.isLocalUser && sp.role !== 'host' && (
+                              <select
+                                aria-label={`Atur peran ${sp.name}`}
+                                value={sp.role}
+                                onChange={(e) => handleAssignCastRole(sp.id, e.target.value as CastRole)}
+                                className="w-full px-2 py-1 rounded-md border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                <option value="speaker">Pembicara</option>
+                                <option value="collaborator">Collaborator</option>
+                                <option value="moderator">Moderator</option>
+                                <option value="listener">Turunkan ke Pendengar</option>
+                              </select>
+                            )}
                           </div>
                         ))}
                       </div>
                     </div>
 
-                    {/* Hand Raise Queue (starts empty — zero mock names) */}
-                    {handQueue.length > 0 && (
+                    {/* Hand Raise Queue (Visible to Host & Moderator) */}
+                    {handQueue.length > 0 && castPerms.canManageHandQueue && (
                       <div className="pt-4 border-t border-slate-200 dark:border-[#232732] space-y-2.5">
                         <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                           Antrean Angkat Tangan ({handQueue.length})
@@ -1785,19 +1879,39 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                           {handQueue.map((person) => (
                             <div
                               key={person.id}
-                              className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0D1017] border border-slate-200 dark:border-[#232732] text-xs"
+                              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-[#0D1017] border border-slate-200 dark:border-[#232732] text-xs"
                             >
                               <span className="font-medium text-slate-800 dark:text-slate-200">
                                 {person.name} ingin berbicara di panggung
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => promoteToSpeaker(person)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
-                              >
-                                <UserCheck className="w-3.5 h-3.5" />
-                                <span>Naikkan ke Panggung</span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => promoteToSpeaker(person, 'speaker')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
+                                >
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  <span>Pembicara</span>
+                                </button>
+                                {castPerms.canAssignRoles && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => promoteToSpeaker(person, 'collaborator')}
+                                      className="px-2 py-1 rounded-md border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 font-medium cursor-pointer"
+                                    >
+                                      Collaborator
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => promoteToSpeaker(person, 'moderator')}
+                                      className="px-2 py-1 rounded-md border border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10 font-medium cursor-pointer"
+                                    >
+                                      Moderator
+                                    </button>
+                                  </>
+                                )}
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1839,7 +1953,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                               <span>{media.micOn ? 'Matikan Mikrofon' : 'Aktifkan Mikrofon'}</span>
                             </button>
 
-                            {myRole === 'host' && activeSpace.isRecording && (
+                            {castPerms.canRecordLive && activeSpace.isRecording && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1868,7 +1982,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                               </button>
                             )}
 
-                            {myRole === 'speaker' && (
+                            {myRole !== 'host' && (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1887,13 +2001,15 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                     </div>
                   </div>
 
-                  {/* Live Space Listener Chat */}
+                  {/* Live Space Listener Chat (with Host & Moderator delete moderation) */}
                   <aside className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] flex flex-col h-[460px]">
                     <div className="px-4 py-3 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between">
                       <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
                         Diskusi Pendengar
                       </h3>
-                      <span className="text-xs text-slate-500">Langsung</span>
+                      <span className="text-xs text-slate-500">
+                        {castPerms.canModerateChat ? 'Moderasi Aktif' : 'Langsung'}
+                      </span>
                     </div>
                     <div className="flex-1 overflow-y-auto p-4 space-y-3">
                       {spaceChat.length === 0 ? (
@@ -1903,9 +2019,29 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                       ) : (
                         spaceChat.map((m) => (
                           <div key={m.id} className="space-y-0.5 text-xs sm:text-sm">
-                            <div className="flex items-center justify-between text-xs text-slate-500">
-                              <span className="font-medium text-slate-800 dark:text-slate-200">{m.senderName}</span>
-                              <span className="font-mono">{m.timestamp}</span>
+                            <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                              <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                                {m.senderName}
+                                {m.senderRole && m.senderRole !== 'listener' ? (
+                                  <span className="text-blue-600 dark:text-blue-400 font-normal">
+                                    {' '}· {CAST_ROLE_META[normalizeCastRole(m.senderRole)].shortLabel}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="font-mono">{m.timestamp}</span>
+                                {castPerms.canModerateChat && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteSpaceChat(m.id)}
+                                    aria-label="Hapus pesan diskusi"
+                                    title="Hapus pesan (Moderasi)"
+                                    className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <p className="text-slate-700 dark:text-slate-300 break-words">{m.text}</p>
                           </div>

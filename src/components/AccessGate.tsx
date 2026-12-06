@@ -17,7 +17,7 @@ import {
   UserCheck,
   UserPlus,
 } from 'lucide-react';
-import type { LinkPublicDescriptor, ServiceType } from '../types/rtc';
+import type { LinkPublicDescriptor, ServiceType, TalkIdRecord } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
 import { buildCanonicalShareUrl } from '../utils/routing';
 
@@ -27,6 +27,7 @@ export interface AccessGrantedPayload {
   isHost: boolean;
   descriptor: LinkPublicDescriptor;
   mediaGrant?: string;
+  talkIdBadge?: string;
 }
 
 interface AccessGateProps {
@@ -72,7 +73,25 @@ export function AccessGate({
   const [waitingState, setWaitingState] = useState<'none' | 'waiting' | 'denied'>('none');
   const [waitingName, setWaitingName] = useState('');
   const [liveRecordingActive, setLiveRecordingActive] = useState(false);
+  const [myActiveTalkIds, setMyActiveTalkIds] = useState<TalkIdRecord[]>([]);
+  const [selectedTalkIdBadge, setSelectedTalkIdBadge] = useState<string>('');
   const waitingWsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    if (!isAuthenticated || service !== 'room') return;
+    let cancelled = false;
+    void authFetch('/api/talk/ids')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { activeIds?: TalkIdRecord[] } | null) => {
+        if (!cancelled && Array.isArray(data?.activeIds)) {
+          setMyActiveTalkIds(data.activeIds);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authFetch, isAuthenticated, service]);
 
   const onDescriptorLoadedRef = useRef(onDescriptorLoaded);
   onDescriptorLoadedRef.current = onDescriptorLoaded;
@@ -128,12 +147,14 @@ export function AccessGate({
   const enterWaitingRoomSocket = (
     name: string,
     desc: LinkPublicDescriptor,
-    isGuest: boolean
+    isGuest: boolean,
+    talkIdBadge?: string
   ) => {
     waitingWsRef.current?.close();
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const clientId = `wait-${Math.random().toString(36).slice(2, 8)}`;
-    const wsUrl = `${protocol}//${window.location.host}/ws/${service}/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientId)}&name=${encodeURIComponent(name)}&role=waiting`;
+    const badgeParam = talkIdBadge ? `&talkIdBadge=${encodeURIComponent(talkIdBadge)}` : '';
+    const wsUrl = `${protocol}//${window.location.host}/ws/${service}/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientId)}&name=${encodeURIComponent(name)}&role=waiting${badgeParam}`;
 
     setWaitingName(name);
     setWaitingState('waiting');
@@ -153,6 +174,7 @@ export function AccessGate({
             isGuest,
             isHost: false,
             descriptor: desc,
+            talkIdBadge,
           });
         } else if (msg.type === 'waiting-denied') {
           ws.close();
@@ -215,6 +237,7 @@ export function AccessGate({
       const activeDesc = data.descriptor || descriptor;
       const resolvedName = isAuthenticated && user ? user.name : trimmedNick || 'Tamu';
       const isHost = Boolean(data.isHost);
+      const chosenBadge = selectedTalkIdBadge || undefined;
 
       if (data.decision?.allowed || (data.decision?.status === 'waiting_room' && isHost)) {
         onAccessGranted({
@@ -223,12 +246,13 @@ export function AccessGate({
           isHost,
           descriptor: activeDesc,
           mediaGrant: data.mediaGrant,
+          talkIdBadge: chosenBadge,
         });
         return;
       }
 
       if (data.decision?.status === 'waiting_room') {
-        enterWaitingRoomSocket(resolvedName, activeDesc, !isAuthenticated);
+        enterWaitingRoomSocket(resolvedName, activeDesc, !isAuthenticated, chosenBadge);
         return;
       }
 
@@ -462,7 +486,7 @@ export function AccessGate({
                   {service === 'talk'
                     ? 'Masuk dengan Akun vz.gay untuk Panggilan 1:1'
                     : descriptor.allowlistEnabled
-                      ? 'Akses Khusus Daftar Undangan (Email SSO)'
+                      ? 'Akses Khusus Daftar Undangan (Email SSO atau VZ Talk ID)'
                       : 'Wajib Masuk dengan Akun vz.gay'}
                 </span>
               </div>
@@ -470,7 +494,7 @@ export function AccessGate({
                 {service === 'talk'
                   ? 'Demi privasi panggilan personal, VZ Talk mewajibkan penelpon dan penerima sama-sama masuk menggunakan akun vz.gay (Auth0 SSO).'
                   : descriptor.allowlistEnabled
-                    ? 'Penyelenggara membatasi tautan ini hanya untuk alamat email akun vz.gay yang terdaftar pada daftar undangan.'
+                    ? 'Penyelenggara membatasi tautan ini hanya untuk akun vz.gay yang Email SSO atau salah satu VZ Talk ID aktifnya terdaftar di daftar undangan.'
                     : 'Tautan pribadi ini tidak menggunakan kode PIN tamu dan mewajibkan login Auth0 SSO.'}
               </p>
             </div>
@@ -496,17 +520,45 @@ export function AccessGate({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Authenticated User Chip */}
+            {/* Authenticated User Chip + Optional VZ Talk ID Identity Picker for VZ Room */}
             {isAuthenticated && user ? (
-              <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] px-3.5 py-2.5">
-                <div className="w-8 h-8 rounded-lg bg-blue-600 text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
-                  {user.avatarInitials}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] px-3.5 py-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-blue-600 text-white font-display font-bold text-xs flex items-center justify-center shrink-0">
+                    {user.avatarInitials}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{user.name}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {selectedTalkIdBadge ? `Identitas Ruang: ${selectedTalkIdBadge}` : user.email}
+                    </p>
+                  </div>
+                  <UserCheck className="w-4 h-4 text-emerald-500 ml-auto shrink-0" />
                 </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{user.name}</p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user.email}</p>
-                </div>
-                <UserCheck className="w-4 h-4 text-emerald-500 ml-auto shrink-0" />
+
+                {service === 'room' && myActiveTalkIds.length > 0 && (
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="vz-room-talkid-select"
+                      className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                    >
+                      Pilih Identitas VZ Talk ID untuk Ruang Ini (Opsional · Lindungi Email SSO)
+                    </label>
+                    <select
+                      id="vz-room-talkid-select"
+                      value={selectedTalkIdBadge}
+                      onChange={(e) => setSelectedTalkIdBadge(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-xs font-mono text-slate-800 dark:text-slate-200 cursor-pointer"
+                    >
+                      <option value="">Profil Akun Standar ({user.name})</option>
+                      {myActiveTalkIds.map((tid) => (
+                        <option key={tid.id} value={tid.talkCode}>
+                          {tid.talkCode} — {tid.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             ) : service === 'room' ? (
               /* Guest Nickname Field (Meet / Zoom style) */

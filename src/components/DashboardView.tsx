@@ -9,6 +9,7 @@ import {
   EyeOff,
   Globe,
   HardDrive,
+  Hash,
   History,
   KeyRound,
   Link2,
@@ -33,6 +34,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ChatExportPolicy,
   LinkAccessKey,
   LinkVisibility,
   ManagedLink,
@@ -42,6 +44,7 @@ import type {
 } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
 import { ConfirmActionModal } from './ConfirmActionModal';
+import { TalkIdManagerPanel } from './TalkIdManagerPanel';
 import {
   buildCanonicalRecordingShareUrl,
   buildCanonicalShareUrl,
@@ -76,6 +79,8 @@ interface LinkFormState {
   clearPin: boolean;
   waitingRoomEnabled: boolean;
   recordingEnabled: boolean;
+  e2eeEnabled: boolean;
+  exportPolicy: ChatExportPolicy;
   allowedEmailsText: string;
   requireKey: boolean;
   expiresAt: string;
@@ -91,6 +96,8 @@ const EMPTY_FORM: LinkFormState = {
   clearPin: false,
   waitingRoomEnabled: false,
   recordingEnabled: false,
+  e2eeEnabled: false,
+  exportPolicy: 'everyone',
   allowedEmailsText: '',
   requireKey: false,
   expiresAt: '',
@@ -108,7 +115,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
   const [editingRecAccessId, setEditingRecAccessId] = useState<string | null>(null);
   const [recPinDraft, setRecPinDraft] = useState('');
   const [recAccessError, setRecAccessError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'recordings'>('active');
+  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'recordings' | 'talk_ids'>('active');
   const [loadingLinks, setLoadingLinks] = useState(false);
   const [serviceFilter, setServiceFilter] = useState<'all' | ServiceType>('all');
   const [visFilter, setVisFilter] = useState<'all' | LinkVisibility>('all');
@@ -249,6 +256,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       clearPin: false,
       waitingRoomEnabled: link.waitingRoomEnabled,
       recordingEnabled: Boolean(link.recordingEnabled),
+      e2eeEnabled: Boolean(link.e2eeEnabled),
+      exportPolicy: link.exportPolicy || 'everyone',
       allowedEmailsText: link.allowedEmails.join(', '),
       requireKey: Boolean(link.requireKey),
       expiresAt: link.expiresAt ? link.expiresAt.slice(0, 16) : '',
@@ -275,6 +284,8 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
         clearPin: form.clearPin,
         waitingRoomEnabled: form.visibility === 'private' && form.service === 'room' && form.waitingRoomEnabled,
         recordingEnabled: form.service === 'room' && form.recordingEnabled,
+        e2eeEnabled: form.service === 'room' && form.e2eeEnabled,
+        exportPolicy: form.service === 'room' ? form.exportPolicy : 'everyone',
         allowedEmails: form.visibility === 'private' ? form.allowedEmailsText : '',
         requireKey: form.requireKey,
         expiresAt: form.expiresAt ? new Date(form.expiresAt).toISOString() : null,
@@ -807,6 +818,19 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               {roomRecordings.length}
             </span>
           </button>
+          <button
+            type="button"
+            data-testid="dashboard-tab-talk-ids"
+            onClick={() => setActiveTab('talk_ids')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              activeTab === 'talk_ids'
+                ? 'bg-white dark:bg-[#191E2A] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Hash className="w-3.5 h-3.5 text-emerald-500" />
+            <span>VZ Talk ID (Maks. 5)</span>
+          </button>
         </div>
 
         <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -814,12 +838,14 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
             ? 'Semua slug yang dicabut tetap dikunci dari pengguna lain dan dapat Anda pulihkan kapan saja.'
             : activeTab === 'history'
               ? 'Slug bekas milik Anda menampilkan 404 netral ke pengunjung & diblokir untuk orang lain, namun bisa Anda pakai ulang.'
-              : 'Rekaman VZ Room disimpan sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke Google Drive, OneDrive, maupun Yandex Disk.'}
+              : activeTab === 'talk_ids'
+                ? 'Kelola hingga 5 VZ Talk ID aktif (BlackBerry PIN / Nomor Zangi) untuk panggilan 1:1 dan Allowlist VZ Room tanpa mengekspos email SSO.'
+                : 'Rekaman VZ Room disimpan sementara maksimal 7 hari untuk diunduh ke perangkat atau dicadangkan ke Google Drive, OneDrive, maupun Yandex Disk.'}
         </p>
       </div>
 
       {/* Filters Toolbar (shown on Active & History tabs) */}
-      {activeTab !== 'recordings' && (
+      {activeTab !== 'recordings' && activeTab !== 'talk_ids' && (
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
@@ -874,8 +900,10 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
       </div>
       )}
 
-      {/* Managed Links List OR Tombstone Slug History OR 7-Day Temporary Room Recordings */}
-      {loadingLinks ? (
+      {/* Managed Links List OR Tombstone Slug History OR 7-Day Temporary Room Recordings OR VZ Talk ID Manager */}
+      {activeTab === 'talk_ids' ? (
+        <TalkIdManagerPanel />
+      ) : loadingLinks ? (
         <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-12 text-center">
           <Loader2 className="w-5 h-5 animate-spin text-blue-600 mx-auto mb-2" />
           <p className="text-xs text-slate-500 dark:text-slate-400">Memuat data dashboard Anda...</p>
@@ -1755,25 +1783,57 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                 </span>
               </label>
 
-              {/* Opt-In 7-Day Room Recording Toggle (VZ Room only) */}
+              {/* Opt-In 7-Day Room Recording + Room E2EE + Export Policy Controls (VZ Room only) */}
               {form.service === 'room' && (
-                <label className="flex items-start gap-2.5 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/60 dark:bg-rose-500/10 p-3.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={form.recordingEnabled}
-                    onChange={(e) => setForm((prev) => ({ ...prev, recordingEnabled: e.target.checked }))}
-                    className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                  />
-                  <span>
-                    <strong className="block text-rose-800 dark:text-rose-200">
-                      Aktifkan Rekaman Rapat (Opt-In · Simpan Sementara 7 Hari)
-                    </strong>
-                    Menampilkan pemberitahuan <em>&ldquo;Rapat ini sedang direkam oleh penyelenggara&rdquo;</em> pada
-                    halaman sebelum masuk (PIN / tautan), Ruang Tunggu, dan seluruh peserta aktif. Berkas rekaman
-                    otomatis terhapus setelah 7 hari untuk diunduh atau dicadangkan ke Google Drive / OneDrive / Yandex
-                    Disk.
-                  </span>
-                </label>
+                <div className="space-y-3">
+                  <label className="flex items-start gap-2.5 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/60 dark:bg-rose-500/10 p-3.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.recordingEnabled}
+                      onChange={(e) => setForm((prev) => ({ ...prev, recordingEnabled: e.target.checked }))}
+                      className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>
+                      <strong className="block text-rose-800 dark:text-rose-200">
+                        Aktifkan Rekaman Rapat (Opt-In · Simpan Sementara 7 Hari)
+                      </strong>
+                      Menampilkan pemberitahuan <em>&ldquo;Rapat ini sedang direkam oleh penyelenggara&rdquo;</em> pada
+                      halaman sebelum masuk (PIN / tautan), Ruang Tunggu, dan seluruh peserta aktif.
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/10 p-3.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.e2eeEnabled}
+                      onChange={(e) => setForm((prev) => ({ ...prev, e2eeEnabled: e.target.checked }))}
+                      className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <span>
+                      <strong className="block text-emerald-800 dark:text-emerald-200">
+                        Aktifkan Mode E2EE Ruang (AES-256-GCM + Kode Keamanan 40 Digit)
+                      </strong>
+                      Mengenkripsi pesan obrolan dan berkas sementara sesi langsung di perangkat peserta.
+                    </span>
+                  </label>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Aturan Ekspor Percakapan (.txt / .json / .csv / .zip)
+                    </label>
+                    <select
+                      value={form.exportPolicy}
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, exportPolicy: e.target.value as ChatExportPolicy }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#0D1017] text-xs text-slate-900 dark:text-white cursor-pointer"
+                    >
+                      <option value="everyone">Semua Peserta Boleh Ekspor</option>
+                      <option value="admins_only">Hanya Admin (Host, Moderator, Collaborator)</option>
+                      <option value="host_only">Hanya Host</option>
+                    </select>
+                  </div>
+                </div>
               )}
 
               {/* Private Access Policy Controls */}
@@ -1812,7 +1872,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                         <strong className="block text-slate-900 dark:text-white">
                           Aktifkan Ruang Tunggu (Waiting Room)
                         </strong>
-                        Tamu menunggu persetujuan Host sebelum masuk ke ruang rapat.
+                        Tamu menunggu persetujuan Host atau Moderator sebelum masuk ke ruang rapat.
                       </span>
                     </label>
                   )}
@@ -1820,18 +1880,17 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
                   <div className="space-y-1">
                     <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
                       <Users className="w-3.5 h-3.5 text-slate-400" />
-                      <span>Allowlist Email SSO (pisahkan dengan koma/baris baru)</span>
+                      <span>Allowlist Email SSO &amp;/atau VZ Talk ID (pisahkan koma/baris baru)</span>
                     </label>
                     <textarea
                       rows={2}
                       value={form.allowedEmailsText}
                       onChange={(e) => setForm((prev) => ({ ...prev, allowedEmailsText: e.target.value }))}
-                      placeholder="nama@vz.gay, rekan@gmail.com"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      placeholder="nama@vz.gay, VZ-8A4F-9C2E, 748-291-6034"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Jika Allowlist diisi (atau PIN &amp; Ruang Tunggu dikosongkan), pengunjung wajib masuk dengan akun
-                      vz.gay (Auth0 SSO).
+                      Anda dapat mengundang anggota memakai alamat Email SSO maupun salah satu <strong>VZ Talk ID</strong> aktif milik mereka (misal ID khusus Publik VZ Room) agar email pribadi tidak perlu dibagikan.
                     </p>
                   </div>
                 </div>

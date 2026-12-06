@@ -12,6 +12,7 @@ import type {
 } from '../types/rtc';
 import { computeRoomRecordingExpiry, formatRemainingRetention } from './recordingAndCastPolicy';
 import { generateRandomSlug } from './routing';
+import { parseUnifiedAllowlistEntries } from './talkIdPolicy';
 
 export const NEUTRAL_SLUG_CONFLICT_MESSAGE =
   'Slug sudah digunakan atau tidak tersedia. Gunakan slug lain atau biarkan kosong untuk kode acak 8 karakter.';
@@ -40,6 +41,8 @@ export interface WorkerLinkDbRow {
   require_key?: number | null;
   access_keys_json?: string | null;
   recording_enabled?: number | null;
+  e2ee_enabled?: number | null;
+  export_policy?: string | null;
   expires_at?: string | null;
   visit_count?: number | null;
   created_at: string;
@@ -232,13 +235,8 @@ export function parseAllowedEmailsJson(raw: string | null | undefined): string[]
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return Array.from(
-      new Set(
-        parsed
-          .filter((item): item is string => typeof item === 'string')
-          .map((email) => email.trim().toLowerCase())
-          .filter((email) => email.includes('@') && email.includes('.'))
-      )
+    return parseUnifiedAllowlistEntries(
+      parsed.filter((item): item is string => typeof item === 'string').join(',')
     );
   } catch {
     return [];
@@ -251,14 +249,7 @@ export function parseAllowedEmailsInput(input: unknown): string[] {
     : typeof input === 'string'
       ? input
       : '';
-  return Array.from(
-    new Set(
-      raw
-        .split(/[\s,;]+/)
-        .map((e) => e.trim().toLowerCase())
-        .filter((e) => e.includes('@') && e.includes('.'))
-    )
-  );
+  return parseUnifiedAllowlistEntries(raw);
 }
 
 export function resolveAccessMode(
@@ -318,6 +309,11 @@ export function mapDbRowToManagedLink(
     requireKey: row.require_key === 1,
     accessKeys,
     recordingEnabled: row.recording_enabled === 1,
+    e2eeEnabled: row.e2ee_enabled === 1,
+    exportPolicy:
+      row.export_policy === 'everyone' || row.export_policy === 'admins_only'
+        ? row.export_policy
+        : 'host_only',
     expiresAt: row.expires_at ?? null,
     createdAt: row.created_at,
     visitCount: Number(row.visit_count ?? 0),
@@ -366,6 +362,11 @@ export function mapDbRowToSafeDescriptor(
     isRevoked,
     requireKey,
     recordingEnabled: row.recording_enabled === 1,
+    e2eeEnabled: row.e2ee_enabled === 1,
+    exportPolicy:
+      row.export_policy === 'everyone' || row.export_policy === 'admins_only'
+        ? row.export_policy
+        : 'host_only',
     activeKeysCount,
     isExpired,
     requiresAuth,

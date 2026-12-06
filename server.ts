@@ -50,17 +50,39 @@ import {
   type CompanionCastLinkState,
 } from './src/utils/recordingAndCastPolicy';
 import { PinRateLimiter } from './src/utils/pinRateLimit';
+import {
+  BB_PIN_COMBINATIONS,
+  buildTalkIdCallRoomSlug,
+  evaluateTalkIdCreation,
+  evaluateTalkIdReuse,
+  generateTalkIdCode,
+  MAX_ACTIVE_TALK_IDS_PER_ACCOUNT,
+  MAX_LIFETIME_TALK_IDS_PER_ACCOUNT,
+  normalizeTalkIdCode,
+  ZANGI_NUMBER_COMBINATIONS,
+} from './src/utils/talkIdPolicy';
+import {
+  MAX_EPHEMERAL_CHAT_FILE_BYTES,
+  parseSafeVzDeskShortcutUrl,
+  sanitizeDownloadFilename,
+  validateChatUploadFile,
+} from './src/utils/vzDeskCatalog';
 import type {
   AccessMode,
   CastEpisode,
   CastLiveSpace,
+  ChatExportPolicy,
   LinkAccessKey,
   LinkPublicDescriptor,
   LinkVisibility,
   ManagedLink,
   RevocationReason,
+  RoomPoll,
+  RoomQaItem,
   RoomRecording,
   ServiceType,
+  TalkIdRecord,
+  TalkIdStyle,
 } from './src/types/rtc';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -715,7 +737,7 @@ const liveSpacesStore: CastLiveSpace[] = [
       {
         id: 'sp-alya',
         name: 'Alya Kusuma',
-        role: 'co-host',
+        role: 'collaborator',
         micOn: true,
         isSpeaking: false,
         handRaised: false,
@@ -822,30 +844,167 @@ function escapeXml(str: string): string {
 }
 
 // ==============================================================================
-// Real WebSocket Signaling, Room Presence & Waiting Room Admission Hub
+// Local VZ Talk ID Store (Max 5 active per SSO account + permanent Tombstones)
+// & Ephemeral Room Chat File Store (auto-cleared on session end / last leave)
 // ==============================================================================
+const localTalkIds: TalkIdRecord[] = [
+  {
+    id: 'tid-demo-bb',
+    talkCode: 'VZ-8A4F-9C2E',
+    normalizedCode: 'VZ-8A4F-9C2E',
+    style: 'bb_pin',
+    label: 'Keluarga',
+    ownerSub: 'auth0|vz-official',
+    displayName: 'Nabhan Rafli (VZ)',
+    status: 'active',
+    revokedAt: null,
+    replacedByCode: null,
+    requireKey: false,
+    accessKeys: [
+      {
+        key: 'pk_TalkDemoKey1',
+        label: 'Keluarga #1',
+        maxUses: 3,
+        usedCount: 0,
+        isRevoked: false,
+        createdAt: new Date().toISOString(),
+        lastUsedAt: null,
+      },
+    ],
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'tid-demo-zangi',
+    talkCode: '748-291-6034',
+    normalizedCode: '748-291-6034',
+    style: 'zangi_number',
+    label: 'Publik VZ Room',
+    ownerSub: 'auth0|vz-official',
+    displayName: 'Nabhan Rafli (VZ)',
+    status: 'active',
+    revokedAt: null,
+    replacedByCode: null,
+    requireKey: true,
+    accessKeys: [
+      {
+        key: 'pk_ZangiOneTime',
+        label: 'Sekali Pakai #1',
+        maxUses: 1,
+        usedCount: 0,
+        isRevoked: false,
+        createdAt: new Date().toISOString(),
+        lastUsedAt: null,
+      },
+    ],
+    createdAt: new Date().toISOString(),
+  },
+];
+
+interface EphemeralRoomFile {
+  id: string;
+  roomSlug: string;
+  fileName: string;
+  extension: string;
+  mimeType: string;
+  buffer: Buffer;
+  encrypted: boolean;
+}
+
+const ephemeralRoomFiles = new Map<string, EphemeralRoomFile>();
+
+function purgeLocalEphemeralFilesForRoom(roomSlug: string): number {
+  let removed = 0;
+  for (const [k, item] of ephemeralRoomFiles.entries()) {
+    if (item.roomSlug === roomSlug) {
+      ephemeralRoomFiles.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+// ==============================================================================
+// Real WebSocket Signaling, Room Presence, Roles, Polls/Quiz/Q&A & E2EE Hub
+// ==============================================================================
+type ServerPeerRole =
+  | 'host'
+  | 'moderator'
+  | 'collaborator'
+  | 'participant'
+  | 'speaker'
+  | 'listener'
+  | 'waiting';
+
 interface SocketClient {
   ws: WebSocket;
   clientId: string;
   name: string;
-  role: 'host' | 'participant' | 'waiting';
+  role: ServerPeerRole;
+  talkIdBadge?: string;
+  e2eePublicKeyJwk?: Record<string, unknown>;
   channelType: ServiceType;
   channelId: string;
   meta: Record<string, unknown>;
 }
 
+interface ChannelSessionState {
+  isRecording: boolean;
+  startedBy: string | null;
+  exportPolicy: ChatExportPolicy;
+  e2eeEnabled: boolean;
+  polls: RoomPoll[];
+  qaItems: RoomQaItem[];
+}
+
 const channels = new Map<string, Map<string, SocketClient>>();
-const channelRecordingState = new Map<string, { isRecording: boolean; startedBy: string | null }>();
+const channelSessions = new Map<string, ChannelSessionState>();
+
+function getOrCreateChannelSession(channelKey: string): ChannelSessionState {
+  let state = channelSessions.get(channelKey);
+  if (!state) {
+    state = {
+      isRecording: false,
+      startedBy: null,
+      exportPolicy: 'host_only',
+      e2eeEnabled: false,
+      polls: [],
+      qaItems: [],
+    };
+    channelSessions.set(channelKey, state);
+  }
+  return state;
+}
 
 function getChannelKey(type: ServiceType, id: string): string {
   return `${type}:${id}`;
 }
 
+function isServerAdminRole(role: ServerPeerRole): boolean {
+  return role === 'host' || role === 'moderator' || role === 'collaborator';
+}
+
+function isServerModOrHost(role: ServerPeerRole): boolean {
+  return role === 'host' || role === 'moderator';
+}
+
+function isServerCollabOrHost(role: ServerPeerRole): boolean {
+  return role === 'host' || role === 'collaborator';
+}
+
+const ACTIVE_ROLES: ServerPeerRole[] = [
+  'host',
+  'moderator',
+  'collaborator',
+  'participant',
+  'speaker',
+  'listener',
+];
+
 function broadcastToChannel(
   channelKey: string,
   payload: Record<string, unknown>,
   excludeClientId?: string,
-  onlyRoles?: Array<'host' | 'participant' | 'waiting'>
+  onlyRoles?: ServerPeerRole[]
 ): void {
   const members = channels.get(channelKey);
   if (!members) return;
@@ -1058,9 +1217,16 @@ async function startServer() {
       }
     }
 
+    const userActiveTalkIds = verifiedUser
+      ? localTalkIds
+          .filter((t) => t.ownerSub === verifiedUser.sub && t.status === 'active')
+          .map((t) => t.normalizedCode)
+      : [];
+
     const decision = evaluateLinkAccess(found, {
       isAuthenticated: Boolean(verifiedUser),
       userEmail: verifiedUser?.email,
+      userActiveTalkIds,
       guestNickname,
       pinValid,
       accessKey: isHost ? undefined : submittedKey,
@@ -2363,6 +2529,404 @@ ${itemsXml}
   });
 
   // ============================================================================
+  // VZ Talk ID Management (Max 5 Concurrent Active IDs / SSO, Tombstone, ?key=)
+  // ============================================================================
+  const resolveDevOrAuthUser = async (req: Request): Promise<VerifiedAuth0User | null> => {
+    const verified = await resolveVerifiedAuth0User(req);
+    if (verified) return verified;
+    // Allow local dev testing via explicit dev header ONLY on localhost
+    const host = (req.hostname || '').toLowerCase();
+    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    const devSub = req.headers['x-vz-dev-sub'];
+    if (isLocal && typeof devSub === 'string' && devSub.trim()) {
+      return {
+        sub: devSub.trim(),
+        email: String(req.headers['x-vz-dev-email'] || 'dev@vz.gay').toLowerCase(),
+        name: String(req.headers['x-vz-dev-name'] || 'Pengguna Lokal vz.gay'),
+        cachedUntil: Date.now() + 60_000,
+      };
+    }
+    return null;
+  };
+
+  app.get(['/api/talk/ids', '/api/talk/ids/mine'], async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengelola VZ Talk ID.' });
+    }
+    const owned = localTalkIds.filter((t) => t.ownerSub === user.sub);
+    return res.json({
+      activeIds: owned.filter((t) => t.status === 'active'),
+      revokedIds: owned.filter((t) => t.status === 'revoked'),
+      limits: {
+        maxActive: MAX_ACTIVE_TALK_IDS_PER_ACCOUNT,
+        maxLifetime: MAX_LIFETIME_TALK_IDS_PER_ACCOUNT,
+        bbPinCombinations: BB_PIN_COMBINATIONS,
+        zangiCombinations: ZANGI_NUMBER_COMBINATIONS,
+      },
+    });
+  });
+
+  app.post('/api/talk/ids', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    }
+    const body = (req.body || {}) as {
+      style?: TalkIdStyle;
+      label?: string;
+      displayName?: string;
+      requireKey?: boolean;
+    };
+    const style: TalkIdStyle = body.style === 'zangi_number' ? 'zangi_number' : 'bb_pin';
+    const label = (typeof body.label === 'string' ? body.label.trim() : '').slice(0, 40) || 'Utama';
+    const displayName =
+      (typeof body.displayName === 'string' ? body.displayName.trim() : '').slice(0, 60) || user.name;
+    const requireKey = Boolean(body.requireKey);
+
+    const owned = localTalkIds.filter((t) => t.ownerSub === user.sub);
+    const decision = evaluateTalkIdCreation(owned);
+    if (!decision.allowed) {
+      return res.status(400).json({ error: decision.reason });
+    }
+
+    let code = '';
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = generateTalkIdCode(style);
+      if (!localTalkIds.some((t) => t.normalizedCode === candidate)) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) {
+      return res.status(503).json({ error: 'Gagal membuat VZ Talk ID unik.' });
+    }
+
+    const created: TalkIdRecord = {
+      id: `tid-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      talkCode: code,
+      normalizedCode: code,
+      style,
+      label,
+      ownerSub: user.sub,
+      displayName,
+      status: 'active',
+      revokedAt: null,
+      replacedByCode: null,
+      requireKey,
+      accessKeys: requireKey ? generatePersonalAccessKeys(1, [], label, 1) : [],
+      createdAt: new Date().toISOString(),
+    };
+    localTalkIds.unshift(created);
+    return res.status(201).json({ talkId: created });
+  });
+
+  app.patch('/api/talk/ids/:id', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) return res.status(403).json({ error: 'Akses ditolak.' });
+    const body = (req.body || {}) as { label?: string; displayName?: string; requireKey?: boolean };
+    if (typeof body.label === 'string' && body.label.trim()) rec.label = body.label.trim().slice(0, 40);
+    if (typeof body.displayName === 'string' && body.displayName.trim()) {
+      rec.displayName = body.displayName.trim().slice(0, 60);
+    }
+    if (typeof body.requireKey === 'boolean') rec.requireKey = body.requireKey;
+    return res.json({ talkId: rec });
+  });
+
+  app.post('/api/talk/ids/:id/revoke', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) return res.status(403).json({ error: 'Akses ditolak.' });
+    rec.status = 'revoked';
+    rec.revokedAt = new Date().toISOString();
+    return res.json({ talkId: rec });
+  });
+
+  app.post('/api/talk/ids/:id/reuse', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) {
+      return res.status(403).json({
+        error: 'VZ Talk ID ini milik akun lain dan terkunci oleh Tombstone pemilik aslinya.',
+      });
+    }
+    const activeCount = localTalkIds.filter((t) => t.ownerSub === user.sub && t.status === 'active').length;
+    const decision = evaluateTalkIdReuse(rec, user.sub, activeCount);
+    if (!decision.allowed) return res.status(400).json({ error: decision.reason });
+    rec.status = 'active';
+    rec.revokedAt = null;
+    return res.json({ talkId: rec });
+  });
+
+  app.post('/api/talk/ids/:id/rotate', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) return res.status(403).json({ error: 'Akses ditolak.' });
+    const ownedCount = localTalkIds.filter((t) => t.ownerSub === user.sub).length;
+    if (ownedCount >= MAX_LIFETIME_TALK_IDS_PER_ACCOUNT) {
+      return res.status(400).json({ error: 'Kuota tombstone tercapai. Gunakan Reuse pada ID lama Anda.' });
+    }
+    const body = (req.body || {}) as { style?: TalkIdStyle };
+    const nextStyle: TalkIdStyle =
+      body.style === 'zangi_number' || body.style === 'bb_pin' ? body.style : rec.style;
+    let newCode = '';
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = generateTalkIdCode(nextStyle);
+      if (!localTalkIds.some((t) => t.normalizedCode === candidate)) {
+        newCode = candidate;
+        break;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    rec.status = 'revoked';
+    rec.revokedAt = nowIso;
+    rec.replacedByCode = newCode;
+
+    const created: TalkIdRecord = {
+      id: `tid-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      talkCode: newCode,
+      normalizedCode: newCode,
+      style: nextStyle,
+      label: rec.label,
+      ownerSub: user.sub,
+      displayName: rec.displayName,
+      status: 'active',
+      revokedAt: null,
+      replacedByCode: null,
+      requireKey: rec.requireKey,
+      accessKeys: [...rec.accessKeys],
+      createdAt: nowIso,
+    };
+    localTalkIds.unshift(created);
+    return res.json({ talkId: created, previousCode: rec.talkCode });
+  });
+
+  app.post('/api/talk/ids/:id/keys', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) return res.status(403).json({ error: 'Akses ditolak.' });
+    const body = (req.body || {}) as {
+      action?: 'generate' | 'revoke_key' | 'toggle_require';
+      key?: string;
+      count?: number;
+      maxUses?: number;
+      labelPrefix?: string;
+      requireKey?: boolean;
+    };
+    if (body.action === 'revoke_key' && typeof body.key === 'string') {
+      rec.accessKeys = rec.accessKeys.map((k) =>
+        k.key === body.key ? { ...k, isRevoked: true } : k
+      );
+      return res.json({ talkId: rec });
+    }
+    if (body.action === 'toggle_require' && typeof body.requireKey === 'boolean') {
+      rec.requireKey = body.requireKey;
+      return res.json({ talkId: rec });
+    }
+    rec.accessKeys = generatePersonalAccessKeys(
+      Math.max(1, Math.min(20, Number(body.count) || 1)),
+      rec.accessKeys,
+      typeof body.labelPrefix === 'string' ? body.labelPrefix : rec.label,
+      Math.max(1, Math.min(500, Number(body.maxUses) || 1))
+    );
+    if (typeof body.requireKey === 'boolean') rec.requireKey = body.requireKey;
+    else rec.requireKey = true;
+    return res.status(201).json({ talkId: rec });
+  });
+
+  app.delete('/api/talk/ids/:id/keys/:key', async (req: Request, res: Response) => {
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    const rec = localTalkIds.find((t) => t.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: 'VZ Talk ID tidak ditemukan.' });
+    if (rec.ownerSub !== user.sub) return res.status(403).json({ error: 'Akses ditolak.' });
+    rec.accessKeys = rec.accessKeys.map((k) =>
+      k.key === req.params.key ? { ...k, isRevoked: true } : k
+    );
+    return res.json({ talkId: rec });
+  });
+
+  app.get('/api/talk/ids/resolve/:code', (req: Request, res: Response) => {
+    const normalized = normalizeTalkIdCode(req.params.code || '');
+    if (!normalized) return res.status(404).json({ found: false, error: 'Format VZ Talk ID tidak valid.' });
+    const rec = localTalkIds.find((t) => t.normalizedCode === normalized);
+    if (!rec || rec.status === 'revoked') {
+      return res.status(404).json({
+        found: false,
+        isRevoked: rec?.status === 'revoked',
+        error: 'VZ Talk ID tidak ditemukan atau telah dicabut pemiliknya.',
+      });
+    }
+    return res.json({
+      found: true,
+      talkCode: rec.talkCode,
+      style: rec.style,
+      label: rec.label,
+      displayName: rec.displayName,
+      requireKey: rec.requireKey,
+      isActive: true,
+      callRoomSlug: buildTalkIdCallRoomSlug(rec.normalizedCode),
+    });
+  });
+
+  app.post('/api/talk/ids/verify/:code', async (req: Request, res: Response) => {
+    const caller = await resolveDevOrAuthUser(req);
+    if (!caller) {
+      return res.status(401).json({ allowed: false, error: 'Wajib login Auth0 SSO untuk menghubungi VZ Talk ID.' });
+    }
+    const normalized = normalizeTalkIdCode(req.params.code || '');
+    if (!normalized) return res.status(404).json({ allowed: false, error: 'Format VZ Talk ID tidak valid.' });
+    const rec = localTalkIds.find((t) => t.normalizedCode === normalized);
+    if (!rec || rec.status === 'revoked') {
+      return res.status(404).json({ allowed: false, error: 'VZ Talk ID tidak ditemukan atau telah dicabut.' });
+    }
+    const body = (req.body || {}) as { key?: string };
+    const submittedKey = typeof body.key === 'string' ? body.key.trim() : '';
+    const isOwner = caller.sub === rec.ownerSub;
+    if (!isOwner && (rec.requireKey || submittedKey)) {
+      if (!submittedKey) {
+        return res.status(403).json({
+          allowed: false,
+          requireKey: true,
+          error: 'VZ Talk ID ini mewajibkan Kunci Undangan (?key=) sekali atau beberapa pakai.',
+        });
+      }
+      const idx = rec.accessKeys.findIndex((k) => k.key === submittedKey);
+      if (idx === -1 || rec.accessKeys[idx].isRevoked) {
+        return res.status(403).json({ allowed: false, error: 'Kunci undangan (?key=) tidak valid atau dicabut.' });
+      }
+      if (rec.accessKeys[idx].usedCount >= rec.accessKeys[idx].maxUses) {
+        return res.status(403).json({ allowed: false, error: 'Kuota kunci undangan (?key=) sudah habis.' });
+      }
+      rec.accessKeys[idx] = {
+        ...rec.accessKeys[idx],
+        usedCount: rec.accessKeys[idx].usedCount + 1,
+        lastUsedAt: new Date().toISOString(),
+      };
+    }
+    return res.json({
+      allowed: true,
+      talkCode: rec.talkCode,
+      displayName: rec.displayName,
+      label: rec.label,
+      callRoomSlug: buildTalkIdCallRoomSlug(rec.normalizedCode),
+      isOwner,
+    });
+  });
+
+  // ============================================================================
+  // VZ Room Ephemeral Chat Media & VZ Desk File Upload / Download / Cleanup
+  // ============================================================================
+  app.post(
+    '/api/room/:slug/chat-files',
+    express.raw({ type: '*/*', limit: '26mb' }),
+    (req: Request, res: Response) => {
+      const roomSlug = normalizeRoomCode(req.params.slug);
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const rawFileName =
+        typeof req.query.fileName === 'string'
+          ? req.query.fileName
+          : String(req.headers['x-vz-filename'] || 'berkas-sesi.bin');
+      const declaredMime =
+        typeof req.query.mimeType === 'string'
+          ? req.query.mimeType
+          : String(req.headers['content-type'] || 'application/octet-stream');
+      const encrypted = req.query.encrypted === '1' || req.headers['x-vz-encrypted'] === '1';
+      const ivBase64 =
+        typeof req.query.ivBase64 === 'string'
+          ? req.query.ivBase64
+          : String(req.headers['x-vz-iv'] || '');
+      const scope = typeof req.query.scope === 'string' ? req.query.scope : 'everyone';
+      const targetId = typeof req.query.targetId === 'string' ? req.query.targetId : '';
+      const uploadedBy =
+        typeof req.query.uploadedBy === 'string' ? req.query.uploadedBy.slice(0, 60) : 'Peserta';
+
+      const validation = validateChatUploadFile(
+        rawFileName,
+        rawBuf.byteLength,
+        declaredMime,
+        MAX_EPHEMERAL_CHAT_FILE_BYTES
+      );
+      if (!validation.valid) {
+        return res.status(400).json({ error: validation.reason || 'Berkas tidak diizinkan.' });
+      }
+
+      let vzDeskShortcutUrl = '';
+      if (!encrypted && validation.extension === '.vzdesk' && rawBuf.byteLength <= 64 * 1024) {
+        vzDeskShortcutUrl = parseSafeVzDeskShortcutUrl(rawBuf.toString('utf-8')) || '';
+      }
+
+      const fileId = `cf-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const safeName = sanitizeDownloadFilename(validation.sanitizedName);
+      ephemeralRoomFiles.set(`${roomSlug}:${fileId}`, {
+        id: fileId,
+        roomSlug,
+        fileName: safeName,
+        extension: validation.extension,
+        mimeType: encrypted ? 'application/octet-stream' : validation.effectiveMimeType,
+        buffer: rawBuf,
+        encrypted,
+      });
+
+      const downloadUrl = `/api/room/${encodeURIComponent(roomSlug)}/chat-files/${encodeURIComponent(fileId)}?name=${encodeURIComponent(safeName)}`;
+      return res.status(201).json({
+        attachment: {
+          id: fileId,
+          fileName: safeName,
+          extension: validation.extension,
+          mimeType: validation.effectiveMimeType,
+          sizeBytes: rawBuf.byteLength,
+          downloadUrl,
+          isImage: validation.isImage,
+          isMedia: validation.isMedia,
+          vzDeskAppName: validation.vzDeskApp?.appName,
+          vzDeskSubdomain: validation.vzDeskApp?.subdomain,
+          vzDeskCategory: validation.vzDeskApp?.category,
+          vzDeskShortcutUrl: vzDeskShortcutUrl || undefined,
+          encrypted,
+          ivBase64: ivBase64 || undefined,
+          uploadedBy,
+          uploadedAt: new Date().toISOString(),
+          scope: scope === 'admins' || scope === 'dm' ? scope : 'everyone',
+          targetId: targetId || undefined,
+        },
+      });
+    }
+  );
+
+  app.get('/api/room/:slug/chat-files/:fileId', (req: Request, res: Response) => {
+    const roomSlug = normalizeRoomCode(req.params.slug);
+    const entry = ephemeralRoomFiles.get(`${roomSlug}:${req.params.fileId}`);
+    if (!entry) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      return res.status(404).send('Berkas sementara tidak ditemukan atau sesi telah berakhir (404).');
+    }
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${entry.fileName.replace(/"/g, '')}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(entry.buffer);
+  });
+
+  app.delete('/api/room/:slug/chat-files', (req: Request, res: Response) => {
+    const roomSlug = normalizeRoomCode(req.params.slug);
+    const deleted = purgeLocalEphemeralFilesForRoom(roomSlug);
+    return res.json({ ok: true, deleted });
+  });
+
+  // ============================================================================
   // Vector Brand Icons, PNG Apple Touch Icon, Service Worker, OG Card & SEO
   // ============================================================================
   app.get('/sw.js', (_req: Request, res: Response) => {
@@ -2518,10 +3082,18 @@ ${itemsXml}
       return;
     }
     const clientId = reqUrl.searchParams.get('clientId') || `u-${Math.random().toString(36).slice(2, 8)}`;
-    const name = reqUrl.searchParams.get('name') || 'Peserta';
+    const name = (reqUrl.searchParams.get('name') || 'Peserta').slice(0, 80);
+    const talkIdBadge = reqUrl.searchParams.get('talkId') || undefined;
     const rawRole = reqUrl.searchParams.get('role');
-    const role: 'host' | 'participant' | 'waiting' =
-      rawRole === 'host' || rawRole === 'waiting' ? rawRole : 'participant';
+    const role: ServerPeerRole =
+      rawRole === 'host' ||
+      rawRole === 'moderator' ||
+      rawRole === 'collaborator' ||
+      rawRole === 'speaker' ||
+      rawRole === 'listener' ||
+      rawRole === 'waiting'
+        ? rawRole
+        : 'participant';
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       const channelKey = getChannelKey(channelType, channelId);
@@ -2534,16 +3106,23 @@ ${itemsXml}
         clientId,
         name,
         role,
+        talkIdBadge,
         channelType,
         channelId,
         meta: { micOn: false, camOn: false, handRaised: false },
       };
       members.set(clientId, client);
 
-      const recState = channelRecordingState.get(channelKey) || { isRecording: false, startedBy: null };
+      const sessionState = getOrCreateChannelSession(channelKey);
       if (role === 'waiting') {
-        if (recState.isRecording) {
-          ws.send(JSON.stringify({ type: 'recording-state', isRecording: true, startedBy: recState.startedBy || 'Penyelenggara' }));
+        if (sessionState.isRecording) {
+          ws.send(
+            JSON.stringify({
+              type: 'recording-state',
+              isRecording: true,
+              startedBy: sessionState.startedBy || 'Penyelenggara',
+            })
+          );
         }
         broadcastToChannel(
           channelKey,
@@ -2551,22 +3130,33 @@ ${itemsXml}
             type: 'waiting-knock',
             clientId,
             name,
+            talkIdBadge,
             requestedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
           },
           clientId,
-          ['host', 'participant']
+          ['host', 'moderator']
         );
       } else {
         const activePeers = Array.from(members.values())
           .filter((m) => m.role !== 'waiting')
-          .map((m) => ({ clientId: m.clientId, name: m.name, role: m.role, meta: m.meta }));
-        const waitingList = Array.from(members.values())
-          .filter((m) => m.role === 'waiting')
           .map((m) => ({
             clientId: m.clientId,
             name: m.name,
-            requestedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+            role: m.role,
+            talkIdBadge: m.talkIdBadge,
+            e2eePublicKeyJwk: m.e2eePublicKeyJwk,
+            meta: m.meta,
           }));
+        const waitingList = isServerModOrHost(role)
+          ? Array.from(members.values())
+              .filter((m) => m.role === 'waiting')
+              .map((m) => ({
+                clientId: m.clientId,
+                name: m.name,
+                talkIdBadge: m.talkIdBadge,
+                requestedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+              }))
+          : [];
 
         ws.send(
           JSON.stringify({
@@ -2574,18 +3164,23 @@ ${itemsXml}
             channelType,
             channelId,
             clientId,
+            role,
             peers: activePeers,
             waitingList,
-            isRecording: recState.isRecording,
-            recordingStartedBy: recState.startedBy,
+            isRecording: sessionState.isRecording,
+            recordingStartedBy: sessionState.startedBy,
+            exportPolicy: sessionState.exportPolicy,
+            e2eeEnabled: sessionState.e2eeEnabled,
+            polls: sessionState.polls,
+            qaItems: sessionState.qaItems,
           })
         );
 
         broadcastToChannel(
           channelKey,
-          { type: 'peer-joined', clientId, name, role, meta: client.meta },
+          { type: 'peer-joined', clientId, name, role, talkIdBadge, meta: client.meta },
           clientId,
-          ['host', 'participant']
+          ACTIVE_ROLES
         );
       }
 
@@ -2595,7 +3190,7 @@ ${itemsXml}
           const msgType = typeof msg.type === 'string' ? msg.type : '';
 
           if ((msgType === 'admit-guest' || msgType === 'deny-guest') && typeof msg.targetId === 'string') {
-            if (client.role !== 'host') return;
+            if (!isServerModOrHost(client.role)) return;
             const guest = members.get(msg.targetId);
             if (!guest) return;
             if (msgType === 'admit-guest') {
@@ -2605,9 +3200,16 @@ ${itemsXml}
               }
               broadcastToChannel(
                 channelKey,
-                { type: 'peer-joined', clientId: guest.clientId, name: guest.name, role: 'participant', meta: guest.meta },
+                {
+                  type: 'peer-joined',
+                  clientId: guest.clientId,
+                  name: guest.name,
+                  role: 'participant',
+                  talkIdBadge: guest.talkIdBadge,
+                  meta: guest.meta,
+                },
                 guest.clientId,
-                ['host', 'participant']
+                ACTIVE_ROLES
               );
             } else {
               if (guest.ws.readyState === WebSocket.OPEN) {
@@ -2620,16 +3222,149 @@ ${itemsXml}
 
           if (client.role === 'waiting') return;
 
-          if (msgType === 'recording-state' && typeof msg.isRecording === 'boolean') {
+          if (msgType === 'role-assign' && typeof msg.targetId === 'string' && typeof msg.role === 'string') {
             if (client.role !== 'host') return;
-            const nextRec = { isRecording: msg.isRecording, startedBy: msg.isRecording ? client.name : null };
-            channelRecordingState.set(channelKey, nextRec);
+            const nextRole = msg.role as ServerPeerRole;
+            if (
+              nextRole !== 'moderator' &&
+              nextRole !== 'collaborator' &&
+              nextRole !== 'participant' &&
+              nextRole !== 'speaker' &&
+              nextRole !== 'listener'
+            ) {
+              return;
+            }
+            const target = members.get(msg.targetId);
+            if (target && target.role !== 'host') {
+              target.role = nextRole;
+              broadcastToChannel(
+                channelKey,
+                {
+                  type: 'role-updated',
+                  targetId: target.clientId,
+                  role: nextRole,
+                  assignedBy: client.name,
+                },
+                undefined,
+                ACTIVE_ROLES
+              );
+            }
+            return;
+          }
+
+          if ((msgType === 'mute-peer' || msgType === 'kick-peer') && typeof msg.targetId === 'string') {
+            if (!isServerModOrHost(client.role)) return;
+            const target = members.get(msg.targetId);
+            if (target && target.role !== 'host') {
+              if (msgType === 'mute-peer') {
+                target.meta = { ...target.meta, micOn: false };
+                if (target.ws.readyState === WebSocket.OPEN) {
+                  target.ws.send(JSON.stringify({ type: 'force-muted', by: client.name }));
+                }
+                broadcastToChannel(
+                  channelKey,
+                  { type: 'state-update', clientId: target.clientId, meta: { micOn: false } },
+                  undefined,
+                  ACTIVE_ROLES
+                );
+              } else {
+                if (target.ws.readyState === WebSocket.OPEN) {
+                  target.ws.send(JSON.stringify({ type: 'kicked', by: client.name }));
+                  target.ws.close(4004, 'Removed by moderator/host');
+                }
+              }
+            }
+            return;
+          }
+
+          if (msgType === 'chat-export-policy' && typeof msg.exportPolicy === 'string') {
+            if (client.role !== 'host') return;
+            if (
+              msg.exportPolicy === 'host_only' ||
+              msg.exportPolicy === 'admins_only' ||
+              msg.exportPolicy === 'everyone'
+            ) {
+              sessionState.exportPolicy = msg.exportPolicy;
+              broadcastToChannel(
+                channelKey,
+                {
+                  type: 'room-policy-updated',
+                  exportPolicy: sessionState.exportPolicy,
+                  e2eeEnabled: sessionState.e2eeEnabled,
+                },
+                undefined,
+                ACTIVE_ROLES
+              );
+            }
+            return;
+          }
+
+          if (msgType === 'room-e2ee-toggle' && typeof msg.enabled === 'boolean') {
+            if (client.role !== 'host') return;
+            sessionState.e2eeEnabled = msg.enabled;
             broadcastToChannel(
               channelKey,
-              { type: 'recording-state', isRecording: nextRec.isRecording, startedBy: nextRec.startedBy },
+              {
+                type: 'room-policy-updated',
+                exportPolicy: sessionState.exportPolicy,
+                e2eeEnabled: sessionState.e2eeEnabled,
+              },
               undefined,
-              ['host', 'participant', 'waiting']
+              ACTIVE_ROLES
             );
+            return;
+          }
+
+          if (msgType === 'e2ee-pubkey' && msg.publicKeyJwk && typeof msg.publicKeyJwk === 'object') {
+            client.e2eePublicKeyJwk = msg.publicKeyJwk as Record<string, unknown>;
+            broadcastToChannel(
+              channelKey,
+              {
+                type: 'e2ee-pubkey',
+                fromId: clientId,
+                fromName: client.name,
+                publicKeyJwk: client.e2eePublicKeyJwk,
+              },
+              clientId,
+              ACTIVE_ROLES
+            );
+            return;
+          }
+
+          if (msgType === 'e2ee-room-key' && typeof msg.targetId === 'string') {
+            const target = members.get(msg.targetId);
+            if (target && target.ws.readyState === WebSocket.OPEN) {
+              target.ws.send(JSON.stringify({ ...msg, fromId: clientId, fromName: client.name }));
+            }
+            return;
+          }
+
+          if (msgType === 'recording-state' && typeof msg.isRecording === 'boolean') {
+            if (!isServerCollabOrHost(client.role)) return;
+            sessionState.isRecording = msg.isRecording;
+            sessionState.startedBy = msg.isRecording ? client.name : null;
+            broadcastToChannel(
+              channelKey,
+              { type: 'recording-state', isRecording: sessionState.isRecording, startedBy: sessionState.startedBy },
+              undefined,
+              [...ACTIVE_ROLES, 'waiting']
+            );
+            return;
+          }
+
+          if (msgType === 'end-session') {
+            if (client.role !== 'host') return;
+            purgeLocalEphemeralFilesForRoom(channelId);
+            broadcastToChannel(channelKey, { type: 'session-ended', by: client.name });
+            for (const m of members.values()) {
+              try {
+                m.ws.close(1000, 'Session ended by host');
+              } catch {
+                // ignore
+              }
+            }
+            channels.delete(channelKey);
+            channelSessions.delete(channelKey);
             return;
           }
 
@@ -2639,24 +3374,159 @@ ${itemsXml}
               channelKey,
               { type: 'state-update', clientId, name: client.name, meta: client.meta },
               clientId,
-              ['host', 'participant']
+              ACTIVE_ROLES
             );
             return;
           }
 
-          if (msgType === 'chat' && typeof msg.text === 'string' && msg.text.trim()) {
-            const chatPayload = {
+          if (msgType === 'chat') {
+            const rawScope = msg.scope === 'admins' || msg.scope === 'dm' ? msg.scope : 'everyone';
+            if (rawScope === 'admins' && !isServerAdminRole(client.role)) return;
+            const textStr = typeof msg.text === 'string' ? msg.text.trim().slice(0, 4000) : '';
+            const hasAttach = Boolean(msg.attachment && typeof msg.attachment === 'object');
+            if (!textStr && !hasAttach && !msg.ciphertextBase64) return;
+            const chatPayload: Record<string, unknown> = {
               type: 'chat',
-              id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              id:
+                typeof msg.id === 'string'
+                  ? msg.id
+                  : `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
               senderId: clientId,
               senderName: client.name,
-              text: msg.text.trim().slice(0, 500),
-              timestamp: new Date().toLocaleTimeString('id-ID', {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
+              senderRole: client.role,
+              text: textStr,
+              timestamp:
+                typeof msg.timestamp === 'string'
+                  ? msg.timestamp
+                  : new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+              scope: rawScope,
+              targetId: typeof msg.targetId === 'string' ? msg.targetId : undefined,
+              targetName: typeof msg.targetName === 'string' ? msg.targetName : undefined,
+              attachment: hasAttach ? msg.attachment : undefined,
+              encrypted: Boolean(msg.encrypted),
+              ciphertextBase64: typeof msg.ciphertextBase64 === 'string' ? msg.ciphertextBase64 : undefined,
+              ivBase64: typeof msg.ivBase64 === 'string' ? msg.ivBase64 : undefined,
             };
-            broadcastToChannel(channelKey, chatPayload, undefined, ['host', 'participant']);
+            if (rawScope === 'everyone') {
+              broadcastToChannel(channelKey, chatPayload, undefined, ACTIVE_ROLES);
+            } else if (rawScope === 'admins') {
+              broadcastToChannel(channelKey, chatPayload, undefined, ['host', 'moderator', 'collaborator']);
+            } else if (rawScope === 'dm' && typeof msg.targetId === 'string') {
+              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(chatPayload));
+              const target = members.get(msg.targetId);
+              if (target && target.clientId !== clientId && target.ws.readyState === WebSocket.OPEN) {
+                target.ws.send(JSON.stringify(chatPayload));
+              }
+            }
+            return;
+          }
+
+          if (msgType === 'chat-delete' && typeof msg.messageId === 'string') {
+            if (!isServerModOrHost(client.role)) return;
+            broadcastToChannel(
+              channelKey,
+              { type: 'chat-deleted', messageId: msg.messageId, deletedBy: client.name },
+              undefined,
+              ACTIVE_ROLES
+            );
+            return;
+          }
+
+          if (msgType === 'poll-create' && msg.poll && typeof msg.poll === 'object') {
+            if (!isServerCollabOrHost(client.role)) return;
+            const rawPoll = msg.poll as Partial<RoomPoll>;
+            if (!rawPoll.question || !Array.isArray(rawPoll.options) || rawPoll.options.length < 2) return;
+            const poll: RoomPoll = {
+              id: typeof rawPoll.id === 'string' ? rawPoll.id : `poll-${Date.now().toString(36)}`,
+              mode: rawPoll.mode === 'quiz' ? 'quiz' : 'poll',
+              question: String(rawPoll.question).slice(0, 280),
+              options: rawPoll.options.slice(0, 8).map((o, idx) => ({
+                id: typeof o.id === 'string' ? o.id : `opt-${idx + 1}`,
+                text: String(o.text || '').slice(0, 140),
+              })),
+              correctOptionId: typeof rawPoll.correctOptionId === 'string' ? rawPoll.correctOptionId : null,
+              allowMultiple: Boolean(rawPoll.allowMultiple && rawPoll.mode !== 'quiz'),
+              anonymous: Boolean(rawPoll.anonymous),
+              createdBy: clientId,
+              createdByName: client.name,
+              createdAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+              status: 'open',
+              votes: {},
+            };
+            if (!sessionState.polls.some((p) => p.id === poll.id)) {
+              sessionState.polls.unshift(poll);
+              broadcastToChannel(channelKey, { type: 'poll-created', poll }, undefined, ACTIVE_ROLES);
+            }
+            return;
+          }
+
+          if (msgType === 'poll-vote' && typeof msg.pollId === 'string' && Array.isArray(msg.optionIds)) {
+            const poll = sessionState.polls.find((p) => p.id === msg.pollId);
+            if (!poll || poll.status !== 'open') return;
+            const validIds = new Set(poll.options.map((o) => o.id));
+            const chosen = msg.optionIds.filter((id): id is string => typeof id === 'string' && validIds.has(id));
+            if (chosen.length === 0) return;
+            poll.votes[clientId] = poll.allowMultiple ? Array.from(new Set(chosen)) : [chosen[0]];
+            broadcastToChannel(channelKey, { type: 'poll-updated', poll }, undefined, ACTIVE_ROLES);
+            return;
+          }
+
+          if (msgType === 'poll-close' && typeof msg.pollId === 'string') {
+            if (!isServerCollabOrHost(client.role)) return;
+            const poll = sessionState.polls.find((p) => p.id === msg.pollId);
+            if (!poll) return;
+            poll.status = 'closed';
+            broadcastToChannel(channelKey, { type: 'poll-updated', poll }, undefined, ACTIVE_ROLES);
+            return;
+          }
+
+          if (msgType === 'qa-submit' && typeof msg.question === 'string') {
+            const text = msg.question.trim().slice(0, 400);
+            if (!text) return;
+            const item: RoomQaItem = {
+              id: typeof msg.id === 'string' ? msg.id : `qa-${Date.now().toString(36)}`,
+              question: text,
+              authorId: clientId,
+              authorName: msg.isAnonymous ? 'Peserta Anonim' : client.name,
+              isAnonymous: Boolean(msg.isAnonymous),
+              createdAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+              upvoterIds: [clientId],
+              status: 'open',
+            };
+            if (!sessionState.qaItems.some((q) => q.id === item.id)) {
+              sessionState.qaItems.unshift(item);
+              broadcastToChannel(channelKey, { type: 'qa-created', item }, undefined, ACTIVE_ROLES);
+            }
+            return;
+          }
+
+          if (msgType === 'qa-upvote' && typeof msg.qaId === 'string') {
+            const item = sessionState.qaItems.find((q) => q.id === msg.qaId);
+            if (!item) return;
+            const idx = item.upvoterIds.indexOf(clientId);
+            if (idx === -1) item.upvoterIds.push(clientId);
+            else item.upvoterIds.splice(idx, 1);
+            broadcastToChannel(channelKey, { type: 'qa-updated', item }, undefined, ACTIVE_ROLES);
+            return;
+          }
+
+          if (msgType === 'qa-answer' && typeof msg.qaId === 'string') {
+            if (!isServerAdminRole(client.role)) return;
+            const item = sessionState.qaItems.find((q) => q.id === msg.qaId);
+            if (!item) return;
+            item.status = 'answered';
+            item.answerText = typeof msg.answerText === 'string' ? msg.answerText.trim().slice(0, 600) : '';
+            item.answeredBy = client.name;
+            broadcastToChannel(channelKey, { type: 'qa-updated', item }, undefined, ACTIVE_ROLES);
+            return;
+          }
+
+          if (msgType === 'qa-dismiss' && typeof msg.qaId === 'string') {
+            if (!isServerModOrHost(client.role)) return;
+            const item = sessionState.qaItems.find((q) => q.id === msg.qaId);
+            if (!item) return;
+            item.status = 'dismissed';
+            broadcastToChannel(channelKey, { type: 'qa-updated', item }, undefined, ACTIVE_ROLES);
             return;
           }
 
@@ -2670,7 +3540,7 @@ ${itemsXml}
                 senderName: client.name,
               },
               undefined,
-              ['host', 'participant']
+              ACTIVE_ROLES
             );
             return;
           }
@@ -2687,7 +3557,7 @@ ${itemsXml}
                 channelKey,
                 { ...msg, fromId: clientId, fromName: client.name },
                 clientId,
-                ['host', 'participant']
+                ACTIVE_ROLES
               );
             }
           }
@@ -2702,10 +3572,13 @@ ${itemsXml}
           channelKey,
           { type: client.role === 'waiting' ? 'waiting-left' : 'peer-left', clientId, name: client.name },
           undefined,
-          ['host', 'participant']
+          ACTIVE_ROLES
         );
-        if (members.size === 0) {
+        const remainingActive = Array.from(members.values()).filter((m) => m.role !== 'waiting');
+        if (remainingActive.length === 0) {
+          purgeLocalEphemeralFilesForRoom(channelId);
           channels.delete(channelKey);
+          channelSessions.delete(channelKey);
         }
       });
     });

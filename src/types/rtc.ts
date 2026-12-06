@@ -6,14 +6,22 @@ export type LinkVisibility = 'public' | 'unlisted' | 'private';
  * Hybrid Access Modes combining Google Duo, Google Meet, Zoom, Microsoft Teams & Jitsi:
  * - open: Public or Unlisted (Talk still enforces Auth0 login for both sides per Duo rule)
  * - pin: Private link unlocked with PIN/Passcode (Guests allowed with Nickname on Room/Cast)
- * - waiting_room: Private link requiring Host admission in Waiting Room (Guests allowed with Nickname)
+ * - waiting_room: Private link requiring Host/Moderator admission in Waiting Room (Guests allowed with Nickname)
  * - sso_only: Private link requiring Auth0 SSO login (no PIN)
- * - allowlist: Private link requiring Auth0 SSO login + email listed in allowedEmails
+ * - allowlist: Private link requiring Auth0 SSO login + email OR active VZ Talk ID listed in allowedEmails
  */
 export type AccessMode = 'open' | 'pin' | 'waiting_room' | 'sso_only' | 'allowlist';
 
 export type Language = 'id' | 'en';
 export type ThemePreference = 'dark' | 'light' | 'system';
+
+export type RoomRole = 'host' | 'moderator' | 'collaborator' | 'participant';
+export type CastRole = 'host' | 'moderator' | 'collaborator' | 'speaker' | 'listener';
+
+export type ChatScope = 'everyone' | 'admins' | 'dm';
+export type ChatExportPolicy = 'host_only' | 'admins_only' | 'everyone';
+
+export type TalkIdStyle = 'bb_pin' | 'zangi_number';
 
 export interface VzAuthUser {
   sub: string;
@@ -45,6 +53,7 @@ export interface LinkAccessKey {
   usedCount: number;
   isRevoked: boolean;
   createdAt: string;
+  expiresAt?: string | null;
   lastUsedAt?: string | null;
 }
 
@@ -53,6 +62,34 @@ export type RevocationReason =
   | 'owner_rotated'
   | 'admin_takedown'
   | 'anonymous_locked';
+
+export interface TalkIdRecord {
+  id: string;
+  talkCode: string;
+  normalizedCode: string;
+  style: TalkIdStyle;
+  label: string;
+  ownerSub: string;
+  displayName: string;
+  status: 'active' | 'revoked';
+  revokedAt?: string | null;
+  replacedByCode?: string | null;
+  requireKey: boolean;
+  accessKeys: LinkAccessKey[];
+  createdAt: string;
+}
+
+export interface TalkIdPublicResolution {
+  found: boolean;
+  talkCode: string;
+  style: TalkIdStyle;
+  label: string;
+  displayName: string;
+  requireKey: boolean;
+  isActive: boolean;
+  isRevoked?: boolean;
+  callRoomSlug: string;
+}
 
 export interface ManagedLink {
   id: string;
@@ -77,6 +114,8 @@ export interface ManagedLink {
   requireKey?: boolean;
   accessKeys?: LinkAccessKey[];
   recordingEnabled?: boolean;
+  e2eeEnabled?: boolean;
+  exportPolicy?: ChatExportPolicy;
   expiresAt: string | null;
   createdAt: string;
   visitCount: number;
@@ -98,6 +137,8 @@ export interface LinkPublicDescriptor {
   isRevoked?: boolean;
   requireKey?: boolean;
   recordingEnabled?: boolean;
+  e2eeEnabled?: boolean;
+  exportPolicy?: ChatExportPolicy;
   activeKeysCount?: number;
   isExpired: boolean;
   requiresAuth: boolean;
@@ -148,15 +189,79 @@ export interface WaitingGuest {
   clientId: string;
   name: string;
   email?: string;
+  talkIdBadge?: string;
   requestedAt: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  fileName: string;
+  extension: string;
+  mimeType: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  isImage: boolean;
+  isMedia?: boolean;
+  vzDeskAppName?: string;
+  vzDeskSubdomain?: string;
+  vzDeskCategory?: string;
+  vzDeskShortcutUrl?: string;
+  encrypted?: boolean;
+  ivBase64?: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  scope: ChatScope;
+  targetId?: string;
 }
 
 export interface ChatMessage {
   id: string;
   senderId: string;
   senderName: string;
+  senderRole?: RoomRole | CastRole;
   text: string;
   timestamp: string;
+  scope?: ChatScope;
+  targetId?: string;
+  targetName?: string;
+  attachment?: ChatAttachment;
+  encrypted?: boolean;
+  ciphertextBase64?: string;
+  ivBase64?: string;
+  deleted?: boolean;
+}
+
+export interface RoomPollOption {
+  id: string;
+  text: string;
+}
+
+export interface RoomPoll {
+  id: string;
+  mode: 'poll' | 'quiz';
+  question: string;
+  options: RoomPollOption[];
+  correctOptionId?: string | null;
+  allowMultiple: boolean;
+  anonymous: boolean;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  status: 'open' | 'closed';
+  votes: Record<string, string[]>;
+}
+
+export interface RoomQaItem {
+  id: string;
+  question: string;
+  authorId: string;
+  authorName: string;
+  isAnonymous: boolean;
+  createdAt: string;
+  upvoterIds: string[];
+  status: 'open' | 'answered' | 'dismissed';
+  answerText?: string;
+  answeredBy?: string;
 }
 
 export type SimulcastLayer = '720p@30' | '480p@24' | '360p@15' | 'audio-only';
@@ -164,10 +269,11 @@ export type SimulcastLayer = '720p@30' | '480p@24' | '360p@15' | 'audio-only';
 export interface RoomParticipant {
   id: string;
   name: string;
-  role: 'host' | 'participant';
+  role: RoomRole;
   isLocal?: boolean;
   isLiveSocket?: boolean;
   isGuest?: boolean;
+  talkIdBadge?: string;
   micOn: boolean;
   camOn: boolean;
   screenSharing?: boolean;
@@ -187,7 +293,7 @@ export interface PaginatedParticipant extends RoomParticipant {
 export interface CastSpeaker {
   id: string;
   name: string;
-  role: 'host' | 'co-host' | 'speaker' | 'listener';
+  role: CastRole;
   micOn: boolean;
   isSpeaking: boolean;
   handRaised: boolean;

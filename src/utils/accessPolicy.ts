@@ -1,4 +1,5 @@
 import type { AccessMode, LinkAccessKey, LinkVisibility, ServiceType } from '../types/rtc';
+import { matchesUnifiedAllowlist, parseUnifiedAllowlistEntries } from './talkIdPolicy';
 
 export interface AccessPolicySpec {
   service: ServiceType;
@@ -17,6 +18,7 @@ export interface AccessPolicySpec {
 export interface AccessEvaluationInput {
   isAuthenticated: boolean;
   userEmail?: string | null;
+  userActiveTalkIds?: string[];
   guestNickname?: string;
   pinValid?: boolean;
   accessKey?: string;
@@ -43,6 +45,8 @@ export interface AccessDecision {
   allowed: boolean;
   reason: string;
   matchedAccessKey?: string;
+  matchedAllowlistBy?: 'email' | 'talk_id';
+  matchedAllowlistValue?: string;
 }
 
 /**
@@ -52,7 +56,7 @@ export interface AccessDecision {
  * 2. VZ Room & VZ Cast:
  *    - Public & Unlisted: Guests allowed (with Nickname for Room).
  *    - Private with PIN or Waiting Room (and no Allowlist): Guests allowed (Zoom/Meet/Teams hybrid).
- *    - Private with SSO-Only or Email Allowlist: Auth0 login strictly required.
+ *    - Private with SSO-Only or Email/Talk-ID Allowlist: Auth0 login strictly required.
  */
 export function doesLinkRequireAuth(
   spec: Pick<
@@ -135,6 +139,17 @@ export function evaluateLinkAccess(
         reason: 'Kunci akses tautan (?key=) tidak valid atau telah dicabut oleh penyelenggara.',
       };
     }
+    if (matchedKeyRecord.expiresAt) {
+      const keyExpMs = Date.parse(matchedKeyRecord.expiresAt);
+      const nowMs = (input.now ?? new Date()).getTime();
+      if (!Number.isNaN(keyExpMs) && nowMs > keyExpMs) {
+        return {
+          status: 'invalid_key',
+          allowed: false,
+          reason: 'Masa berlaku kunci akses undangan (?key=) ini telah berakhir.',
+        };
+      }
+    }
     if (matchedKeyRecord.usedCount >= matchedKeyRecord.maxUses) {
       return {
         status: 'key_exhausted',
@@ -163,17 +178,21 @@ export function evaluateLinkAccess(
     };
   }
 
-  // Email SSO Allowlist check
+  // Unified Allowlist check: matches EITHER SSO email OR any active VZ Talk ID owned by this Auth0 account!
+  let matchedAllowlistBy: 'email' | 'talk_id' | undefined;
+  let matchedAllowlistValue: string | undefined;
   if (spec.visibility === 'private' && (spec.accessMode === 'allowlist' || spec.allowedEmails.length > 0)) {
-    const normalizedAllowed = spec.allowedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean);
-    const visitorEmail = (input.userEmail || '').trim().toLowerCase();
-    if (!visitorEmail || !normalizedAllowed.includes(visitorEmail)) {
+    const match = matchesUnifiedAllowlist(spec.allowedEmails, input.userEmail, input.userActiveTalkIds);
+    if (!match.matched) {
       return {
         status: 'not_in_allowlist',
         allowed: false,
-        reason: 'Email akun Anda belum terdaftar dalam daftar undangan (Allowlist) ruang ini.',
+        reason:
+          'Email SSO maupun VZ Talk ID aktif akun Anda belum terdaftar dalam daftar undangan (Allowlist) ruang ini.',
       };
     }
+    matchedAllowlistBy = match.matchedBy;
+    matchedAllowlistValue = match.matchedValue;
   }
 
   // Guest nickname requirement for VZ Room
@@ -206,7 +225,7 @@ export function evaluateLinkAccess(
     }
   }
 
-  // Waiting Room check (host approval required before entering active stage)
+  // Waiting Room check (host/moderator approval required before entering active stage)
   if (
     spec.service === 'room' &&
     spec.visibility === 'private' &&
@@ -215,8 +234,10 @@ export function evaluateLinkAccess(
     return {
       status: 'waiting_room',
       allowed: false,
-      reason: 'Menunggu persetujuan Host di Ruang Tunggu.',
+      reason: 'Menunggu persetujuan Host/Moderator di Ruang Tunggu.',
       matchedAccessKey: matchedKeyRecord?.key,
+      matchedAllowlistBy,
+      matchedAllowlistValue,
     };
   }
 
@@ -225,6 +246,8 @@ export function evaluateLinkAccess(
     allowed: true,
     reason: 'Akses disetujui.',
     matchedAccessKey: matchedKeyRecord?.key,
+    matchedAllowlistBy,
+    matchedAllowlistValue,
   };
 }
 
@@ -236,17 +259,9 @@ export function filterPublicDirectoryItems<T extends { visibility: LinkVisibilit
 }
 
 /**
- * Normalizes comma/newline separated allowlist email strings into deduplicated lowercase emails.
+ * Normalizes comma/newline separated allowlist entries into deduplicated lowercase emails AND canonical VZ Talk IDs.
  */
 export function parseAllowlistEmails(raw: string): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const part of raw.split(/[\n,;]+/)) {
-    const cleaned = part.trim().toLowerCase();
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned) && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      result.push(cleaned);
-    }
-  }
-  return result;
+  return parseUnifiedAllowlistEntries(raw);
 }
+

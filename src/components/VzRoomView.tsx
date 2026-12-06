@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   Globe,
   Hand,
   HardDrive,
+  HelpCircle,
   KeyRound,
   Link2,
   Loader2,
@@ -25,12 +27,14 @@ import {
   PhoneOff,
   Pin,
   PinOff,
+  Power,
   Radio,
-  Send,
+  ShieldCheck,
   Smile,
   Square,
   UploadCloud,
   UserCheck,
+  UserCog,
   UserX,
   Users,
   Video,
@@ -41,13 +45,19 @@ import {
 import { useAuth0Vz } from '../context/Auth0Context';
 import { useOptInMedia } from '../hooks/useOptInMedia';
 import type {
+  ChatAttachment,
+  ChatExportPolicy,
   ChatMessage,
+  ChatScope,
   LinkPublicDescriptor,
   ReactionBurst,
   RecordingCaptureMode,
   RecordingShareVisibility,
   RoomParticipant,
+  RoomPoll,
+  RoomQaItem,
   RoomRecording,
+  RoomRole,
   ServiceView,
   WaitingGuest,
 } from '../types/rtc';
@@ -66,9 +76,26 @@ import {
   normalizeRoomCode,
 } from '../utils/routing';
 import { buildRecordingFilename } from '../utils/recordingAndCastPolicy';
+import {
+  ROOM_REACTION_EMOJIS,
+  ROOM_ROLE_META,
+  getRoomPermissions,
+  normalizeRoomRole,
+} from '../utils/rolesAndPermissions';
+import {
+  computeRoomSecurityFingerprint,
+  decryptTextAesGcm,
+  encryptTextAesGcm,
+  generateRoomAesGcmKey,
+  importRoomAesGcmKey,
+  type E2eeSecurityFingerprint,
+} from '../utils/e2eeCrypto';
 import { vzAudioEngine } from '../utils/audioSynth';
 import { rtcMemoryCollector } from '../utils/memoryManager';
 import { AccessGate, type AccessGrantedPayload } from './AccessGate';
+import { E2eeShieldModal } from './E2eeShieldModal';
+import { RoomChatPanel } from './RoomChatPanel';
+import { RoomPollsQaPanel } from './RoomPollsQaPanel';
 
 interface PendingLocalRoomRecording {
   blob: Blob;
@@ -151,23 +178,37 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   const [copiedRecordingShareLink, setCopiedRecordingShareLink] = useState(false);
   const [savedRecording, setSavedRecording] = useState<(RoomRecording & { localBlobUrl?: string }) | null>(null);
 
-  // Waiting Room Host Queue
+  // Roles, Waiting Room, Polls/Quiz, Q&A, Scoped Chat & Optional Room E2EE
+  const [myRole, setMyRole] = useState<RoomRole>('participant');
+  const [exportPolicy, setExportPolicy] = useState<ChatExportPolicy>('everyone');
+  const [roomE2eeEnabled, setRoomE2eeEnabled] = useState(false);
+  const [roomAesKey, setRoomAesKey] = useState<CryptoKey | null>(null);
+  const [roomSecurityFp, setRoomSecurityFp] = useState<E2eeSecurityFingerprint | null>(null);
+  const [showE2eeModal, setShowE2eeModal] = useState(false);
+  const [reactionPickerOpen, setReactionPickerOpen] = useState(false);
+  const [moderationNotice, setModerationNotice] = useState<string | null>(null);
+
   const [waitingList, setWaitingList] = useState<WaitingGuest[]>([]);
-  const [sidePanel, setSidePanel] = useState<'none' | 'chat' | 'waiting'>('none');
+  const [sidePanel, setSidePanel] = useState<'none' | 'chat' | 'polls' | 'qa' | 'participants' | 'waiting'>('none');
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [chatInput, setChatInput] = useState('');
+  const [polls, setPolls] = useState<RoomPoll[]>([]);
+  const [qaItems, setQaItems] = useState<RoomQaItem[]>([]);
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef(`rm-${Math.random().toString(36).slice(2, 9)}`);
+  const roomAesKeyRef = useRef<CryptoKey | null>(null);
+  const roomKeyRawRef = useRef<string | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recorderChunksRef = useRef<Blob[]>([]);
   const recorderStreamRef = useRef<MediaStream | null>(null);
   const recorderExtraStreamsRef = useRef<MediaStream[]>([]);
   const recorderAudioCtxRef = useRef<AudioContext | null>(null);
   const recordingSecRef = useRef(0);
+
+  const myPerms = useMemo(() => getRoomPermissions(myRole), [myRole]);
 
   // Sync external route changes
   useEffect(() => {
@@ -249,6 +290,18 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     setPendingAccessKey(undefined);
     setLivePeers([]);
     setWaitingList([]);
+    setChatMessages([]);
+    setPolls([]);
+    setQaItems([]);
+    setMyRole('participant');
+    setRoomE2eeEnabled(false);
+    setRoomAesKey(null);
+    roomAesKeyRef.current = null;
+    roomKeyRawRef.current = null;
+    setRoomSecurityFp(null);
+    setShowE2eeModal(false);
+    setReactionPickerOpen(false);
+    setModerationNotice(null);
     setSidePanel('none');
     setHandRaised(false);
     setScreenSharing(false);
@@ -279,13 +332,53 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     };
   }, [stopRecorderTracks]);
 
+  const activateRoomE2eeKey = useCallback(
+    async (slug: string, rawKeyBase64?: string) => {
+      try {
+        let key: CryptoKey;
+        let rawB64: string;
+        if (rawKeyBase64) {
+          key = await importRoomAesGcmKey(rawKeyBase64);
+          rawB64 = rawKeyBase64;
+        } else {
+          const generated = await generateRoomAesGcmKey();
+          key = generated.key;
+          rawB64 = generated.rawBase64;
+        }
+        roomAesKeyRef.current = key;
+        roomKeyRawRef.current = rawB64;
+        setRoomAesKey(key);
+        const fp = await computeRoomSecurityFingerprint(rawB64, slug);
+        setRoomSecurityFp(fp);
+        return rawB64;
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const stopAllDevicesRef = useRef(media.stopAllDevices);
+  stopAllDevicesRef.current = media.stopAllDevices;
+  const leaveRoomRef = useRef(leaveRoom);
+  leaveRoomRef.current = leaveRoom;
+
   // Connect real WebSocket once AccessGate grants entry
   useEffect(() => {
     if (!session) return;
     const slug = session.descriptor.slug;
-    const role = session.isHost ? 'host' : 'participant';
+    const initialRole: RoomRole = session.isHost ? 'host' : 'participant';
+    setMyRole(initialRole);
+    setExportPolicy(session.descriptor.exportPolicy || 'everyone');
+    const initialE2ee = Boolean(session.descriptor.e2eeEnabled);
+    setRoomE2eeEnabled(initialE2ee);
+    if (initialE2ee && session.isHost) {
+      void activateRoomE2eeKey(slug);
+    }
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(session.displayName)}&role=${role}`;
+    const talkIdParam = session.talkIdBadge ? `&talkIdBadge=${encodeURIComponent(session.talkIdBadge)}` : '';
+    const wsUrl = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(session.displayName)}&role=${initialRole}${talkIdParam}`;
 
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
@@ -294,13 +387,24 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       try {
         const msg = JSON.parse(ev.data as string) as Record<string, unknown>;
         if (msg.type === 'init') {
-          const peers = (msg.peers as Array<{ clientId: string; name: string; role: 'host' | 'participant'; meta?: Record<string, unknown> }>) || [];
+          const peers = (msg.peers as Array<{
+            clientId: string;
+            name: string;
+            role: string;
+            talkIdBadge?: string;
+            meta?: Record<string, unknown>;
+          }>) || [];
+          const selfPeer = peers.find((p) => p.clientId === clientIdRef.current);
+          if (selfPeer) {
+            setMyRole(normalizeRoomRole(selfPeer.role));
+          }
           const others: RoomParticipant[] = peers
             .filter((p) => p.clientId !== clientIdRef.current)
             .map((p, i) => ({
               id: p.clientId,
               name: p.name,
-              role: p.role,
+              role: normalizeRoomRole(p.role),
+              talkIdBadge: p.talkIdBadge,
               isLiveSocket: true,
               micOn: Boolean(p.meta?.micOn),
               camOn: Boolean(p.meta?.camOn),
@@ -315,8 +419,50 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           if (typeof msg.isRecording === 'boolean' && msg.isRecording) {
             setIsRoomRecording(true);
           }
+          if (typeof msg.exportPolicy === 'string') {
+            setExportPolicy(msg.exportPolicy as ChatExportPolicy);
+          }
+          if (typeof msg.e2eeEnabled === 'boolean') {
+            setRoomE2eeEnabled(msg.e2eeEnabled);
+          }
+          if (Array.isArray(msg.polls)) {
+            setPolls(msg.polls as RoomPoll[]);
+          }
+          if (Array.isArray(msg.qaItems)) {
+            setQaItems(msg.qaItems as RoomQaItem[]);
+          }
         } else if (msg.type === 'recording-state') {
           setIsRoomRecording(Boolean(msg.isRecording) || Boolean(session.descriptor.recordingEnabled));
+        } else if (msg.type === 'role-updated') {
+          const targetId = String(msg.targetId || '');
+          const nextRole = normalizeRoomRole(msg.role);
+          if (targetId === clientIdRef.current) {
+            setMyRole(nextRole);
+            setModerationNotice(`Peran Anda diperbarui menjadi ${ROOM_ROLE_META[nextRole].label}.`);
+          } else {
+            setLivePeers((prev) =>
+              prev.map((p) => (p.id === targetId ? { ...p, role: nextRole } : p))
+            );
+          }
+        } else if (msg.type === 'room-policy-updated') {
+          if (typeof msg.exportPolicy === 'string') {
+            setExportPolicy(msg.exportPolicy as ChatExportPolicy);
+          }
+          if (typeof msg.e2eeEnabled === 'boolean') {
+            setRoomE2eeEnabled(msg.e2eeEnabled);
+            if (!msg.e2eeEnabled) {
+              roomAesKeyRef.current = null;
+              roomKeyRawRef.current = null;
+              setRoomAesKey(null);
+              setRoomSecurityFp(null);
+            }
+          }
+        } else if (msg.type === 'e2ee-room-key') {
+          const rawKey = typeof msg.rawKeyBase64 === 'string' ? msg.rawKeyBase64 : '';
+          if (rawKey) {
+            setRoomE2eeEnabled(true);
+            void activateRoomE2eeKey(slug, rawKey);
+          }
         } else if (msg.type === 'peer-joined') {
           const cid = String(msg.clientId || '');
           if (!cid || cid === clientIdRef.current) return;
@@ -329,7 +475,8 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                   {
                     id: cid,
                     name: String(msg.name || 'Peserta'),
-                    role: msg.role === 'host' ? 'host' : 'participant',
+                    role: normalizeRoomRole(msg.role),
+                    talkIdBadge: typeof msg.talkIdBadge === 'string' ? msg.talkIdBadge : undefined,
                     isLiveSocket: true,
                     micOn: false,
                     camOn: false,
@@ -339,6 +486,16 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                   },
                 ]
           );
+          // Share active Room E2EE key with newly joined peer if we are Host
+          if (session.isHost && roomKeyRawRef.current && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'e2ee-room-key',
+                targetId: cid,
+                rawKeyBase64: roomKeyRawRef.current,
+              })
+            );
+          }
           vzAudioEngine.playChime('join');
         } else if (msg.type === 'peer-left') {
           const cid = String(msg.clientId || '');
@@ -347,6 +504,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           const guest: WaitingGuest = {
             clientId: String(msg.clientId || ''),
             name: String(msg.name || 'Tamu'),
+            talkIdBadge: typeof msg.talkIdBadge === 'string' ? msg.talkIdBadge : undefined,
             requestedAt: String(msg.requestedAt || ''),
           };
           setWaitingList((prev) => (prev.some((g) => g.clientId === guest.clientId) ? prev : [...prev, guest]));
@@ -370,14 +528,70 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
             )
           );
         } else if (msg.type === 'chat') {
-          const incoming: ChatMessage = {
+          const rawEncrypted = Boolean(msg.encrypted);
+          const ciphertextBase64 = typeof msg.ciphertextBase64 === 'string' ? msg.ciphertextBase64 : undefined;
+          const ivBase64 = typeof msg.ivBase64 === 'string' ? msg.ivBase64 : undefined;
+          const baseMessage: ChatMessage = {
             id: String(msg.id || Date.now()),
             senderId: String(msg.senderId || ''),
             senderName: String(msg.senderName || 'Peserta'),
+            senderRole: msg.senderRole ? normalizeRoomRole(msg.senderRole) : 'participant',
+            scope: (msg.scope as ChatScope) || 'everyone',
+            targetId: typeof msg.targetId === 'string' ? msg.targetId : undefined,
+            targetName: typeof msg.targetName === 'string' ? msg.targetName : undefined,
             text: String(msg.text || ''),
             timestamp: String(msg.timestamp || ''),
+            attachment: msg.attachment ? (msg.attachment as ChatAttachment) : undefined,
+            encrypted: rawEncrypted,
+            ciphertextBase64,
+            ivBase64,
           };
-          setChatMessages((prev) => (prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]));
+
+          if (rawEncrypted && ciphertextBase64 && ivBase64 && roomAesKeyRef.current) {
+            void decryptTextAesGcm(roomAesKeyRef.current, ciphertextBase64, ivBase64)
+              .then((plain) => {
+                setChatMessages((prev) =>
+                  prev.some((m) => m.id === baseMessage.id)
+                    ? prev
+                    : [...prev, { ...baseMessage, text: plain }]
+                );
+              })
+              .catch(() => {
+                setChatMessages((prev) =>
+                  prev.some((m) => m.id === baseMessage.id)
+                    ? prev
+                    : [...prev, { ...baseMessage, text: '[Pesan terenkripsi E2EE]' }]
+                );
+              });
+          } else {
+            setChatMessages((prev) =>
+              prev.some((m) => m.id === baseMessage.id) ? prev : [...prev, baseMessage]
+            );
+          }
+        } else if (msg.type === 'chat-deleted') {
+          const mid = String(msg.messageId || '');
+          setChatMessages((prev) => prev.filter((m) => m.id !== mid));
+        } else if (msg.type === 'poll-created' && msg.poll) {
+          const poll = msg.poll as RoomPoll;
+          setPolls((prev) => (prev.some((p) => p.id === poll.id) ? prev : [poll, ...prev]));
+        } else if (msg.type === 'poll-updated' && msg.poll) {
+          const poll = msg.poll as RoomPoll;
+          setPolls((prev) => prev.map((p) => (p.id === poll.id ? poll : p)));
+        } else if (msg.type === 'qa-created' && msg.item) {
+          const item = msg.item as RoomQaItem;
+          setQaItems((prev) => (prev.some((q) => q.id === item.id) ? prev : [item, ...prev]));
+        } else if (msg.type === 'qa-updated' && msg.item) {
+          const item = msg.item as RoomQaItem;
+          setQaItems((prev) => prev.map((q) => (q.id === item.id ? item : q)));
+        } else if (msg.type === 'force-muted') {
+          stopAllDevicesRef.current();
+          setModerationNotice(`Mikrofon Anda dibisukan oleh ${String(msg.by || 'Moderator')}.`);
+        } else if (msg.type === 'kicked') {
+          setModerationNotice(`Anda dikeluarkan dari ruang oleh ${String(msg.by || 'Moderator')}.`);
+          leaveRoomRef.current();
+        } else if (msg.type === 'session-ended') {
+          setModerationNotice('Host telah mengakhiri sesi ini dan menghapus seluruh berkas sementara.');
+          leaveRoomRef.current();
         } else if (msg.type === 'reaction') {
           const rx: ReactionBurst = {
             id: String(msg.id || Date.now()),
@@ -385,10 +599,10 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
             senderName: String(msg.senderName || 'Peserta'),
             createdAt: Date.now(),
           };
-          setReactions((prev) => [...prev.slice(-4), rx]);
+          setReactions((prev) => [...prev.slice(-6), rx]);
           window.setTimeout(() => {
             setReactions((prev) => prev.filter((r) => r.id !== rx.id));
-          }, 3000);
+          }, 3200);
         }
       } catch {
         // ignore malformed frames
@@ -399,7 +613,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       ws.close();
       wsRef.current = null;
     };
-  }, [session]);
+  }, [session, activateRoomE2eeKey]);
 
   const broadcastState = (meta: Record<string, unknown>) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -438,31 +652,280 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     setWaitingList((prev) => prev.filter((g) => g.clientId !== guest.clientId));
   };
 
-  const handleSendReaction = (emoji: string) => {
+  const handleAssignRole = (targetId: string, role: RoomRole) => {
+    if (!myPerms.canAssignRoles) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'reaction', emoji }));
+      wsRef.current.send(JSON.stringify({ type: 'role-assign', targetId, role }));
+    }
+    setLivePeers((prev) => prev.map((p) => (p.id === targetId ? { ...p, role } : p)));
+  };
+
+  const handleMutePeer = (targetId: string) => {
+    if (!myPerms.canModerateParticipants) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'mute-peer', targetId }));
+    }
+    setLivePeers((prev) => prev.map((p) => (p.id === targetId ? { ...p, micOn: false } : p)));
+  };
+
+  const handleKickPeer = (targetId: string) => {
+    if (!myPerms.canModerateParticipants) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'kick-peer', targetId }));
+    }
+    setLivePeers((prev) => prev.filter((p) => p.id !== targetId));
+  };
+
+  const handleToggleRoomE2ee = async () => {
+    if (!session || !myPerms.canToggleRoomE2ee) return;
+    const nextEnabled = !roomE2eeEnabled;
+    setRoomE2eeEnabled(nextEnabled);
+    if (nextEnabled) {
+      const rawKey = await activateRoomE2eeKey(session.descriptor.slug);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'room-e2ee-toggle', enabled: true }));
+        if (rawKey) {
+          wsRef.current.send(JSON.stringify({ type: 'e2ee-room-key', rawKeyBase64: rawKey }));
+        }
+      }
+    } else {
+      roomAesKeyRef.current = null;
+      roomKeyRawRef.current = null;
+      setRoomAesKey(null);
+      setRoomSecurityFp(null);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'room-e2ee-toggle', enabled: false }));
+      }
     }
   };
 
-  const handleSendChat = (e: FormEvent) => {
-    e.preventDefault();
-    const text = chatInput.trim();
-    if (!text) return;
+  const handleChangeExportPolicy = (policy: ChatExportPolicy) => {
+    if (!myPerms.canChangeExportPolicy) return;
+    setExportPolicy(policy);
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'chat', text }));
+      wsRef.current.send(JSON.stringify({ type: 'chat-export-policy', policy }));
+    }
+  };
+
+  const handleEndSessionForAll = async () => {
+    if (!session || !myPerms.canEndSessionForAll) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'end-session' }));
+    }
+    try {
+      await authFetch(`/api/room/${encodeURIComponent(session.descriptor.slug)}/chat-files`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // best effort cleanup
+    }
+    leaveRoom();
+  };
+
+  const handleSendReaction = (emoji: string) => {
+    setReactionPickerOpen(false);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'reaction', emoji }));
     } else if (session) {
+      const rx: ReactionBurst = {
+        id: `rx-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        emoji,
+        senderName: session.displayName,
+        createdAt: Date.now(),
+      };
+      setReactions((prev) => [...prev.slice(-6), rx]);
+      window.setTimeout(() => {
+        setReactions((prev) => prev.filter((r) => r.id !== rx.id));
+      }, 3200);
+    }
+  };
+
+  const handleSendChat = async (payload: {
+    text: string;
+    scope: ChatScope;
+    targetId?: string;
+    targetName?: string;
+    attachment?: ChatAttachment;
+  }) => {
+    if (!session) return;
+    const msgId = `rm-chat-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    let wireText = payload.text;
+    let encrypted = false;
+    let ciphertextBase64: string | undefined;
+    let ivBase64: string | undefined;
+
+    if (roomE2eeEnabled && roomAesKeyRef.current) {
+      try {
+        const enc = await encryptTextAesGcm(roomAesKeyRef.current, payload.text);
+        encrypted = true;
+        ciphertextBase64 = enc.ciphertextBase64;
+        ivBase64 = enc.ivBase64;
+        wireText = '[Pesan terenkripsi E2EE]';
+      } catch {
+        // fallback plaintext if crypto fails
+      }
+    }
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'chat',
+          id: msgId,
+          text: wireText,
+          scope: payload.scope,
+          targetId: payload.targetId,
+          targetName: payload.targetName,
+          attachment: payload.attachment,
+          encrypted,
+          ciphertextBase64,
+          ivBase64,
+        })
+      );
+    } else {
       setChatMessages((prev) => [
         ...prev,
         {
-          id: `rm-chat-${Date.now()}`,
+          id: msgId,
           senderId: clientIdRef.current,
           senderName: session.displayName,
-          text,
+          senderRole: myRole,
+          scope: payload.scope,
+          targetId: payload.targetId,
+          targetName: payload.targetName,
+          text: payload.text,
+          attachment: payload.attachment,
+          encrypted,
           timestamp: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
     }
-    setChatInput('');
+  };
+
+  const handleDeleteChatMessage = (messageId: string) => {
+    if (!myPerms.canModerateChat) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'chat-delete', messageId }));
+    }
+    setChatMessages((prev) => prev.filter((m) => m.id !== messageId));
+  };
+
+  const handleCreatePoll = (payload: {
+    mode: 'poll' | 'quiz';
+    question: string;
+    options: Array<{ id: string; text: string }>;
+    correctOptionId?: string | null;
+    allowMultiple: boolean;
+    anonymous: boolean;
+  }) => {
+    if (!session || !myPerms.canCreatePollQuiz) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'poll-create', ...payload }));
+    } else {
+      const localPoll: RoomPoll = {
+        id: `poll-${Date.now()}`,
+        mode: payload.mode,
+        question: payload.question,
+        options: payload.options,
+        correctOptionId: payload.correctOptionId || null,
+        allowMultiple: payload.allowMultiple,
+        anonymous: payload.anonymous,
+        createdBy: clientIdRef.current,
+        createdByName: session.displayName,
+        createdAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+        status: 'open',
+        votes: {},
+      };
+      setPolls((prev) => [localPoll, ...prev]);
+    }
+  };
+
+  const handleVotePoll = (pollId: string, optionIds: string[]) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'poll-vote', pollId, optionIds }));
+    } else {
+      setPolls((prev) =>
+        prev.map((p) =>
+          p.id === pollId
+            ? { ...p, votes: { ...p.votes, [clientIdRef.current]: optionIds } }
+            : p
+        )
+      );
+    }
+  };
+
+  const handleClosePoll = (pollId: string) => {
+    if (!myPerms.canCreatePollQuiz) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'poll-close', pollId }));
+    } else {
+      setPolls((prev) => prev.map((p) => (p.id === pollId ? { ...p, status: 'closed' } : p)));
+    }
+  };
+
+  const handleSubmitQa = (questionText: string, isAnonymous: boolean) => {
+    if (!session) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: 'qa-submit', question: questionText, isAnonymous })
+      );
+    } else {
+      const item: RoomQaItem = {
+        id: `qa-${Date.now()}`,
+        question: questionText,
+        authorId: clientIdRef.current,
+        authorName: isAnonymous ? 'Anonim' : session.displayName,
+        isAnonymous,
+        createdAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }),
+        upvoterIds: [clientIdRef.current],
+        status: 'open',
+      };
+      setQaItems((prev) => [item, ...prev]);
+    }
+  };
+
+  const handleUpvoteQa = (qaId: string) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'qa-upvote', qaId }));
+    } else {
+      setQaItems((prev) =>
+        prev.map((q) => {
+          if (q.id !== qaId) return q;
+          const has = q.upvoterIds.includes(clientIdRef.current);
+          return {
+            ...q,
+            upvoterIds: has
+              ? q.upvoterIds.filter((id) => id !== clientIdRef.current)
+              : [...q.upvoterIds, clientIdRef.current],
+          };
+        })
+      );
+    }
+  };
+
+  const handleAnswerQa = (qaId: string, answerText: string) => {
+    if (!session || !myPerms.canAnswerQa) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'qa-answer', qaId, answerText }));
+    } else {
+      setQaItems((prev) =>
+        prev.map((q) =>
+          q.id === qaId
+            ? { ...q, status: 'answered', answerText, answeredBy: session.displayName }
+            : q
+        )
+      );
+    }
+  };
+
+  const handleDismissQa = (qaId: string) => {
+    if (!myPerms.canDismissQa) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'qa-dismiss', qaId }));
+    } else {
+      setQaItems((prev) =>
+        prev.map((q) => (q.id === qaId ? { ...q, status: 'dismissed' } : q))
+      );
+    }
   };
 
   const broadcastRecordingState = (active: boolean) => {
@@ -728,7 +1191,8 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
     const local: RoomParticipant = {
       id: clientIdRef.current,
       name: `${session.displayName} (Anda)`,
-      role: session.isHost ? 'host' : 'participant',
+      role: myRole,
+      talkIdBadge: session.talkIdBadge,
       isLocal: true,
       isGuest: session.isGuest,
       micOn: media.micOn,
@@ -740,7 +1204,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       accentColor: '#2563EB',
     };
     return [local, ...livePeers, ...simulatedCrowd];
-  }, [session, media.micOn, media.camOn, screenSharing, handRaised, livePeers, simulatedCrowd]);
+  }, [session, myRole, media.micOn, media.camOn, screenSharing, handRaised, livePeers, simulatedCrowd]);
 
   const gridResult = useMemo(
     () => computeSfuGridPage(allParticipants, page, pageSize, pinnedId, qualityMode),
@@ -933,7 +1397,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
 
   return (
     <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-5 space-y-4">
-      {/* Clean Room Header (Zero SFU / Egress / Mbps Jargon) */}
+      {/* Clean Room Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] px-4 py-3">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -946,11 +1410,48 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Bergabung sebagai <strong className="text-slate-800 dark:text-slate-200">{session.displayName}</strong>
-            {session.isGuest ? ' (Tamu)' : ' (Akun vz.gay)'} · Video adaptif aktif
+            {' · '}
+            <span className="font-medium text-blue-600 dark:text-blue-400">{ROOM_ROLE_META[myRole].label}</span>
+            {session.talkIdBadge ? (
+              <span className="font-mono text-slate-600 dark:text-slate-300"> · ID {session.talkIdBadge}</span>
+            ) : session.isGuest ? (
+              ' · Tamu'
+            ) : (
+              ' · Akun vz.gay'
+            )}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Room E2EE Shield & Host Toggle */}
+          {roomE2eeEnabled ? (
+            <button
+              type="button"
+              onClick={() => setShowE2eeModal(true)}
+              data-testid="room-e2ee-shield-btn"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>E2EE Aktif</span>
+            </button>
+          ) : null}
+
+          {myPerms.canToggleRoomE2ee && (
+            <button
+              type="button"
+              onClick={() => void handleToggleRoomE2ee()}
+              data-testid="room-e2ee-toggle-btn"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                roomE2eeEnabled
+                  ? 'border-slate-300 dark:border-[#2A3040] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+                  : 'border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>{roomE2eeEnabled ? 'Nonaktifkan E2EE' : 'Aktifkan E2EE Ruang'}</span>
+            </button>
+          )}
+
           <select
             aria-label="Jumlah peserta simulasi"
             value={crowdCount}
@@ -1356,11 +1857,23 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         </div>
       )}
 
-      {/* Permission / Device / Recording Notice */}
-      {(media.notice || recordingNotice) && (
-        <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{recordingNotice || media.notice}</span>
+      {/* Permission / Device / Recording / Moderation Notice */}
+      {(media.notice || recordingNotice || moderationNotice) && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{moderationNotice || recordingNotice || media.notice}</span>
+          </div>
+          {moderationNotice && (
+            <button
+              type="button"
+              onClick={() => setModerationNotice(null)}
+              aria-label="Tutup pemberitahuan"
+              className="p-0.5 text-amber-700 dark:text-amber-300 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
 
@@ -1455,13 +1968,15 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                     </button>
                   </div>
 
-                  {/* Bottom Name & Mic Badge */}
+                  {/* Bottom Name, Role & Mic Badge */}
                   <div className="absolute bottom-2 inset-x-2 flex items-center justify-between gap-2">
-                    <span className="px-2 py-0.5 rounded bg-black/65 text-[11px] text-white font-medium truncate">
+                    <span className="px-2 py-0.5 rounded bg-black/70 text-[11px] text-white font-medium truncate">
                       {p.name}
+                      {p.role !== 'participant' ? ` · ${ROOM_ROLE_META[p.role].shortLabel}` : ''}
+                      {p.talkIdBadge ? ` · ${p.talkIdBadge}` : ''}
                     </span>
                     <span
-                      className={`w-6 h-6 rounded-md flex items-center justify-center ${
+                      className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
                         p.micOn ? 'bg-blue-600/85 text-white' : 'bg-black/65 text-slate-300'
                       }`}
                     >
@@ -1501,24 +2016,164 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           )}
         </div>
 
-        {/* Side Drawer: Chat or Host Waiting Room Queue */}
+        {/* Side Drawer: Chat | Polling & Kuis | Q&A | Peserta & Peran | Ruang Tunggu */}
         {sidePanel !== 'none' && (
-          <aside className="lg:col-span-4 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] flex flex-col h-[460px]">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between">
-              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-                {sidePanel === 'waiting' ? `Ruang Tunggu (${waitingList.length})` : 'Obrolan Ruang'}
-              </h2>
+          <aside className="lg:col-span-4 rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] flex flex-col h-[540px] overflow-hidden">
+            {/* Drawer Header Tabs */}
+            <div className="px-3 pt-2.5 pb-2 border-b border-slate-200 dark:border-[#232732] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                {(
+                  [
+                    { id: 'chat', label: 'Obrolan' },
+                    { id: 'polls', label: `Polling${polls.length > 0 ? ` (${polls.length})` : ''}` },
+                    { id: 'qa', label: `Q&A${qaItems.length > 0 ? ` (${qaItems.length})` : ''}` },
+                    { id: 'participants', label: `Peserta (${allParticipants.length})` },
+                    ...(myPerms.canManageWaitingRoom
+                      ? [{ id: 'waiting' as const, label: `Tunggu (${waitingList.length})` }]
+                      : []),
+                  ] as Array<{ id: 'chat' | 'polls' | 'qa' | 'participants' | 'waiting'; label: string }>
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`room-drawer-tab-${tab.id}`}
+                    onClick={() => setSidePanel(tab.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      sidePanel === tab.id
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => setSidePanel('none')}
                 aria-label="Tutup panel samping"
-                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {sidePanel === 'waiting' ? (
+            {sidePanel === 'chat' && (
+              <RoomChatPanel
+                roomSlug={session.descriptor.slug}
+                roomTitle={session.descriptor.title}
+                myClientId={clientIdRef.current}
+                myDisplayName={session.displayName}
+                myRole={myRole}
+                participants={allParticipants}
+                messages={chatMessages}
+                exportPolicy={exportPolicy}
+                roomE2eeEnabled={roomE2eeEnabled}
+                roomAesKey={roomAesKey}
+                authFetch={authFetch}
+                onSendMessage={handleSendChat}
+                onDeleteMessage={handleDeleteChatMessage}
+                onChangeExportPolicy={handleChangeExportPolicy}
+              />
+            )}
+
+            {(sidePanel === 'polls' || sidePanel === 'qa') && (
+              <RoomPollsQaPanel
+                activeTab={sidePanel}
+                myClientId={clientIdRef.current}
+                myRole={myRole}
+                polls={polls}
+                qaItems={qaItems}
+                onCreatePoll={handleCreatePoll}
+                onVotePoll={handleVotePoll}
+                onClosePoll={handleClosePoll}
+                onSubmitQa={handleSubmitQa}
+                onUpvoteQa={handleUpvoteQa}
+                onAnswerQa={handleAnswerQa}
+                onDismissQa={handleDismissQa}
+              />
+            )}
+
+            {sidePanel === 'participants' && (
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5" data-testid="room-participants-panel">
+                <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0D1017] p-2.5 text-[11px] text-slate-600 dark:text-slate-400 space-y-1">
+                  <p>
+                    <strong className="text-slate-800 dark:text-slate-200">Moderator</strong>: kelola Ruang Tunggu, bisukan/keluarkan peserta, moderasi obrolan &amp; Q&amp;A.
+                  </p>
+                  <p>
+                    <strong className="text-slate-800 dark:text-slate-200">Collaborator</strong>: presenter materi, buat Polling &amp; Kuis, jawab Q&amp;A, rekam sesi.
+                  </p>
+                </div>
+
+                {allParticipants.slice(0, 40).map((p) => (
+                  <div
+                    key={p.id}
+                    className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/60 dark:bg-[#0D1017] px-3 py-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                          {p.name}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {ROOM_ROLE_META[p.role].label}
+                          {p.talkIdBadge ? (
+                            <span className="font-mono"> · {p.talkIdBadge}</span>
+                          ) : null}
+                          {p.isLocal ? ' · Anda' : ''}
+                        </p>
+                      </div>
+                      <span
+                        className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
+                          p.micOn
+                            ? 'bg-blue-600/15 text-blue-600 dark:text-blue-400'
+                            : 'bg-slate-200 dark:bg-[#191E2A] text-slate-500'
+                        }`}
+                      >
+                        {p.micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                      </span>
+                    </div>
+
+                    {!p.isLocal && p.role !== 'host' && (myPerms.canAssignRoles || myPerms.canModerateParticipants) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/80 dark:border-[#232732]">
+                        {myPerms.canAssignRoles && (
+                          <select
+                            aria-label={`Ubah peran ${p.name}`}
+                            value={p.role}
+                            onChange={(e) => handleAssignRole(p.id, e.target.value as RoomRole)}
+                            className="px-2 py-1 rounded-md border border-slate-300 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-[11px] text-slate-800 dark:text-slate-200 cursor-pointer"
+                          >
+                            <option value="participant">Peran: Peserta</option>
+                            <option value="moderator">Peran: Moderator</option>
+                            <option value="collaborator">Peran: Collaborator</option>
+                          </select>
+                        )}
+                        {myPerms.canModerateParticipants && p.isLiveSocket && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleMutePeer(p.id)}
+                              className="px-2 py-1 rounded-md border border-slate-300 dark:border-[#2A3040] text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
+                            >
+                              Bisukan
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleKickPeer(p.id)}
+                              className="px-2 py-1 rounded-md border border-rose-500/40 text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                            >
+                              Keluarkan
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {sidePanel === 'waiting' && (
               <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
                 {waitingList.length === 0 ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1530,9 +2185,16 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                       key={guest.clientId}
                       className="rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#0D1017] p-3 space-y-2"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-white">{guest.name}</span>
-                        <span className="font-mono text-[11px] text-slate-500">{guest.requestedAt}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-white block truncate">
+                            {guest.name}
+                          </span>
+                          {guest.talkIdBadge && (
+                            <span className="font-mono text-[10px] text-slate-500">{guest.talkIdBadge}</span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-500 shrink-0">{guest.requestedAt}</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
@@ -1556,45 +2218,6 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                   ))
                 )}
               </div>
-            ) : (
-              <>
-                <div className="flex-1 overflow-y-auto p-4 space-y-3">
-                  {chatMessages.length === 0 ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Kirim pesan atau tautan untuk seluruh peserta di dalam ruang ini.
-                    </p>
-                  ) : (
-                    chatMessages.map((m) => (
-                      <div key={m.id} className="space-y-0.5 text-xs">
-                        <div className="flex items-center justify-between text-slate-500">
-                          <span className="font-medium text-slate-800 dark:text-slate-200">{m.senderName}</span>
-                          <span className="font-mono">{m.timestamp}</span>
-                        </div>
-                        <p className="text-slate-700 dark:text-slate-300 break-words">{m.text}</p>
-                      </div>
-                    ))
-                  )}
-                </div>
-                <form
-                  onSubmit={handleSendChat}
-                  className="p-3 border-t border-slate-200 dark:border-[#232732] flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Tulis pesan ruang..."
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-xs text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="submit"
-                    aria-label="Kirim pesan ruang"
-                    className="p-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
-              </>
             )}
           </aside>
         )}
@@ -1605,50 +2228,79 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         <button
           type="button"
           onClick={() => void handleToggleMic()}
-          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+          className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
             media.micOn
               ? 'bg-blue-600 text-white hover:bg-blue-500'
               : 'border border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
           }`}
         >
           {media.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          <span>{media.micOn ? 'Matikan Mikrofon' : 'Aktifkan Mikrofon'}</span>
+          <span>{media.micOn ? 'Matikan Mik' : 'Mikrofon'}</span>
         </button>
 
         <button
           type="button"
           onClick={() => void handleToggleCam()}
-          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+          className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
             media.camOn
               ? 'bg-blue-600 text-white hover:bg-blue-500'
               : 'border border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
           }`}
         >
           {media.camOn ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-          <span>{media.camOn ? 'Matikan Kamera' : 'Aktifkan Kamera'}</span>
+          <span>{media.camOn ? 'Matikan Kam' : 'Kamera'}</span>
         </button>
 
         <button
           type="button"
           onClick={handleToggleHand}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
             handRaised
               ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-400'
               : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
           }`}
         >
           <Hand className="w-4 h-4" />
-          <span>{handRaised ? 'Turunkan Tangan' : 'Angkat Tangan'}</span>
+          <span>{handRaised ? 'Turunkan' : 'Angkat Tangan'}</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => handleSendReaction('👏')}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] cursor-pointer"
-        >
-          <Smile className="w-4 h-4" />
-          <span>Reaksi</span>
-        </button>
+        {/* 12-Emoji Reaction Picker Popover */}
+        <div className="relative">
+          <button
+            type="button"
+            data-testid="room-reaction-picker-btn"
+            onClick={() => setReactionPickerOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              reactionPickerOpen
+                ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+            }`}
+          >
+            <Smile className="w-4 h-4" />
+            <span>Reaksi</span>
+          </button>
+
+          {reactionPickerOpen && (
+            <div
+              data-testid="room-reaction-picker-popover"
+              className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 z-40 w-[264px] rounded-xl border border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] shadow-2xl p-2 grid grid-cols-6 gap-1"
+            >
+              {ROOM_REACTION_EMOJIS.map((item) => (
+                <button
+                  key={item.emoji}
+                  type="button"
+                  title={item.label}
+                  aria-label={`Kirim reaksi ${item.label}`}
+                  data-testid={`reaction-emoji-${item.label}`}
+                  onClick={() => handleSendReaction(item.emoji)}
+                  className="h-9 rounded-lg hover:bg-slate-100 dark:hover:bg-[#191E2A] text-lg flex items-center justify-center transition-transform hover:scale-110 cursor-pointer"
+                >
+                  {item.emoji}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -1660,24 +2312,12 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           }`}
         >
           <MonitorUp className="w-4 h-4" />
-          <span>{screenSharing ? 'Hentikan Layar' : 'Bagikan Layar'}</span>
+          <span>{screenSharing ? 'Hentikan Layar' : 'Layar'}</span>
         </button>
 
         <button
           type="button"
-          onClick={() => setSidePanel((p) => (p === 'waiting' ? 'none' : 'waiting'))}
-          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-            sidePanel === 'waiting'
-              ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
-              : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          <span>Ruang Tunggu{waitingList.length > 0 ? ` (${waitingList.length})` : ''}</span>
-        </button>
-
-        <button
-          type="button"
+          data-testid="room-toggle-chat-btn"
           onClick={() => setSidePanel((p) => (p === 'chat' ? 'none' : 'chat'))}
           className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
             sidePanel === 'chat'
@@ -1689,7 +2329,64 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           <span>Obrolan</span>
         </button>
 
-        {(session.isHost || !isProductionVzHost(window.location.hostname)) && (
+        <button
+          type="button"
+          data-testid="room-toggle-polls-btn"
+          onClick={() => setSidePanel((p) => (p === 'polls' ? 'none' : 'polls'))}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+            sidePanel === 'polls'
+              ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+          }`}
+        >
+          <BarChart3 className="w-4 h-4" />
+          <span>Polling &amp; Kuis{polls.length > 0 ? ` (${polls.length})` : ''}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="room-toggle-qa-btn"
+          onClick={() => setSidePanel((p) => (p === 'qa' ? 'none' : 'qa'))}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+            sidePanel === 'qa'
+              ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+          }`}
+        >
+          <HelpCircle className="w-4 h-4" />
+          <span>Q&amp;A{qaItems.length > 0 ? ` (${qaItems.length})` : ''}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="room-toggle-participants-btn"
+          onClick={() => setSidePanel((p) => (p === 'participants' ? 'none' : 'participants'))}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+            sidePanel === 'participants'
+              ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+          }`}
+        >
+          <UserCog className="w-4 h-4" />
+          <span>Peserta &amp; Peran</span>
+        </button>
+
+        {myPerms.canManageWaitingRoom && (
+          <button
+            type="button"
+            onClick={() => setSidePanel((p) => (p === 'waiting' ? 'none' : 'waiting'))}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              sidePanel === 'waiting'
+                ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>Ruang Tunggu{waitingList.length > 0 ? ` (${waitingList.length})` : ''}</span>
+          </button>
+        )}
+
+        {(myPerms.canRecordSession || !isProductionVzHost(window.location.hostname)) && (
           <div className="inline-flex items-center gap-1.5">
             {!isLocalRecorderActive && (
               <select
@@ -1699,8 +2396,8 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                 onChange={(e) => setCaptureMode(e.target.value as RecordingCaptureMode)}
                 className="px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-500/40 bg-white dark:bg-[#161A24] text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
               >
-                <option value="audio_only">Rekam: Audio Rapat Saja</option>
-                <option value="screen_video">Rekam: Video Layar + Audio</option>
+                <option value="audio_only">Rekam: Audio Saja</option>
+                <option value="screen_video">Rekam: Layar + Audio</option>
               </select>
             )}
             <button
@@ -1708,7 +2405,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
               disabled={uploadingRecording}
               data-testid="room-record-toggle-btn"
               onClick={() => void handleToggleRoomRecording()}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-60 ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-60 ${
                 isLocalRecorderActive
                   ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-500'
                   : 'border-rose-300 dark:border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/10'
@@ -1725,24 +2422,44 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                 {uploadingRecording
                   ? 'Mengunggah...'
                   : isLocalRecorderActive
-                    ? `Hentikan Rekaman (${formatDurationClock(recordingSec)})`
-                    : captureMode === 'screen_video'
-                      ? 'Mulai Rekam Layar + Audio'
-                      : 'Mulai Rekam Audio'}
+                    ? `Stop (${formatDurationClock(recordingSec)})`
+                    : 'Rekam'}
               </span>
             </button>
           </div>
         )}
 
+        {myPerms.canEndSessionForAll && (
+          <button
+            type="button"
+            onClick={() => void handleEndSessionForAll()}
+            data-testid="room-end-session-all-btn"
+            title="Akhiri sesi untuk semua peserta dan hapus seluruh berkas sementara obrolan"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-500/50 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-medium cursor-pointer"
+          >
+            <Power className="w-3.5 h-3.5" />
+            <span>Akhiri Sesi</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={leaveRoom}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition-colors cursor-pointer"
         >
           <PhoneOff className="w-4 h-4" />
-          <span>Keluar Ruang</span>
+          <span>Keluar</span>
         </button>
       </div>
+
+      {/* E2EE Shield Verification Modal */}
+      <E2eeShieldModal
+        open={showE2eeModal}
+        onClose={() => setShowE2eeModal(false)}
+        contextTitle={`${session.descriptor.title} (${session.descriptor.slug})`}
+        mode="room"
+        fingerprint={roomSecurityFp}
+      />
     </div>
   );
 }
