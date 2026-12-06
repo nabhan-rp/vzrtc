@@ -30,6 +30,21 @@ run_worker_first = [
 [observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issue_detection]
+enabled = true
 
 # Cloudflare Workers Paid — 30s CPU time limit for signaling/RSS/API orchestration
 [limits]
