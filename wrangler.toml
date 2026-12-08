@@ -121,6 +121,10 @@ bucket_name = "vz-rtc-media"
 # ==============================================================================
 # Public Environment Variables (Secrets stored via `npx wrangler secret put`)
 # Required Secrets: CALLS_APP_SECRET, TURN_SERVICE_TOKEN
+# Optional Embed Security Secrets (comma-separated domains, supports *.domain.com):
+#   npx wrangler secret put EMBED_ALLOWED_DOMAINS     (Global developer allowlist for <iframe> embeds)
+#   npx wrangler secret put EMBED_DISALLOWED_DOMAINS  (Global developer disallowlist/blocklist for <iframe> embeds)
+# (Alternatively, you may set them as plaintext keys inside [vars] below if not using Secrets.)
 # ==============================================================================
 [vars]
 APP_HUB_DOMAIN = "rtc.vz.gay"
@@ -136,3 +140,4 @@ RTC_R2_PUBLIC_URL = "https://rtc.vz.cdn.jajanserver.biz.id"
 MAX_WEBCAM_QUALITY_LEVEL = "480"
 COMPANY_NAME = "PT Galeri Langkah Bahagia Yuwana"
 COMPANY_BRAND = "vz.gay"
+

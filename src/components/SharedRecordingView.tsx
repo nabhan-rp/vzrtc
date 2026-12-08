@@ -13,12 +13,14 @@ import {
   ExternalLink,
   AlertTriangle,
   EyeOff,
+  Code2,
 } from 'lucide-react';
 import type { SharedRecordingPublicDescriptor } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
 import { buildRecordingFilename } from '../utils/recordingAndCastPolicy';
 import { applyClientSeoMetadata, computeRtcSeoMetadata } from '../utils/seoManager';
 import { buildCanonicalRecordingShareUrl, formatDurationClock } from '../utils/routing';
+import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
 
 interface SharedRecordingViewProps {
   recordingId: string;
@@ -57,6 +59,7 @@ export const SharedRecordingView: React.FC<SharedRecordingViewProps> = ({
   const [verifyingPin, setVerifyingPin] = useState(false);
   const [mediaGrant, setMediaGrant] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [embedPanelOpen, setEmbedPanelOpen] = useState(false);
 
   const loadDescriptor = useCallback(
     async (grantToken?: string | null) => {
@@ -404,25 +407,50 @@ export const SharedRecordingView: React.FC<SharedRecordingViewProps> = ({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleCopyShareLink}
-            data-testid="shared-recording-copy-link"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#161A24] hover:bg-slate-100 dark:hover:bg-[#1E2330] text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors shrink-0 cursor-pointer"
-          >
-            {copiedLink ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-500" />
-                Tautan Disalin
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" />
-                Salin Tautan 7 Hari
-              </>
-            )}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setEmbedPanelOpen((prev) => !prev)}
+              data-testid="shared-recording-embed-toggle"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                embedPanelOpen
+                  ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
+                  : 'border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#161A24] hover:bg-slate-100 dark:hover:bg-[#1E2330] text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              Sematkan ke Web
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyShareLink}
+              data-testid="shared-recording-copy-link"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#161A24] hover:bg-slate-100 dark:hover:bg-[#1E2330] text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+            >
+              {copiedLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  Tautan Disalin
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Salin Tautan 7 Hari
+                </>
+              )}
+            </button>
+          </div>
         </div>
+
+        {embedPanelOpen && (
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-slate-50/70 dark:bg-[#0D1017] p-4">
+            <EmbedCodeGeneratorPanel
+              targetType="recording"
+              slug={rec.id}
+              title={rec.title}
+            />
+          </div>
+        )}
 
         {/* Media Player */}
         <div className="rounded-xl bg-slate-950 border border-slate-800 p-4">

@@ -34,12 +34,14 @@ type DoPeerRole =
   | 'speaker'
   | 'listener'
   | 'waiting'
-  | 'obs_overlay';
+  | 'obs_overlay'
+  | 'embed_viewer';
 
 interface PeerAttachment {
   clientId: string;
   name: string;
   role: DoPeerRole;
+  embedInteractive?: boolean;
   talkIdBadge?: string;
   e2eePublicKeyJwk?: Record<string, unknown>;
   meta: Record<string, unknown>;
@@ -154,7 +156,10 @@ abstract class BaseRealtimeRoomDO {
       const peers = this.state
         .getWebSockets()
         .map((sock) => sock.deserializeAttachment() as PeerAttachment)
-        .filter((a) => Boolean(a && a.role !== 'waiting' && a.role !== 'obs_overlay'));
+        .filter(
+          (a) =>
+            Boolean(a && a.role !== 'waiting' && a.role !== 'obs_overlay' && a.role !== 'embed_viewer')
+        );
       return Response.json({
         peers,
         polls: this.polls,
@@ -180,9 +185,12 @@ abstract class BaseRealtimeRoomDO {
       rawRole === 'speaker' ||
       rawRole === 'listener' ||
       rawRole === 'waiting' ||
-      rawRole === 'obs_overlay'
+      rawRole === 'obs_overlay' ||
+      rawRole === 'embed_viewer'
         ? rawRole
         : 'participant';
+    const embedInteractive =
+      role === 'embed_viewer' ? url.searchParams.get('embedInteractive') !== '0' : undefined;
 
     // @ts-expect-error Cloudflare Workers WebSocketPair global
     const pair = new WebSocketPair();
@@ -193,6 +201,7 @@ abstract class BaseRealtimeRoomDO {
       clientId,
       name,
       role,
+      embedInteractive,
       talkIdBadge,
       meta: { micOn: false, camOn: false, handRaised: false },
     } satisfies PeerAttachment);
@@ -218,7 +227,9 @@ abstract class BaseRealtimeRoomDO {
         .getWebSockets()
         .map((sock) => sock.deserializeAttachment() as PeerAttachment)
         .filter(Boolean);
-      const peers = attachments.filter((a) => a.role !== 'waiting' && a.role !== 'obs_overlay');
+      const peers = attachments.filter(
+        (a) => a.role !== 'waiting' && a.role !== 'obs_overlay' && a.role !== 'embed_viewer'
+      );
       const waitingList = isModeratorOrHost(role)
         ? attachments
             .filter((a) => a.role === 'waiting')
@@ -242,7 +253,7 @@ abstract class BaseRealtimeRoomDO {
           obsState: this.obsState,
         })
       );
-      if (role !== 'obs_overlay') {
+      if (role !== 'obs_overlay' && role !== 'embed_viewer') {
         this.broadcastActive(
           { type: 'peer-joined', clientId, name, role, talkIdBadge },
           serverSocket
@@ -264,6 +275,23 @@ abstract class BaseRealtimeRoomDO {
     try {
       const data = JSON.parse(message) as Record<string, unknown>;
       const type = String(data.type || '');
+
+      // Embedded web viewers may only interact via public chat (everyone), reactions, poll votes, and Q&A when enabled
+      if (sender.role === 'embed_viewer') {
+        if (sender.embedInteractive === false) return;
+        const allowedForEmbed =
+          type === 'chat' ||
+          type === 'reaction' ||
+          type === 'poll-vote' ||
+          type === 'qa-submit' ||
+          type === 'qa-upvote';
+        if (!allowedForEmbed) return;
+        if (type === 'chat' && data.scope && data.scope !== 'everyone') return;
+        if (typeof data.senderName === 'string' && data.senderName.trim()) {
+          sender.name = data.senderName.trim().slice(0, 40);
+          ws.serializeAttachment(sender);
+        }
+      }
 
       if (type === 'obs-pin-qa') {
         if (!isCollaboratorOrHost(sender.role)) return;
@@ -616,7 +644,7 @@ abstract class BaseRealtimeRoomDO {
 
   async webSocketClose(ws: CfWebSocket): Promise<void> {
     const sender = ws.deserializeAttachment() as PeerAttachment | null;
-    if (sender && sender.role !== 'obs_overlay') {
+    if (sender && sender.role !== 'obs_overlay' && sender.role !== 'embed_viewer') {
       this.broadcastActive(
         {
           type: sender.role === 'waiting' ? 'waiting-left' : 'peer-left',
@@ -631,7 +659,9 @@ abstract class BaseRealtimeRoomDO {
     const remainingActive = this.state.getWebSockets().filter((sock) => {
       if (sock === ws) return false;
       const att = sock.deserializeAttachment() as PeerAttachment | null;
-      return Boolean(att && att.role !== 'waiting' && att.role !== 'obs_overlay');
+      return Boolean(
+        att && att.role !== 'waiting' && att.role !== 'obs_overlay' && att.role !== 'embed_viewer'
+      );
     });
     if (remainingActive.length === 0) {
       await this.purgeEphemeralFiles();

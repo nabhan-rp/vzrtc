@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
   Check,
+  Code2,
   Copy,
   ExternalLink,
   Eye,
@@ -35,8 +36,9 @@ import {
 } from '../utils/obsIntegration';
 import { isProductionVzHost } from '../utils/routing';
 import { ObsWebSocketV5Client } from '../utils/obsWebSocketClient';
+import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
 
-type ObsTabId = 'devices' | 'whip' | 'overlay' | 'websocket';
+type ObsTabId = 'devices' | 'whip' | 'overlay' | 'websocket' | 'embed';
 
 export interface ObsStudioHubModalProps {
   isOpen: boolean;
@@ -349,6 +351,7 @@ export const ObsStudioHubModal: React.FC<ObsStudioHubModalProps> = ({
     { id: 'whip', label: 'WHIP Stream Ingest', icon: <Radio className="w-4 h-4" /> },
     { id: 'overlay', label: 'Browser Source', icon: <Layers className="w-4 h-4" /> },
     { id: 'websocket', label: 'Remote OBS WS', icon: <Sliders className="w-4 h-4" /> },
+    { id: 'embed', label: 'Sematkan ke Web', icon: <Code2 className="w-4 h-4" /> },
   ];
 
   return (
@@ -1036,6 +1039,15 @@ export const ObsStudioHubModal: React.FC<ObsStudioHubModalProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {/* TAB 5: Universal Web Embed (<iframe>) */}
+          {activeTab === 'embed' && (
+            <EmbedCodeGeneratorPanel
+              targetType={service === 'room' ? 'room' : 'cast_live'}
+              slug={slug}
+              title={title}
+            />
           )}
         </div>
       </div>

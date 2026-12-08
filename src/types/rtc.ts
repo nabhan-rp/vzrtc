@@ -382,3 +382,47 @@ export interface ObsWebSocketStatus {
   recordTimecode: string;
 }
 
+export type EmbedTargetType = 'room' | 'cast_live' | 'cast_episode' | 'recording';
+export type EmbedDomainPolicy = 'any' | 'allowlist';
+
+export interface EmbedSiteToken {
+  id: string;
+  token: string;
+  label: string;
+  allowedDomain: string;
+  maxUses: number | null;
+  usedCount: number;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+}
+
+export interface EmbedStageConfig {
+  targetType: EmbedTargetType;
+  slug: string;
+  enabled: boolean;
+  domainPolicy: EmbedDomainPolicy;
+  allowedDomains: string[];
+  requireEmbedKey: boolean;
+  allowGuestInteraction: boolean;
+  defaultShowChat: boolean;
+  defaultShowPolls: boolean;
+  defaultShowQa: boolean;
+  tokens: EmbedSiteToken[];
+  updatedAt: string;
+}
+
+export interface EmbedDeveloperDomainPolicy {
+  allowedDomains: string[];
+  disallowedDomains: string[];
+}
+
+export interface EmbedDeveloperPolicySummary {
+  hasGlobalAllowlist: boolean;
+  globalAllowedDomains: string[];
+  hasGlobalDisallowlist: boolean;
+  globalDisallowedCount: number;
+}
+
+
+

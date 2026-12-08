@@ -3,6 +3,7 @@ import {
   BookOpen,
   Camera,
   Clock,
+  Code2,
   FileArchive,
   Globe,
   KeyRound,
@@ -65,8 +66,14 @@ export function GuideView({ onNavigate }: GuideViewProps) {
           >
             4. Integrasi OBS Studio
           </a>
+          <a
+            href="#web-embed"
+            className="text-indigo-700 dark:text-indigo-400 hover:underline underline-offset-4"
+          >
+            5. Sematkan ke Web (&lt;iframe&gt;)
+          </a>
           <a href="#talk-id-e2ee" className="hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline">
-            5. VZ Talk ID &amp; E2EE
+            6. VZ Talk ID &amp; E2EE
           </a>
         </nav>
       </header>
@@ -401,10 +408,169 @@ export function GuideView({ onNavigate }: GuideViewProps) {
         </div>
       </section>
 
-      {/* Section 5: VZ Talk ID & E2EE */}
+      {/* Section 5: Universal Web Embed (<iframe>) & Per-Site Embed Token Security */}
+      <section
+        id="web-embed"
+        data-testid="guide-web-embed-section"
+        className="rounded-2xl border border-indigo-200 dark:border-indigo-900/50 bg-white dark:bg-[#11141B] p-6 sm:p-7 space-y-6 scroll-mt-20"
+      >
+        <div className="space-y-2">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
+            <Code2 className="w-4 h-4" />
+            <span>Universal Web Embed · &lt;iframe&gt; &amp; Token per Situs</span>
+          </div>
+          <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
+            5. Menyematkan Video OBS, VZ Room, VZ Cast &amp; Rekaman ke Situs Web Luar
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+            Pemilik tautan, Host, dan Collaborator dapat menyematkan siaran maupun konten rekaman langsung ke
+            blog, portal kampus, LMS, atau situs komunitas menggunakan kode HTML{' '}
+            <code className="font-mono text-xs px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800">&lt;iframe&gt;</code>{' '}
+            yang responsif dan aman.
+          </p>
+        </div>
+
+        {/* 4 Supported Content Types */}
+        <div className="grid sm:grid-cols-2 gap-3.5">
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0D1017] p-4 space-y-1">
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              Siaran OBS Studio (WHIP) &amp; VZ Room Live
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Buka <strong>Studio OBS → Tab Sematkan ke Web</strong> di dalam ruang VZ Room. Pengunjung situs luar
+              menonton siaran OBS &amp; panggung tanpa mengakses kamera atau mikrofon mereka.
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0D1017] p-4 space-y-1">
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              VZ Cast Live Audio Space
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Dapat diambil melalui <strong>Studio OBS → Sematkan ke Web</strong> atau tombol{' '}
+              <strong>Bagikan → Sematkan ke Web</strong> pada kartu siaran langsung VZ Cast.
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0D1017] p-4 space-y-1">
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              Episode Podcast VZ Cast
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Klik ikon <strong>Bagikan</strong> pada episode podcast lalu pilih tab{' '}
+              <strong>Sematkan ke Web (&lt;iframe&gt;)</strong> untuk menempelkan pemutar audio HTML5 ke artikel web.
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0D1017] p-4 space-y-1">
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              Rekaman Cloud 7 Hari VZ Room
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Pada halaman pemutar rekaman sementara 7 hari, klik <strong>Sematkan ke Web</strong> untuk mendapatkan
+              kode iframe video/audio yang otomatis menghormati masa retensi 7 hari.
+            </p>
+          </div>
+        </div>
+
+        {/* Interactive Panels & Security Controls */}
+        <div className="grid sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-[#232732]">
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <h3>Mode Tonton + Panel Interaktif Opsional</h3>
+            </div>
+            <ul className="list-disc list-inside space-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              <li>
+                Secara default pemutar embed berjalan dalam <strong>mode tonton/dengar saja</strong> (tanpa akses
+                kamera/mikrofon dan tidak tampil sebagai peserta panggung).
+              </li>
+              <li>
+                Host dapat mengaktifkan panel samping opsional: <strong>Obrolan Publik</strong> (<code className="font-mono text-xs">chat=1</code>),{' '}
+                <strong>Polling &amp; Kuis</strong> (<code className="font-mono text-xs">polls=1</code>), serta{' '}
+                <strong>Q&amp;A</strong> (<code className="font-mono text-xs">qa=1</code>).
+              </li>
+              <li>
+                Obrolan privat Admin/Moderator dan pesan langsung (DM) sepenuhnya terisolasi dan tidak pernah
+                dikirim ke pemutar embed.
+              </li>
+            </ul>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <KeyRound className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <h3>Allowlist Domain &amp; Token Embed per Situs (?embed_key=)</h3>
+            </div>
+            <ul className="list-disc list-inside space-y-1 text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              <li>
+                <strong>Kebijakan Domain</strong>: Pilih <em>Semua Situs Web (*)</em> agar bebas disematkan, atau{' '}
+                <em>Daftar Domain Diizinkan</em> (contoh: <span className="font-mono text-xs">portal.kampus.ac.id, *.komunitas.id</span>)
+                yang ditegakkan oleh header <span className="font-mono text-xs">Content-Security-Policy: frame-ancestors</span> dan validasi server.
+              </li>
+              <li>
+                <strong>Token Embed Khusus per Situs</strong>: Aktifkan opsi <em>Wajibkan Token Embed</em> untuk
+                menerbitkan kunci unik (<span className="font-mono text-xs">?embed_key=emb_...</span>) bagi setiap situs mitra,
+                lengkap dengan pilihan <strong>Domain Terikat</strong>, <strong>Kuota Pemakaian (1x / 5x / Nx / Tak Terbatas)</strong>,
+                dan tombol <strong>Cabut</strong> instan tanpa memengaruhi situs mitra lainnya.
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        {/* Developer Global Allowlist & Disallowlist via Cloudflare Workers Secrets */}
+        <div
+          data-testid="guide-web-embed-dev-secrets"
+          className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/80 dark:bg-[#0D1017] p-4 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+              <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <span>Kebijakan Domain Global oleh Developer (Cloudflare Workers Secrets / Vars)</span>
+            </div>
+            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              Prioritas Tertinggi di Edge Worker
+            </span>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            Selain pengaturan per tautan oleh pembuat link, developer/administrator dapat menetapkan{' '}
+            <strong>allowlist global</strong> maupun <strong>disallowlist (blocklist) global</strong> secara terpusat di{' '}
+            <strong>Cloudflare Workers Secrets</strong> (atau <code className="font-mono text-[11px]">[vars]</code> di{' '}
+            <code className="font-mono text-[11px]">wrangler.toml</code> / <code className="font-mono text-[11px]">.env</code>).
+            Daftar blokir developer selalu menang atas pengaturan tautan individu dan diterapkan pada header{' '}
+            <code className="font-mono text-[11px]">Content-Security-Policy: frame-ancestors</code>, endpoint verifikasi embed,
+            serta koneksi WebSocket penonton.
+          </p>
+          <div className="grid sm:grid-cols-2 gap-3 pt-1">
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] p-3 space-y-1">
+              <div className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                EMBED_ALLOWED_DOMAINS
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                Opsional. Jika diisi (mis. <code className="font-mono">portal.kampus.ac.id, *.komunitas.id</code>),
+                hanya domain dalam daftar ini yang pernah diizinkan menyematkan iframe VZ RTC secara global.
+              </p>
+              <code className="block font-mono text-[10px] text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900 rounded px-2 py-1 overflow-x-auto">
+                npx wrangler secret put EMBED_ALLOWED_DOMAINS
+              </code>
+            </div>
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] p-3 space-y-1">
+              <div className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+                EMBED_DISALLOWED_DOMAINS
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                Opsional. Domain yang masuk daftar blokir ini (mis. <code className="font-mono">spam.example, *.mirror.net</code>)
+                selalu ditolak (HTTP 403) dan tidak akan diekspos ke publik.
+              </p>
+              <code className="block font-mono text-[10px] text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900 rounded px-2 py-1 overflow-x-auto">
+                npx wrangler secret put EMBED_DISALLOWED_DOMAINS
+              </code>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 6: VZ Talk ID & E2EE */}
       <section id="talk-id-e2ee" className="space-y-4 scroll-mt-20">
         <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-          5. VZ Talk ID (Maksimal 5 ID Aktif) &amp; Enkripsi E2EE
+          6. VZ Talk ID (Maksimal 5 ID Aktif) &amp; Enkripsi E2EE
         </h2>
         <div className="grid sm:grid-cols-2 gap-4">
           <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 space-y-2">

@@ -24,7 +24,9 @@ import {
   resolveServiceNavigationAction,
 } from './utils/routing';
 import { ObsBrowserSourceView } from './components/ObsBrowserSourceView';
+import { WebEmbedPlayerView } from './components/WebEmbedPlayerView';
 import { parseObsOverlayQuery } from './utils/obsIntegration';
+import { parseEmbedQuery } from './utils/embedIntegration';
 import { applyClientSeoMetadata, computeRtcSeoMetadata } from './utils/seoManager';
 
 function AppShell() {
@@ -35,6 +37,15 @@ function AppShell() {
     window.location.search,
     route.view === 'cast' || route.subdomainMode === 'cast' ? 'cast' : 'room',
     route.entityCode
+  );
+  const embedQuery = parseEmbedQuery(
+    window.location.search,
+    route.recordingId
+      ? 'recording'
+      : route.view === 'cast' || route.subdomainMode === 'cast'
+        ? 'cast_episode'
+        : 'room',
+    route.recordingId || route.entityCode || ''
   );
   const [activeVisibility, setActiveVisibility] = useState<LinkVisibility | undefined>(undefined);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -151,6 +162,21 @@ function AppShell() {
         widget={obsOverlay.widget}
         token={obsOverlay.token}
         compact={obsOverlay.compact}
+      />
+    );
+  }
+
+  if (embedQuery?.active) {
+    return (
+      <WebEmbedPlayerView
+        targetType={embedQuery.targetType}
+        slug={embedQuery.slug}
+        embedKey={embedQuery.embedKey}
+        showChat={embedQuery.showChat}
+        showPolls={embedQuery.showPolls}
+        showQa={embedQuery.showQa}
+        theme={embedQuery.theme}
+        compact={embedQuery.compact}
       />
     );
   }

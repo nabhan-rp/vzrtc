@@ -92,8 +92,27 @@ import {
   generateObsStreamKey,
   validateWhipBearerAuth,
 } from '../src/utils/obsIntegration';
-import type { ObsServiceScope, ObsStageConfig } from '../src/types/rtc';
-import type { TalkIdRecord, TalkIdStyle } from '../src/types/rtc';
+import {
+  buildFrameAncestorsCspHeader,
+  createDefaultEmbedConfig,
+  evaluateEmbedAccess,
+  generateEmbedSiteToken,
+  isValidEmbedTargetType,
+  normalizeEmbedDomainPattern,
+  normalizeEmbedDomainPolicy,
+  parseAllowedDomainsInput,
+  parseDeveloperEmbedPolicy,
+  summarizeDeveloperEmbedPolicy,
+} from '../src/utils/embedIntegration';
+import type {
+  EmbedSiteToken,
+  EmbedStageConfig,
+  EmbedTargetType,
+  ObsServiceScope,
+  ObsStageConfig,
+  TalkIdRecord,
+  TalkIdStyle,
+} from '../src/types/rtc';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -164,6 +183,8 @@ export interface Env {
   TURN_SERVICE_TOKEN: string;
   RTC_R2_PUBLIC_URL: string;
   CAST_R2_PUBLIC_URL?: string;
+  EMBED_ALLOWED_DOMAINS?: string;
+  EMBED_DISALLOWED_DOMAINS?: string;
 }
 
 interface VerifiedAuth0Profile {
@@ -856,6 +877,48 @@ export default {
         if (!storedCfg || !constantTimeTokenEqual(obsToken, storedCfg.overlayToken)) {
           return new Response('Token OBS Browser Source tidak valid atau telah dirotasi.', { status: 401 });
         }
+      }
+
+      if (url.searchParams.get('role') === 'embed_viewer') {
+        if (service !== 'room' && service !== 'cast') {
+          return new Response('Web Embed hanya mendukung VZ Room & VZ Cast Live.', { status: 403 });
+        }
+        const embedTarget: EmbedTargetType = service === 'room' ? 'room' : 'cast_live';
+        const embedSlug = normalizeWorkerSlug(channelId);
+        const embedKvKey = `embed:cfg:${embedTarget}:${embedSlug}`;
+        let embedCfg = createDefaultEmbedConfig(embedTarget, embedSlug);
+        if (env.RTC_CACHE_KV) {
+          const rawEmbed = await env.RTC_CACHE_KV.get(embedKvKey, 'text');
+          if (typeof rawEmbed === 'string' && rawEmbed) {
+            try {
+              embedCfg = JSON.parse(rawEmbed) as EmbedStageConfig;
+            } catch {
+              // fallback default
+            }
+          }
+        }
+        const devEmbedPolicy = parseDeveloperEmbedPolicy(
+          env.EMBED_ALLOWED_DOMAINS,
+          env.EMBED_DISALLOWED_DOMAINS
+        );
+        const wsEval = evaluateEmbedAccess({
+          config: embedCfg,
+          submittedKey: (url.searchParams.get('embedKey') || '').trim(),
+          refererOrigin:
+            request.headers.get('origin') || request.headers.get('referer') || null,
+          selfHost: url.host,
+          consumeUse: false,
+          devPolicy: devEmbedPolicy,
+        });
+        if (!wsEval.allowed) {
+          return new Response(wsEval.reason || 'Akses Web Embed ditolak.', {
+            status: wsEval.statusCode,
+          });
+        }
+        const forwardedUrl = new URL(request.url);
+        forwardedUrl.searchParams.set('embedInteractive', embedCfg.allowGuestInteraction ? '1' : '0');
+        const stub = binding.get(binding.idFromName(channelId));
+        return stub.fetch(new Request(forwardedUrl.toString(), request));
       }
 
       const stub = binding.get(binding.idFromName(channelId));
@@ -4448,6 +4511,418 @@ ${itemsXml}
       );
     }
 
+    // ============================================================================
+    // 17e. Universal Web Embed (<iframe>) Config, Domain Allowlist & Per-Site Tokens
+    // ============================================================================
+    const loadOrCreateWorkerEmbedConfig = async (
+      targetType: EmbedTargetType,
+      rawSlug: string
+    ): Promise<EmbedStageConfig> => {
+      const slug = normalizeWorkerSlug(rawSlug);
+      const kvKey = `embed:cfg:${targetType}:${slug}`;
+      if (env.RTC_CACHE_KV) {
+        const raw = await env.RTC_CACHE_KV.get(kvKey, 'text');
+        if (typeof raw === 'string' && raw) {
+          try {
+            return JSON.parse(raw) as EmbedStageConfig;
+          } catch {
+            // fall through to default
+          }
+        }
+      }
+      return createDefaultEmbedConfig(targetType, slug);
+    };
+
+    const saveWorkerEmbedConfig = async (cfg: EmbedStageConfig): Promise<void> => {
+      cfg.updatedAt = new Date().toISOString();
+      if (env.RTC_CACHE_KV) {
+        await env.RTC_CACHE_KV.put(`embed:cfg:${cfg.targetType}:${cfg.slug}`, JSON.stringify(cfg), {
+          expirationTtl: 60 * 60 * 24 * 30,
+        });
+      }
+    };
+
+    const workerDevEmbedPolicy = parseDeveloperEmbedPolicy(
+      env.EMBED_ALLOWED_DOMAINS,
+      env.EMBED_DISALLOWED_DOMAINS
+    );
+    const workerDevEmbedSummary = summarizeDeveloperEmbedPolicy(workerDevEmbedPolicy);
+
+    const embedTokenDeleteMatch = url.pathname.match(
+      /^\/api\/embed\/config\/(room|cast_live|cast_episode|recording)\/([a-zA-Z0-9_-]{2,80})\/tokens\/([a-zA-Z0-9_-]{3,80})$/
+    );
+    if (embedTokenDeleteMatch && request.method === 'DELETE') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Wajib login Auth0 SSO untuk mencabut Token Embed.' },
+          { status: 401 }
+        );
+      }
+      const targetType = embedTokenDeleteMatch[1] as EmbedTargetType;
+      const cfg = await loadOrCreateWorkerEmbedConfig(targetType, embedTokenDeleteMatch[2]);
+      const tok = cfg.tokens.find((t) => t.id === embedTokenDeleteMatch[3]);
+      if (!tok) {
+        return Response.json({ error: 'Token Embed tidak ditemukan.' }, { status: 404 });
+      }
+      tok.revokedAt = new Date().toISOString();
+      await saveWorkerEmbedConfig(cfg);
+      return Response.json({
+        ok: true,
+        config: cfg,
+        cspHeader: buildFrameAncestorsCspHeader(cfg, workerDevEmbedPolicy),
+        devPolicy: workerDevEmbedSummary,
+      });
+    }
+
+    const embedTokensCreateMatch = url.pathname.match(
+      /^\/api\/embed\/config\/(room|cast_live|cast_episode|recording)\/([a-zA-Z0-9_-]{2,80})\/tokens$/
+    );
+    if (embedTokensCreateMatch && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Wajib login Auth0 SSO untuk menerbitkan Token Embed situs.' },
+          { status: 401 }
+        );
+      }
+      const targetType = embedTokensCreateMatch[1] as EmbedTargetType;
+      const cfg = await loadOrCreateWorkerEmbedConfig(targetType, embedTokensCreateMatch[2]);
+      const body = (await request.json().catch(() => ({}))) as {
+        label?: string;
+        allowedDomain?: string;
+        maxUses?: number | null;
+      };
+      const label = (typeof body.label === 'string' ? body.label.trim() : '').slice(0, 60) || 'Situs Eksternal';
+      const rawDomain = typeof body.allowedDomain === 'string' ? body.allowedDomain.trim() : '';
+      const normalizedDomain = rawDomain ? normalizeEmbedDomainPattern(rawDomain) : '';
+      if (rawDomain && !normalizedDomain) {
+        return Response.json(
+          { error: 'Format domain terikat tidak valid. Contoh: portal.kampus.ac.id atau *.komunitas.id' },
+          { status: 400 }
+        );
+      }
+      let maxUses: number | null = null;
+      if (body.maxUses !== null && body.maxUses !== undefined && String(body.maxUses).trim() !== '') {
+        const parsed = Math.floor(Number(body.maxUses));
+        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100000) {
+          return Response.json(
+            { error: 'Kuota pemakaian token harus berupa angka 1 hingga 100.000 atau kosong (tak terbatas).' },
+            { status: 400 }
+          );
+        }
+        maxUses = parsed;
+      }
+      if (cfg.tokens.filter((t) => !t.revokedAt).length >= 50) {
+        return Response.json(
+          { error: 'Maksimal 50 token embed aktif per konten. Cabut token lama terlebih dahulu.' },
+          { status: 400 }
+        );
+      }
+      const tokenObj: EmbedSiteToken = {
+        id: createId('embtok'),
+        token: generateEmbedSiteToken(),
+        label,
+        allowedDomain: normalizedDomain || '',
+        maxUses,
+        usedCount: 0,
+        createdAt: new Date().toISOString(),
+        revokedAt: null,
+        lastUsedAt: null,
+      };
+      cfg.tokens.unshift(tokenObj);
+      await saveWorkerEmbedConfig(cfg);
+      return Response.json(
+        {
+          token: tokenObj,
+          config: cfg,
+          cspHeader: buildFrameAncestorsCspHeader(cfg, workerDevEmbedPolicy),
+          devPolicy: workerDevEmbedSummary,
+        },
+        { status: 201 }
+      );
+    }
+
+    const embedConfigMatch = url.pathname.match(
+      /^\/api\/embed\/config\/(room|cast_live|cast_episode|recording)\/([a-zA-Z0-9_-]{2,80})$/
+    );
+    if (embedConfigMatch) {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Wajib login Auth0 SSO untuk mengelola pengaturan sematan (embed).' },
+          { status: 401 }
+        );
+      }
+      const targetType = embedConfigMatch[1] as EmbedTargetType;
+      const cfg = await loadOrCreateWorkerEmbedConfig(targetType, embedConfigMatch[2]);
+      if (request.method === 'GET') {
+        return Response.json({
+          config: cfg,
+          cspHeader: buildFrameAncestorsCspHeader(cfg, workerDevEmbedPolicy),
+          devPolicy: workerDevEmbedSummary,
+        });
+      }
+      if (request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          enabled?: boolean;
+          domainPolicy?: string;
+          allowedDomains?: string[] | string;
+          requireEmbedKey?: boolean;
+          allowGuestInteraction?: boolean;
+          defaultShowChat?: boolean;
+          defaultShowPolls?: boolean;
+          defaultShowQa?: boolean;
+        };
+        if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
+        if (body.domainPolicy !== undefined) cfg.domainPolicy = normalizeEmbedDomainPolicy(body.domainPolicy);
+        if (Array.isArray(body.allowedDomains)) {
+          cfg.allowedDomains = parseAllowedDomainsInput(body.allowedDomains.join('\n'));
+        } else if (typeof body.allowedDomains === 'string') {
+          cfg.allowedDomains = parseAllowedDomainsInput(body.allowedDomains);
+        }
+        if (typeof body.requireEmbedKey === 'boolean') cfg.requireEmbedKey = body.requireEmbedKey;
+        if (typeof body.allowGuestInteraction === 'boolean') cfg.allowGuestInteraction = body.allowGuestInteraction;
+        if (typeof body.defaultShowChat === 'boolean') cfg.defaultShowChat = body.defaultShowChat;
+        if (typeof body.defaultShowPolls === 'boolean') cfg.defaultShowPolls = body.defaultShowPolls;
+        if (typeof body.defaultShowQa === 'boolean') cfg.defaultShowQa = body.defaultShowQa;
+        await saveWorkerEmbedConfig(cfg);
+        return Response.json({
+          config: cfg,
+          cspHeader: buildFrameAncestorsCspHeader(cfg, workerDevEmbedPolicy),
+          devPolicy: workerDevEmbedSummary,
+        });
+      }
+    }
+
+    const embedVerifyMatch = url.pathname.match(
+      /^\/api\/embed\/verify\/(room|cast_live|cast_episode|recording)\/([a-zA-Z0-9_-]{2,80})$/
+    );
+    if (embedVerifyMatch && request.method === 'POST') {
+      const targetType = embedVerifyMatch[1] as EmbedTargetType;
+      const cleanSlug = normalizeWorkerSlug(embedVerifyMatch[2]);
+      const cfg = await loadOrCreateWorkerEmbedConfig(targetType, cleanSlug);
+      const body = (await request.json().catch(() => ({}))) as {
+        embedKey?: string;
+        refererOrigin?: string;
+        pin?: string;
+      };
+      const refererOrigin =
+        (typeof body.refererOrigin === 'string' && body.refererOrigin.trim()) ||
+        request.headers.get('origin') ||
+        request.headers.get('referer') ||
+        null;
+      const submittedKey = typeof body.embedKey === 'string' ? body.embedKey : '';
+      const noIndexHeaders = { 'X-Robots-Tag': 'noindex, nofollow', 'Cache-Control': 'no-store' };
+
+      // Validate recording existence & PIN BEFORE consuming a 1x/Nx embed token quota
+      let verifiedRecRow: WorkerRoomRecordingRow | null = null;
+      let recordingGrantQuery = '';
+      if (targetType === 'recording' && env.DB_ROOM) {
+        const preEval = evaluateEmbedAccess({
+          config: cfg,
+          submittedKey,
+          refererOrigin,
+          selfHost: url.host,
+          consumeUse: false,
+          devPolicy: workerDevEmbedPolicy,
+        });
+        if (!preEval.allowed) {
+          return Response.json(
+            { allowed: false, error: preEval.reason || 'Akses penyematan ditolak.' },
+            { status: preEval.statusCode, headers: noIndexHeaders }
+          );
+        }
+        await ensureRoomRecordingsColumns(env.DB_ROOM);
+        const recRow = await env.DB_ROOM.prepare(
+          `SELECT * FROM room_recordings WHERE recording_id = ? LIMIT 1`
+        )
+          .bind(cleanSlug)
+          .first<WorkerRoomRecordingRow>();
+        if (!recRow || recRow.visibility === 'private') {
+          return Response.json(
+            { allowed: false, error: 'Rekaman VZ Room tidak ditemukan atau bersifat privat.' },
+            { status: 404, headers: noIndexHeaders }
+          );
+        }
+        const mappedCheck = mapDbRowToRoomRecording(recRow);
+        if (isRecordingExpired(mappedCheck.expiresAt)) {
+          return Response.json(
+            { allowed: false, error: 'Rekaman telah melewati batas retensi 7 hari.' },
+            { status: 404, headers: noIndexHeaders }
+          );
+        }
+        if (recRow.pin_hash) {
+          const rawPin = typeof body.pin === 'string' ? body.pin.trim() : '';
+          if (!rawPin) {
+            return Response.json(
+              {
+                allowed: false,
+                pinRequired: true,
+                title: mappedCheck.title,
+                error: 'Rekaman ini dilindungi PIN oleh penyelenggara. Masukkan PIN untuk memutar.',
+              },
+              { status: 401, headers: noIndexHeaders }
+            );
+          }
+          const clientIp = getClientIp(request);
+          const rl = await checkPinRateLimit(env.RTC_CACHE_KV, clientIp, 'room', `rec-${recRow.recording_id}`);
+          if (rl.blocked) {
+            return Response.json(
+              {
+                allowed: false,
+                pinRequired: true,
+                title: mappedCheck.title,
+                error: `Terlalu banyak percobaan PIN salah. Tunggu ${rl.retryAfterSec} detik.`,
+              },
+              { status: 429, headers: { ...noIndexHeaders, 'Retry-After': String(rl.retryAfterSec) } }
+            );
+          }
+          if (!verifyPinScrypt(rawPin, recRow.pin_hash)) {
+            await recordFailedPinAttempt(
+              env.RTC_CACHE_KV,
+              clientIp,
+              'room',
+              `rec-${recRow.recording_id}`,
+              rl.currentCount,
+              rl.resetAt
+            );
+            return Response.json(
+              {
+                allowed: false,
+                pinRequired: true,
+                title: mappedCheck.title,
+                error: 'Kode PIN rekaman tidak sesuai. Periksa kembali PIN dari penyelenggara.',
+              },
+              { status: 403, headers: noIndexHeaders }
+            );
+          }
+          await clearPinRateLimit(env.RTC_CACHE_KV, clientIp, 'room', `rec-${recRow.recording_id}`);
+          const mediaGrant = issueRecordingAccessGrant(env, recRow.recording_id);
+          recordingGrantQuery = `?grant=${encodeURIComponent(mediaGrant)}`;
+        }
+        verifiedRecRow = recRow;
+      }
+
+      const evalRes = evaluateEmbedAccess({
+        config: cfg,
+        submittedKey,
+        refererOrigin,
+        selfHost: url.host,
+        consumeUse: true,
+        devPolicy: workerDevEmbedPolicy,
+      });
+
+      if (!evalRes.allowed) {
+        return Response.json(
+          { allowed: false, error: evalRes.reason || 'Akses penyematan ditolak.' },
+          { status: evalRes.statusCode, headers: noIndexHeaders }
+        );
+      }
+      if (evalRes.matchedTokenId) {
+        await saveWorkerEmbedConfig(cfg);
+      }
+
+      if (targetType === 'room' || targetType === 'cast_live') {
+        const svc: ObsServiceScope = targetType === 'room' ? 'room' : 'cast';
+        const obsCfg = await loadOrCreateWorkerObsConfig(svc, cleanSlug);
+        const binding = svc === 'room' ? env.ROOM_CONFERENCE : env.CAST_STAGE;
+        let doSnap: Record<string, unknown> = { peers: [], polls: [], qaItems: [], publicChat: [] };
+        if (binding) {
+          try {
+            const snapRes = await binding
+              .get(binding.idFromName(cleanSlug))
+              .fetch(new Request('https://do.internal/internal/obs-snapshot'));
+            if (snapRes.ok) {
+              doSnap = (await snapRes.json()) as Record<string, unknown>;
+            }
+          } catch {
+            // fallback
+          }
+        }
+        return Response.json(
+          {
+            allowed: true,
+            targetType,
+            slug: cleanSlug,
+            title: targetType === 'cast_live' ? `VZ Cast Live · ${cleanSlug}` : `VZ Room · ${cleanSlug}`,
+            allowGuestInteraction: cfg.allowGuestInteraction,
+            domainPolicy: cfg.domainPolicy,
+            matchedTokenLabel: evalRes.matchedTokenLabel || null,
+            remainingUses: evalRes.remainingUses ?? null,
+            ...doSnap,
+            obsState: {
+              whipActive: obsCfg.whipActive,
+              whipSessionId: obsCfg.whipSessionId,
+              whipIngestLabel: obsCfg.whipIngestLabel,
+              whipStartedAt: obsCfg.whipStartedAt,
+              pinnedQaId: obsCfg.pinnedQaId,
+            },
+          },
+          { headers: noIndexHeaders }
+        );
+      }
+
+      if (targetType === 'cast_episode' && env.DB_CAST) {
+        const epRow = await env.DB_CAST.prepare(
+          `SELECT * FROM cast_episodes WHERE slug = ? OR episode_id = ? LIMIT 1`
+        )
+          .bind(cleanSlug, embedVerifyMatch[2])
+          .first<WorkerCastEpisodeRow>();
+        if (!epRow) {
+          return Response.json(
+            { allowed: false, error: 'Episode VZ Cast tidak ditemukan.' },
+            { status: 404, headers: noIndexHeaders }
+          );
+        }
+        const mapped = mapDbRowToCastEpisode(epRow, resolveR2BaseUrl(env), 0);
+        return Response.json(
+          {
+            allowed: true,
+            targetType,
+            slug: mapped.slug,
+            title: mapped.title,
+            description: mapped.description,
+            allowGuestInteraction: false,
+            domainPolicy: cfg.domainPolicy,
+            matchedTokenLabel: evalRes.matchedTokenLabel || null,
+            remainingUses: evalRes.remainingUses ?? null,
+            episode: mapped,
+          },
+          { headers: noIndexHeaders }
+        );
+      }
+
+      if (targetType === 'recording' && verifiedRecRow) {
+        const mapped = mapDbRowToRoomRecording(verifiedRecRow);
+        return Response.json(
+          {
+            allowed: true,
+            targetType,
+            slug: mapped.id,
+            title: mapped.title,
+            description: `Rekaman sesi VZ Room oleh ${mapped.ownerName}`,
+            allowGuestInteraction: false,
+            domainPolicy: cfg.domainPolicy,
+            matchedTokenLabel: evalRes.matchedTokenLabel || null,
+            remainingUses: evalRes.remainingUses ?? null,
+            recording: {
+              ...mapped,
+              hasPin: Boolean(verifiedRecRow.pin_hash),
+              remainingLabel: formatRemainingRetention(mapped.expiresAt),
+              mediaUrl: `/api/room/recordings/${encodeURIComponent(mapped.id)}/stream${recordingGrantQuery}`,
+            },
+          },
+          { headers: noIndexHeaders }
+        );
+      }
+
+      return Response.json(
+        { allowed: false, error: 'Konten tidak ditemukan.' },
+        { status: 404, headers: noIndexHeaders }
+      );
+    }
+
     if (url.pathname.startsWith('/api/')) {
       return Response.json({ error: 'Endpoint API tidak ditemukan.' }, { status: 404 });
     }
@@ -4567,8 +5042,38 @@ ${itemsXml}
         const injectedHtml = injectSsrSeoIntoHtml(rawHtml, seo);
         const headers = new Headers(assetRes.headers);
         headers.set('Content-Type', 'text/html; charset=utf-8');
-        headers.set('X-Robots-Tag', route.recordingId ? 'noindex, nofollow' : seo.robots);
+        headers.set('X-Robots-Tag', route.recordingId || url.searchParams.get('embed') === '1' ? 'noindex, nofollow' : seo.robots);
         headers.set('Vary', 'Host');
+        if (url.searchParams.get('embed') === '1') {
+          const rawEmbedType = url.searchParams.get('type');
+          const rawMode = (url.searchParams.get('mode') || '').toLowerCase();
+          const resolvedEmbedType: EmbedTargetType = isValidEmbedTargetType(rawEmbedType)
+            ? rawEmbedType
+            : route.recordingId
+              ? 'recording'
+              : route.view === 'cast' || route.subdomainMode === 'cast'
+                ? rawMode === 'live'
+                  ? 'cast_live'
+                  : 'cast_episode'
+                : 'room';
+          const rawEmbedSlug = url.searchParams.get('slug') || route.recordingId || route.entityCode || '';
+          if (rawEmbedSlug.trim()) {
+            const embedCfg = await loadOrCreateWorkerEmbedConfig(resolvedEmbedType, rawEmbedSlug);
+            headers.set(
+              'Content-Security-Policy',
+              buildFrameAncestorsCspHeader(embedCfg, workerDevEmbedPolicy)
+            );
+          } else {
+            headers.set(
+              'Content-Security-Policy',
+              buildFrameAncestorsCspHeader(
+                { domainPolicy: 'any', allowedDomains: [], tokens: [] },
+                workerDevEmbedPolicy
+              )
+            );
+          }
+          headers.delete('X-Frame-Options');
+        }
         return new Response(injectedHtml, {
           status: ssrStatus,
           headers,

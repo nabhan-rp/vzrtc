@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   Circle,
+  Code2,
   Copy,
   Download,
   ExternalLink,
@@ -42,6 +43,7 @@ import {
 } from 'lucide-react';
 import { useAuth0Vz } from '../context/Auth0Context';
 import { useOptInMedia } from '../hooks/useOptInMedia';
+import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
 import type {
   CastEpisode,
   CastLiveSpace,
@@ -182,7 +184,9 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     title: string;
     slug: string;
     visibility: LinkVisibility;
+    embedType?: 'cast_episode' | 'cast_live';
   } | null>(null);
+  const [shareModalTab, setShareModalTab] = useState<'link' | 'embed'>('link');
   const [copiedShare, setCopiedShare] = useState(false);
 
   // Modal: Publish Episode (Real Audio Upload to R2)
@@ -1700,13 +1704,15 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  setShareModalTab('link');
                                   setShareTarget({
                                     title: sp.title,
                                     slug: sp.slug,
                                     visibility: sp.visibility,
-                                  })
-                                }
+                                    embedType: 'cast_live',
+                                  });
+                                }}
                                 aria-label={`Bagikan ruang ${sp.title}`}
                                 className="p-2 rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1E2330] cursor-pointer"
                               >
@@ -2312,21 +2318,25 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
         </div>
       )}
 
-      {/* MODAL: Share Cast Link */}
+      {/* MODAL: Share Cast Link & Web Embed (<iframe>) */}
       {shareTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Bagikan tautan VZ Cast"
+          aria-label="Bagikan & sematkan tautan VZ Cast"
           onClick={() => setShareTarget(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4"
+            className={`w-full ${
+              shareModalTab === 'embed' ? 'max-w-2xl' : 'max-w-md'
+            } max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4`}
           >
             <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">Bagikan Tautan</h2>
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Bagikan &amp; Sematkan ke Web
+              </h2>
               <button
                 type="button"
                 onClick={() => setShareTarget(null)}
@@ -2336,43 +2346,82 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">{shareTarget.title}</p>
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-              {shareTarget.visibility === 'public' ? (
-                <Globe className="w-3.5 h-3.5 text-emerald-500" />
-              ) : shareTarget.visibility === 'unlisted' ? (
-                <Link2 className="w-3.5 h-3.5 text-blue-500" />
-              ) : (
-                <Lock className="w-3.5 h-3.5 text-amber-500" />
-              )}
-              <span>
-                {shareTarget.visibility === 'public'
-                  ? 'Publik · Tampil di direktori & RSS'
-                  : shareTarget.visibility === 'unlisted'
-                    ? 'Tidak Publik · Hanya dapat dibuka lewat tautan ini'
-                    : 'Pribadi · Terkunci oleh pengaturan akses'}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                readOnly
-                value={buildCanonicalShareUrl('cast', shareTarget.slug)}
-                className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0D1017] font-mono text-xs text-slate-900 dark:text-white"
-              />
+
+            <div className="flex gap-1 border-b border-slate-200 dark:border-[#232732]">
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(buildCanonicalShareUrl('cast', shareTarget.slug)).catch(() => {});
-                  setCopiedShare(true);
-                  window.setTimeout(() => setCopiedShare(false), 2000);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                onClick={() => setShareModalTab('link')}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                  shareModalTab === 'link'
+                    ? 'border-blue-600 text-blue-600 dark:text-blue-400'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
               >
-                {copiedShare ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedShare ? 'Tersalin' : 'Salin'}</span>
+                <Link2 className="w-3.5 h-3.5" />
+                Tautan Langsung
+              </button>
+              <button
+                type="button"
+                onClick={() => setShareModalTab('embed')}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                  shareModalTab === 'embed'
+                    ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                Sematkan ke Web (&lt;iframe&gt;)
               </button>
             </div>
+
+            {shareModalTab === 'link' ? (
+              <div className="space-y-4">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-200">{shareTarget.title}</p>
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  {shareTarget.visibility === 'public' ? (
+                    <Globe className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : shareTarget.visibility === 'unlisted' ? (
+                    <Link2 className="w-3.5 h-3.5 text-blue-500" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 text-amber-500" />
+                  )}
+                  <span>
+                    {shareTarget.visibility === 'public'
+                      ? 'Publik · Tampil di direktori & RSS'
+                      : shareTarget.visibility === 'unlisted'
+                        ? 'Tidak Publik · Hanya dapat dibuka lewat tautan ini'
+                        : 'Pribadi · Terkunci oleh pengaturan akses'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={buildCanonicalShareUrl('cast', shareTarget.slug)}
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0D1017] font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(buildCanonicalShareUrl('cast', shareTarget.slug)).catch(() => {});
+                      setCopiedShare(true);
+                      window.setTimeout(() => setCopiedShare(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    {copiedShare ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedShare ? 'Tersalin' : 'Salin'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <EmbedCodeGeneratorPanel
+                targetType={shareTarget.embedType || 'cast_episode'}
+                slug={shareTarget.slug}
+                title={shareTarget.title}
+                compactHeader
+              />
+            )}
           </div>
         </div>
       )}
