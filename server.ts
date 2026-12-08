@@ -7,6 +7,35 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI } from '@google/genai';
+import {
+  ALLOWED_RTC_AI_MODEL_IDS,
+  buildRtcAiCacheKey,
+  buildRtcAiMessages,
+  DEFAULT_RTC_AI_MODEL,
+  isValidRtcAiTaskType,
+  matchDirectoryRecommendations,
+  parseCastShowNotesFromAi,
+  parseRoomPollDraftFromAi,
+  resolveAllowedRtcAiModel,
+  RTC_AI_CACHE_TTL_SEC,
+  RTC_AI_MODELS,
+  type RtcAiRequestPayload,
+} from './src/utils/rtcAiCatalog';
+import {
+  mergeGuestAndCloudThreads,
+  sanitizeThreadForStorage,
+  sortRtcAiThreads,
+  type RtcAiChatThread,
+  type RtcAiServiceScope,
+} from './src/utils/rtcAiMemory';
+import {
+  classifyUsAqi,
+  estimateVirtualMeetingCarbonSavings,
+  INDONESIAN_GRID_REGIONS,
+  resolveGridRegionById,
+  type CommuteTransportMode,
+} from './src/utils/pwaEcoTelemetry';
 import {
   doesLinkRequireAuth,
   evaluateLinkAccess,
@@ -3601,6 +3630,494 @@ ${itemsXml}
         remainingLabel: formatRemainingRetention(verifiedRecording.expiresAt),
         mediaUrl: `/api/room/recordings/${encodeURIComponent(verifiedRecording.id)}/stream${recordingGrantQuery}`,
       },
+    });
+  });
+
+  // ============================================================================
+  // Fast Multi-Model AI Assistant (/api/rtc/ai) & PWA VZ Green Eco-Telemetry
+  // ============================================================================
+  const localRtcAiCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+  const localEcoTelemetryCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+  const localAiRateWindow = new Map<string, { count: number; resetAt: number }>();
+  // Isolated in-memory mirror of DB_AI (vz_rtc_ai_db) keyed by owner_sub
+  const localAiThreadsByOwner = new Map<string, RtcAiChatThread[]>();
+
+  const geminiServerClient = process.env.GEMINI_API_KEY
+    ? new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      })
+    : null;
+
+  app.get('/api/rtc/ai/models', (_req: Request, res: Response) => {
+    return res.json({
+      defaultModelId: DEFAULT_RTC_AI_MODEL,
+      cacheTtlSec: RTC_AI_CACHE_TTL_SEC,
+      models: RTC_AI_MODELS,
+      storage: {
+        dbAiBound: true,
+        aiKvNamespace: 'RTC_AI_KV',
+      },
+      providers: {
+        workersAiConfigured: Boolean(process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN),
+        geminiServerConfigured: Boolean(process.env.GEMINI_API_KEY),
+      },
+    });
+  });
+
+  app.get('/api/rtc/ai/threads', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({
+        error: 'Masuk akun SSO vz.gay untuk sinkronisasi riwayat AI lintas perangkat.',
+        threads: [],
+        dbBound: true,
+      });
+    }
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope : null;
+    const scope: RtcAiServiceScope | null =
+      rawScope === 'room' || rawScope === 'cast_shownotes' || rawScope === 'recording' ? rawScope : null;
+    const contextKey = typeof req.query.contextKey === 'string' ? req.query.contextKey.trim() : '';
+    let list = localAiThreadsByOwner.get(user.sub) || [];
+    if (scope) list = list.filter((t) => t.serviceScope === scope);
+    if (contextKey) list = list.filter((t) => t.contextKey === contextKey);
+    return res.json({ ok: true, dbBound: true, fallbackToLocal: false, threads: sortRtcAiThreads(list) });
+  });
+
+  app.post('/api/rtc/ai/threads', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autentikasi SSO diperlukan.' });
+    }
+    const body = (req.body || {}) as { thread?: Partial<RtcAiChatThread> } & Partial<RtcAiChatThread>;
+    const clean = sanitizeThreadForStorage({ ...(body.thread || body), syncStatus: 'synced' });
+    if (!clean) {
+      return res.status(400).json({ error: 'Format utas percakapan AI tidak valid.' });
+    }
+    const existing = localAiThreadsByOwner.get(user.sub) || [];
+    const next = sortRtcAiThreads([clean, ...existing.filter((t) => t.id !== clean.id)]).slice(0, 50);
+    localAiThreadsByOwner.set(user.sub, next);
+    return res.json({ ok: true, dbBound: true, fallbackToLocal: false, thread: clean });
+  });
+
+  app.post('/api/rtc/ai/threads/sync', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autentikasi SSO diperlukan untuk sinkronisasi.' });
+    }
+    const body = (req.body || {}) as { threads?: Partial<RtcAiChatThread>[] };
+    const incoming = (Array.isArray(body.threads) ? body.threads : [])
+      .map((t) => sanitizeThreadForStorage(t))
+      .filter((t): t is RtcAiChatThread => Boolean(t));
+    const existing = localAiThreadsByOwner.get(user.sub) || [];
+    const merged = mergeGuestAndCloudThreads(incoming, existing);
+    localAiThreadsByOwner.set(user.sub, merged);
+    return res.json({
+      ok: true,
+      dbBound: true,
+      fallbackToLocal: false,
+      syncedCount: incoming.length,
+      threads: merged,
+    });
+  });
+
+  app.patch('/api/rtc/ai/threads/:id', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autentikasi SSO diperlukan.' });
+    }
+    const threadId = String(req.params.id || '');
+    const existing = localAiThreadsByOwner.get(user.sub) || [];
+    const target = existing.find((t) => t.id === threadId);
+    if (!target) {
+      return res.status(404).json({ error: 'Utas percakapan tidak ditemukan.' });
+    }
+    const body = (req.body || {}) as { title?: string; pinned?: boolean };
+    const updated: RtcAiChatThread = {
+      ...target,
+      title: typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 80) : target.title,
+      pinned: typeof body.pinned === 'boolean' ? body.pinned : target.pinned,
+      updatedAt: new Date().toISOString(),
+    };
+    const next = sortRtcAiThreads([updated, ...existing.filter((t) => t.id !== threadId)]);
+    localAiThreadsByOwner.set(user.sub, next);
+    return res.json({
+      ok: true,
+      dbBound: true,
+      fallbackToLocal: false,
+      thread: { id: updated.id, title: updated.title, pinned: updated.pinned, updatedAt: updated.updatedAt },
+    });
+  });
+
+  app.delete('/api/rtc/ai/threads/:id', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autentikasi SSO diperlukan.' });
+    }
+    const threadId = String(req.params.id || '');
+    const existing = localAiThreadsByOwner.get(user.sub) || [];
+    const filtered = existing.filter((t) => t.id !== threadId);
+    localAiThreadsByOwner.set(user.sub, filtered);
+    return res.json({ ok: true, dbBound: true, fallbackToLocal: false, deleted: filtered.length < existing.length });
+  });
+
+  app.delete('/api/rtc/ai/threads', async (req: Request, res: Response) => {
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Autentikasi SSO diperlukan.' });
+    }
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope : null;
+    const scope: RtcAiServiceScope | null =
+      rawScope === 'room' || rawScope === 'cast_shownotes' || rawScope === 'recording' ? rawScope : null;
+    if (scope) {
+      const existing = localAiThreadsByOwner.get(user.sub) || [];
+      localAiThreadsByOwner.set(
+        user.sub,
+        existing.filter((t) => t.serviceScope !== scope)
+      );
+    } else {
+      localAiThreadsByOwner.delete(user.sub);
+    }
+    return res.json({ ok: true, dbBound: true, fallbackToLocal: false, cleared: true });
+  });
+
+  app.post('/api/rtc/ai', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as RtcAiRequestPayload;
+    if (!isValidRtcAiTaskType(body.task)) {
+      return res.status(400).json({ error: 'Jenis tugas AI VZ RTC tidak valid.' });
+    }
+    if (body.model && !ALLOWED_RTC_AI_MODEL_IDS.has(String(body.model).trim())) {
+      return res.status(400).json({
+        error: 'Model AI tidak termasuk dalam daftar allowlist model cepat VZ RTC.',
+      });
+    }
+
+    // Lightweight per-IP rate limit (30 req / 5 min)
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const rlEntry = localAiRateWindow.get(ip);
+    if (rlEntry && rlEntry.resetAt > now) {
+      if (rlEntry.count >= 30) {
+        return res.status(429).json({
+          error: 'Terlalu banyak permintaan AI dalam waktu singkat. Coba lagi beberapa saat lagi.',
+        });
+      }
+      rlEntry.count += 1;
+    } else {
+      localAiRateWindow.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
+    }
+
+    const requestedModel = resolveAllowedRtcAiModel(body.model);
+
+    // Enrich directory_search context with live public episodes & public rooms from server stores
+    const enrichedPayload: RtcAiRequestPayload = {
+      ...body,
+      context: {
+        ...(body.context || {}),
+        episodes:
+          body.task === 'directory_search'
+            ? (body.context?.episodes && body.context.episodes.length > 0
+                ? body.context.episodes
+                : filterPublicDirectoryItems(episodesStore).map((ep) => ({
+                    id: ep.id,
+                    slug: ep.slug,
+                    title: ep.title,
+                    showName: ep.showName,
+                    hostName: ep.hostName,
+                    description: ep.description,
+                    durationSec: ep.durationSec,
+                  })))
+            : body.context?.episodes,
+        publicRooms:
+          body.task === 'directory_search'
+            ? (body.context?.publicRooms && body.context.publicRooms.length > 0
+                ? body.context.publicRooms
+                : managedLinksStore
+                    .filter((l) => l.service === 'room' && l.visibility === 'public' && l.isActive && !l.isRevoked)
+                    .map((l) => ({
+                      slug: l.slug,
+                      title: l.title,
+                      description: l.description,
+                    })))
+            : body.context?.publicRooms,
+      },
+    };
+
+    const cacheKey = buildRtcAiCacheKey(enrichedPayload, requestedModel.id);
+    if (!body.bypassCache) {
+      const cached = localRtcAiCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return res.json({
+          ...cached.payload,
+          cached: true,
+          cacheKey,
+          cacheTtlSec: Math.max(1, Math.round((cached.expiresAt - now) / 1000)),
+        });
+      }
+    }
+
+    const { systemInstruction, userPrompt } = buildRtcAiMessages(enrichedPayload);
+    const startedAt = Date.now();
+    let answerText = '';
+    let actualModelId = requestedModel.id;
+    let actualProvider = requestedModel.provider;
+    let fallbackUsed = false;
+    let fallbackNotice: string | null = null;
+
+    const invokeWorkersAiRest = async (modelId: string): Promise<string> => {
+      const accountId = (process.env.CF_ACCOUNT_ID || '').trim();
+      const apiToken = (process.env.CF_API_TOKEN || '').trim();
+      if (!accountId || !apiToken) {
+        throw new Error('WORKERS_AI_UNAVAILABLE_LOCAL');
+      }
+      const cfRes = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${modelId}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userPrompt },
+            ],
+            max_tokens: 720,
+          }),
+        }
+      );
+      if (!cfRes.ok) {
+        throw new Error(`Workers AI HTTP ${cfRes.status}`);
+      }
+      const cfJson = (await cfRes.json()) as {
+        result?: { response?: string; choices?: Array<{ message?: { content?: string } }> };
+      };
+      const out =
+        cfJson.result?.response || cfJson.result?.choices?.[0]?.message?.content || '';
+      if (!out.trim()) throw new Error('Workers AI empty response');
+      return out.trim();
+    };
+
+    const invokeGeminiSdk = async (modelId: string): Promise<string> => {
+      if (!geminiServerClient) {
+        throw new Error('GEMINI_API_KEY_MISSING');
+      }
+      const isGemma = modelId.startsWith('gemma-');
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const response = await Promise.race([
+          geminiServerClient.models.generateContent({
+            model: modelId,
+            contents: isGemma ? `${systemInstruction}\n\n${userPrompt}` : userPrompt,
+            ...(isGemma ? {} : { config: { systemInstruction } }),
+          }),
+          new Promise<never>((_, reject) => {
+            timeoutHandle = setTimeout(() => reject(new Error(`Gemini timeout (${modelId})`)), 15000);
+          }),
+        ]);
+        const out = (response.text || '').trim();
+        if (!out) throw new Error('Gemini API empty response');
+        return out;
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
+    };
+
+    const GEMINI_FALLBACK_CHAIN = [
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash',
+      'gemma-3-12b-it',
+      'gemini-4-hydrogen',
+    ];
+
+    const runGeminiFallbackChain = async (excludeId?: string): Promise<{ text: string; modelId: string }> => {
+      let lastErr: unknown = new Error('No Gemini fallback available');
+      for (const candidate of GEMINI_FALLBACK_CHAIN) {
+        if (candidate === excludeId) continue;
+        try {
+          const text = await invokeGeminiSdk(candidate);
+          return { text, modelId: candidate };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr;
+    };
+
+    try {
+      if (requestedModel.provider === 'workers-ai') {
+        try {
+          answerText = await invokeWorkersAiRest(requestedModel.id);
+        } catch {
+          // Transparent cross-provider auto-fallback to fast Gemini/Gemma Lite when running outside Cloudflare Edge
+          const fb = await runGeminiFallbackChain();
+          answerText = fb.text;
+          actualModelId = fb.modelId;
+          actualProvider = 'gemini-server';
+          fallbackUsed = true;
+          fallbackNotice = `Workers AI berjalan otomatis di Edge Cloudflare; pratinjau lokal beralih otomatis ke ${fb.modelId}.`;
+        }
+      } else {
+        try {
+          answerText = await invokeGeminiSdk(requestedModel.id);
+        } catch {
+          try {
+            answerText = await invokeWorkersAiRest(DEFAULT_RTC_AI_MODEL);
+            actualModelId = DEFAULT_RTC_AI_MODEL;
+            actualProvider = 'workers-ai';
+            fallbackUsed = true;
+            fallbackNotice = `Beralih otomatis ke Cloudflare Workers AI (${DEFAULT_RTC_AI_MODEL}).`;
+          } catch {
+            const fb = await runGeminiFallbackChain(requestedModel.id);
+            answerText = fb.text;
+            actualModelId = fb.modelId;
+            actualProvider = 'gemini-server';
+            fallbackUsed = true;
+            fallbackNotice = `Model ${requestedModel.id} sedang sibuk; beralih otomatis ke ${fb.modelId}.`;
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungi layanan AI.';
+      return res.status(503).json({
+        error: `Layanan AI belum tersedia (${msg}). Pastikan binding Cloudflare Workers AI atau kunci server GEMINI_API_KEY aktif.`,
+      });
+    }
+
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    const pollDraft =
+      enrichedPayload.task === 'room_poll_draft'
+        ? parseRoomPollDraftFromAi(answerText, enrichedPayload.prompt)
+        : undefined;
+    const showNotes =
+      enrichedPayload.task === 'cast_shownotes'
+        ? parseCastShowNotesFromAi(answerText, enrichedPayload.context?.episodeTitle)
+        : undefined;
+    const recommendations =
+      enrichedPayload.task === 'directory_search'
+        ? matchDirectoryRecommendations(
+            enrichedPayload.prompt || '',
+            enrichedPayload.context?.episodes || [],
+            enrichedPayload.context?.publicRooms || []
+          )
+        : undefined;
+
+    const resultPayload: Record<string, unknown> = {
+      ok: true,
+      task: enrichedPayload.task,
+      answer: showNotes ? showNotes.description : answerText,
+      rawText: answerText,
+      requestedModelId: requestedModel.id,
+      modelId: actualModelId,
+      provider: actualProvider,
+      fallbackUsed,
+      fallbackNotice,
+      latencyMs,
+      cached: false,
+      cacheKey,
+      cacheNamespace: 'RTC_AI_KV',
+      cacheTtlSec: RTC_AI_CACHE_TTL_SEC,
+      pollDraft,
+      showNotes,
+      recommendations,
+    };
+
+    localRtcAiCache.set(cacheKey, {
+      expiresAt: Date.now() + RTC_AI_CACHE_TTL_SEC * 1000,
+      payload: resultPayload,
+    });
+    return res.json(resultPayload);
+  });
+
+  app.get('/api/rtc/eco-telemetry', async (req: Request, res: Response) => {
+    const region = resolveGridRegionById(typeof req.query.region === 'string' ? req.query.region : 'jamali');
+    const participants = Math.max(1, Math.min(500, Number(req.query.participants || 6)));
+    const durationMinutes = Math.max(5, Math.min(600, Number(req.query.durationMinutes || 45)));
+    const avgCommuteKm = Math.max(1, Math.min(300, Number(req.query.avgCommuteKm || 14)));
+    const rawTransport = typeof req.query.transport === 'string' ? req.query.transport : 'car';
+    const transportMode: CommuteTransportMode =
+      rawTransport === 'motorcycle' || rawTransport === 'bus' || rawTransport === 'train'
+        ? rawTransport
+        : 'car';
+    const audioOnly = req.query.audioOnly === '1';
+
+    const savings = estimateVirtualMeetingCarbonSavings({
+      participants,
+      durationMinutes,
+      avgCommuteKm,
+      gridIntensityGPerKwh: region.gCo2PerKwh,
+      transportMode,
+      audioOnly,
+    });
+
+    const envCacheKey = `rtc_eco:v1:${region.id}`;
+    let airWeather: Record<string, unknown> | null = null;
+    let cachedEnv = false;
+    const cachedItem = localEcoTelemetryCache.get(envCacheKey);
+    if (cachedItem && cachedItem.expiresAt > Date.now()) {
+      airWeather = cachedItem.payload;
+      cachedEnv = true;
+    } else {
+      try {
+        const [wRes, aRes] = await Promise.all([
+          fetch(
+            `https://api.open-meteo.com/v1/forecast?latitude=${region.lat}&longitude=${region.lon}&current=temperature_2m,relative_humidity_2m,wind_speed_10m`
+          ),
+          fetch(
+            `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${region.lat}&longitude=${region.lon}&current=us_aqi,pm2_5,carbon_dioxide`
+          ),
+        ]);
+        const wJson = wRes.ok ? ((await wRes.json()) as { current?: Record<string, number> }) : {};
+        const aJson = aRes.ok ? ((await aRes.json()) as { current?: Record<string, number> }) : {};
+        const usAqi = typeof aJson.current?.us_aqi === 'number' ? Math.round(aJson.current.us_aqi) : null;
+        airWeather = {
+          temperatureC:
+            typeof wJson.current?.temperature_2m === 'number' ? Number(wJson.current.temperature_2m.toFixed(1)) : null,
+          humidityPct:
+            typeof wJson.current?.relative_humidity_2m === 'number'
+              ? Math.round(wJson.current.relative_humidity_2m)
+              : null,
+          windKmh:
+            typeof wJson.current?.wind_speed_10m === 'number' ? Number(wJson.current.wind_speed_10m.toFixed(1)) : null,
+          usAqi,
+          aqiStatus: classifyUsAqi(usAqi),
+          pm25: typeof aJson.current?.pm2_5 === 'number' ? Number(aJson.current.pm2_5.toFixed(1)) : null,
+          co2Ppm:
+            typeof aJson.current?.carbon_dioxide === 'number' ? Math.round(aJson.current.carbon_dioxide) : null,
+          source: 'Open-Meteo Real-Time (Gratis)',
+        };
+        localEcoTelemetryCache.set(envCacheKey, {
+          expiresAt: Date.now() + RTC_AI_CACHE_TTL_SEC * 1000,
+          payload: airWeather,
+        });
+      } catch {
+        airWeather = {
+          temperatureC: null,
+          humidityPct: null,
+          windKmh: null,
+          usAqi: null,
+          aqiStatus: classifyUsAqi(null),
+          pm25: null,
+          co2Ppm: null,
+          source: 'Open-Meteo (Offline Fallback)',
+        };
+      }
+    }
+
+    return res.json({
+      ok: true,
+      region,
+      regions: INDONESIAN_GRID_REGIONS,
+      virtualMeetingSavings: savings,
+      environment: airWeather,
+      cached: cachedEnv,
+      updatedAt: new Date().toISOString(),
     });
   });
 

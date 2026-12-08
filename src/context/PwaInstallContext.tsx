@@ -20,6 +20,12 @@ interface PwaInstallContextValue {
   canPromptNative: boolean;
   /** True when the app is already running in standalone installed mode */
   isInstalled: boolean;
+  /** True when running as installed standalone PWA OR user explicitly verified PWA mode */
+  isPwaActive: boolean;
+  /** True when user enabled PWA exclusive telemetry preview/verification toggle */
+  pwaVerifiedMode: boolean;
+  /** Enable or disable verified PWA telemetry mode */
+  setPwaVerifiedMode: (enabled: boolean) => void;
   /** True when network connectivity is available */
   isOnline: boolean;
   /** Detected device platform, browser family, standalone, and iframe flags */
@@ -35,18 +41,43 @@ interface PwaInstallContextValue {
   closeGuide: () => void;
 }
 
+const PWA_VERIFIED_STORAGE_KEY = 'vz_rtc_pwa_verified_v1';
+
 const PwaInstallContext = createContext<PwaInstallContextValue | null>(null);
 
 export function PwaInstallProvider({ children }: { children: ReactNode }) {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [env, setEnv] = useState<PwaEnvironmentInfo>(() => detectPwaEnvironment());
   const [isInstalled, setIsInstalled] = useState<boolean>(() => detectPwaEnvironment().isStandalone);
+  const [pwaVerifiedMode, setPwaVerifiedModeState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem(PWA_VERIFIED_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideAppKey, setGuideAppKey] = useState<RtcAppIdentity>('hub');
   const [guideAppLabel, setGuideAppLabel] = useState('VZ RTC');
+
+  const setPwaVerifiedMode = useCallback((enabled: boolean) => {
+    setPwaVerifiedModeState(enabled);
+    if (typeof window !== 'undefined') {
+      try {
+        if (enabled) {
+          window.localStorage.setItem(PWA_VERIFIED_STORAGE_KEY, '1');
+        } else {
+          window.localStorage.removeItem(PWA_VERIFIED_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, []);
 
   // Register lightweight WebRTC/Auth0-safe Service Worker once on startup
   useEffect(() => {
@@ -143,10 +174,15 @@ export function PwaInstallProvider({ children }: { children: ReactNode }) {
     setGuideOpen(false);
   }, []);
 
+  const isPwaActive = isInstalled || pwaVerifiedMode;
+
   const value = useMemo<PwaInstallContextValue>(
     () => ({
       canPromptNative: Boolean(deferredPrompt),
       isInstalled,
+      isPwaActive,
+      pwaVerifiedMode,
+      setPwaVerifiedMode,
       isOnline,
       env,
       guideOpen,
@@ -155,7 +191,20 @@ export function PwaInstallProvider({ children }: { children: ReactNode }) {
       triggerInstall,
       closeGuide,
     }),
-    [deferredPrompt, isInstalled, isOnline, env, guideOpen, guideAppKey, guideAppLabel, triggerInstall, closeGuide]
+    [
+      deferredPrompt,
+      isInstalled,
+      isPwaActive,
+      pwaVerifiedMode,
+      setPwaVerifiedMode,
+      isOnline,
+      env,
+      guideOpen,
+      guideAppKey,
+      guideAppLabel,
+      triggerInstall,
+      closeGuide,
+    ]
   );
 
   return <PwaInstallContext.Provider value={value}>{children}</PwaInstallContext.Provider>;

@@ -8,6 +8,7 @@ import {
   Globe,
   KeyRound,
   Layers,
+  Leaf,
   Link2,
   Lock,
   MicOff,
@@ -15,6 +16,7 @@ import {
   Radio,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Tv,
   Users,
   Video,
@@ -74,6 +76,12 @@ export function GuideView({ onNavigate }: GuideViewProps) {
           </a>
           <a href="#talk-id-e2ee" className="hover:text-blue-600 dark:hover:text-blue-400 underline-offset-4 hover:underline">
             6. VZ Talk ID &amp; E2EE
+          </a>
+          <a
+            href="#ai-dan-pwa"
+            className="text-blue-700 dark:text-blue-400 hover:underline underline-offset-4"
+          >
+            7. Asisten AI Cepat &amp; Mode PWA VZ Green
           </a>
         </nav>
       </header>
@@ -597,6 +605,78 @@ export function GuideView({ onNavigate }: GuideViewProps) {
               <strong>Kode Keamanan 40 digit</strong> (gaya Zoom/Signal). Di VZ Room, Host dapat menyalakan mode E2EE
               opsional untuk mengenkripsi percakapan ruang secara langsung di browser peserta.
             </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 7: Fast Multi-Model AI Assistant & PWA-Exclusive VZ Green Eco-Telemetry */}
+      <section id="ai-dan-pwa" className="space-y-4 scroll-mt-20" data-testid="guide-section-ai-pwa">
+        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+          7. Asisten AI Multi-Model Cepat &amp; Telemetri Hijau Eksklusif Mode PWA
+        </h2>
+        <div className="grid sm:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Sparkles className="w-4 h-4 text-blue-500" />
+              <span>Asisten AI Multi-Percakapan (DB_AI Terisolasi + Cache RTC_AI_KV)</span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              VZ RTC menempatkan asisten <strong>10 model cepat</strong> (default Workers AI{' '}
+              <code className="font-mono">@cf/meta/llama-3.1-8b-instruct-fast</code> &amp; Gemini/Gemma Lite) langsung
+              di dalam layanan aktif dengan <strong>Cache Khusus RTC_AI_KV 10 menit (0 Neuron)</strong> dan fitur{' '}
+              <strong>Multi-Percakapan</strong> (<em>+ Chat Baru, Riwayat, Pin, Ubah Nama, Hapus, Balas Kutipan / Quote
+              Reply,</em> serta <em>Optimasi Memori 16 Pesan</em>):
+            </p>
+            <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-400 list-disc pl-4">
+              <li>
+                <strong>VZ Room</strong>: penelusuran ruang publik, ringkas obrolan publik, prioritaskan Q&amp;A, dan
+                buat draf Polling 1-klik (<em>Smart Apply</em>). Pesan DM &amp; Moderator dikecualikan.
+              </li>
+              <li>
+                <strong>VZ Cast</strong>: penelusuran AI direktori episode/siaran serta penyusunan <em>Show Notes</em>,
+                bab waktu, dan topik siaran langsung ke formulir.
+              </li>
+              <li>
+                <strong>Rekaman 7 Hari</strong>: diskusi multi-giliran untuk ringkasan sorotan dan tindak lanjut di
+                halaman pemutar rekaman.
+              </li>
+              <li>
+                <strong>Sinkronisasi Hibrida Tamu-ke-SSO (<code className="font-mono">vz_rtc_ai_db</code>)</strong>:
+                riwayat tamu disimpan lokal di perangkat (hemat kuota D1) lalu otomatis disinkronkan ke database D1
+                terisolasi <strong>DB_AI</strong> begitu pengguna login akun SSO <code className="font-mono">vz.gay</code>.
+              </li>
+            </ul>
+            <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+              Privasi &amp; fokus terjaga: panggilan personal 1:1 <strong>VZ Talk</strong> tetap 100% bebas AI, dan
+              halaman portal <strong>Beranda</strong> bebas widget AI global (khusus disiapkan di{' '}
+              <span className="font-mono">ai.vz.gay</span>).
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Leaf className="w-4 h-4 text-emerald-500" />
+              <span>Telemetri Hijau VZ Green &amp; Diagnostik WebRTC (Eksklusif Mode PWA)</span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Saat dibuka di browser biasa, tampilan tetap bersih tanpa panel telemetri tambahan. Begitu Anda memasang
+              aplikasi melalui tombol <strong>Pasang</strong> (atau mengaktifkan verifikasi Mode PWA di modal panduan),
+              VZ Room dan VZ Cast otomatis menampilkan:
+            </p>
+            <ul className="space-y-1 text-xs text-slate-600 dark:text-slate-400 list-disc pl-4">
+              <li>
+                <strong>Penghematan Emisi Perjalanan</strong> (kg CO₂e &amp; setara hari serapan pohon) dibanding
+                perjalanan mobil, motor, bus, atau kereta.
+              </li>
+              <li>
+                <strong>Jejak Energi Rapat &amp; Grid PLN</strong> untuk 6 wilayah (JAMALI, Sumatera, Kalimantan,
+                Sulawesi, Bali-Nusra, Global).
+              </li>
+              <li>
+                <strong>Kualitas Udara Open-Meteo</strong> real-time (°C, CO₂ ppm, US AQI) &amp; diagnostik efisiensi
+                codec <strong>Opus / VP9</strong>.
+              </li>
+            </ul>
           </div>
         </div>
       </section>

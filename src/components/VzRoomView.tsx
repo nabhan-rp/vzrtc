@@ -31,6 +31,7 @@ import {
   Radio,
   ShieldCheck,
   Smile,
+  Sparkles,
   Square,
   Tv,
   UploadCloud,
@@ -45,6 +46,9 @@ import {
 } from 'lucide-react';
 import { useAuth0Vz } from '../context/Auth0Context';
 import { useOptInMedia } from '../hooks/useOptInMedia';
+import { RtcAiAssistantPanel } from './RtcAiAssistantPanel';
+import { RtcAiDirectorySearchBar } from './RtcAiDirectorySearchBar';
+import { PwaEcoTelemetryBar } from './PwaEcoTelemetryBar';
 import type {
   ChatAttachment,
   ChatExportPolicy,
@@ -191,7 +195,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   const [moderationNotice, setModerationNotice] = useState<string | null>(null);
 
   const [waitingList, setWaitingList] = useState<WaitingGuest[]>([]);
-  const [sidePanel, setSidePanel] = useState<'none' | 'chat' | 'polls' | 'qa' | 'participants' | 'waiting'>('none');
+  const [sidePanel, setSidePanel] = useState<'none' | 'chat' | 'polls' | 'qa' | 'ai' | 'participants' | 'waiting'>('none');
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [polls, setPolls] = useState<RoomPoll[]>([]);
@@ -202,6 +206,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   const [obsWhipActive, setObsWhipActive] = useState(false);
   const [obsWhipLabel, setObsWhipLabel] = useState<string | null>(null);
   const [obsPinnedQaId, setObsPinnedQaId] = useState<string | null>(null);
+  const [lobbyPublicRooms, setLobbyPublicRooms] = useState<LinkPublicDescriptor[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef(`rm-${Math.random().toString(36).slice(2, 9)}`);
@@ -228,6 +233,16 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       }
     }
   }, [initialRoomCode, session?.descriptor.slug]);
+
+  useEffect(() => {
+    if (session) return;
+    fetch('/api/links/public?service=room')
+      .then((r) => (r.ok ? r.json() : { links: [] }))
+      .then((data: { links?: LinkPublicDescriptor[] }) => {
+        setLobbyPublicRooms(data.links ?? []);
+      })
+      .catch(() => {});
+  }, [session]);
 
   useEffect(() => {
     if (!isLocalRecorderActive) return;
@@ -1361,6 +1376,19 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           </div>
         </div>
 
+        {/* Direct-Service AI Directory Search for Public VZ Rooms */}
+        <RtcAiDirectorySearchBar
+          contextLabel="Direktori Ruang Publik VZ Room"
+          rooms={lobbyPublicRooms.map((r) => ({
+            slug: r.slug,
+            title: r.title,
+            ownerName: r.ownerName,
+            service: 'room',
+          }))}
+          onSelectRoom={(slug) => setPendingSlug(slug)}
+          onSelectEpisode={() => onNavigate?.('cast')}
+        />
+
         {/* Public & Hybrid Access Sample Rooms (localhost development only — hidden on production *.vz.gay) */}
         {!isProductionVzHost(window.location.hostname) && (
           <section className="space-y-4">
@@ -1912,6 +1940,14 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         </div>
       )}
 
+      {/* PWA-Exclusive VZ Green Virtual Meeting Eco-Telemetry & WebRTC Diagnostics */}
+      <PwaEcoTelemetryBar
+        participants={allParticipants.length}
+        durationMinutes={45}
+        defaultAudioOnly={!media.hasLiveVideoTrack}
+        serviceLabel="VZ Room"
+      />
+
       {/* Main Grid + Side Drawer */}
       <div className="grid lg:grid-cols-12 gap-4 items-start">
         <div className={`${sidePanel !== 'none' ? 'lg:col-span-8' : 'lg:col-span-12'} space-y-3`}>
@@ -2077,11 +2113,12 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                     { id: 'chat', label: 'Obrolan' },
                     { id: 'polls', label: `Polling${polls.length > 0 ? ` (${polls.length})` : ''}` },
                     { id: 'qa', label: `Q&A${qaItems.length > 0 ? ` (${qaItems.length})` : ''}` },
+                    { id: 'ai', label: 'Asisten AI' },
                     { id: 'participants', label: `Peserta (${allParticipants.length})` },
                     ...(myPerms.canManageWaitingRoom
                       ? [{ id: 'waiting' as const, label: `Tunggu (${waitingList.length})` }]
                       : []),
-                  ] as Array<{ id: 'chat' | 'polls' | 'qa' | 'participants' | 'waiting'; label: string }>
+                  ] as Array<{ id: 'chat' | 'polls' | 'qa' | 'ai' | 'participants' | 'waiting'; label: string }>
                 ).map((tab) => (
                   <button
                     key={tab.id}
@@ -2155,6 +2192,41 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                       body: JSON.stringify({ qaId }),
                     }).catch(() => {});
                   }
+                }}
+              />
+            )}
+
+            {sidePanel === 'ai' && (
+              <RtcAiAssistantPanel
+                mode="room"
+                roomTitle={session.descriptor.title}
+                roomSlug={session.descriptor.slug}
+                chatMessages={chatMessages}
+                qaItems={qaItems}
+                polls={polls}
+                canCreatePoll={myPerms.canCreatePollQuiz}
+                onApplyPollDraft={(draft) => {
+                  const options = draft.options.map((text, idx) => ({
+                    id: `opt-${idx + 1}`,
+                    text,
+                  }));
+                  const correctIdx =
+                    typeof draft.correctOptionIndex === 'number' ? draft.correctOptionIndex : 0;
+                  handleCreatePoll({
+                    mode: draft.kind,
+                    question: draft.question,
+                    options,
+                    correctOptionId: draft.kind === 'quiz' ? options[correctIdx]?.id || options[0]?.id || null : null,
+                    allowMultiple: false,
+                    anonymous: false,
+                  });
+                  setSidePanel('polls');
+                }}
+                onShareSummaryToChat={(summaryText) => {
+                  void handleSendChat({
+                    text: summaryText,
+                    scope: 'everyone',
+                  });
                 }}
               />
             )}
@@ -2420,6 +2492,20 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         >
           <HelpCircle className="w-4 h-4" />
           <span>Q&amp;A{qaItems.length > 0 ? ` (${qaItems.length})` : ''}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="room-toggle-ai-btn"
+          onClick={() => setSidePanel((p) => (p === 'ai' ? 'none' : 'ai'))}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+            sidePanel === 'ai'
+              ? 'border-blue-500 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+              : 'border-slate-300 dark:border-[#2A3040] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A]'
+          }`}
+        >
+          <Sparkles className="w-4 h-4" />
+          <span>Asisten AI</span>
         </button>
 
         <button

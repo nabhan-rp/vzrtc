@@ -44,6 +44,9 @@ import {
 import { useAuth0Vz } from '../context/Auth0Context';
 import { useOptInMedia } from '../hooks/useOptInMedia';
 import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
+import { RtcAiDirectorySearchBar } from './RtcAiDirectorySearchBar';
+import { RtcAiAssistantPanel } from './RtcAiAssistantPanel';
+import { PwaEcoTelemetryBar } from './PwaEcoTelemetryBar';
 import type {
   CastEpisode,
   CastLiveSpace,
@@ -1222,6 +1225,52 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               </div>
             </div>
           </div>
+
+          {/* PWA-Exclusive VZ Green Eco-Telemetry & Audio WebRTC Diagnostics */}
+          <PwaEcoTelemetryBar
+            participants={Math.max(
+              2,
+              activeSpace ? activeSpace.listenersCount + activeSpace.speakers.length : spaces.length * 4 || 6
+            )}
+            durationMinutes={45}
+            defaultAudioOnly={true}
+            serviceLabel="VZ Cast"
+          />
+
+          {/* AI Directory Search for Public Podcast Episodes & Live Spaces */}
+          <RtcAiDirectorySearchBar
+            contextLabel="Direktori Podcast & Siaran VZ Cast"
+            episodes={episodes.map((ep) => ({
+              slug: ep.slug,
+              title: ep.title,
+              showName: ep.showName,
+              category: ep.category,
+              description: ep.description,
+              hostName: ep.hostName,
+            }))}
+            rooms={spaces.map((sp) => ({
+              slug: sp.slug,
+              title: sp.title,
+              ownerName: sp.hostName,
+              service: 'cast',
+            }))}
+            onSelectEpisode={(slug) => {
+              const found = episodes.find((e) => e.slug === slug);
+              if (found) {
+                void handleSelectEpisode(found);
+              } else {
+                onNavigate?.('cast', slug);
+              }
+            }}
+            onSelectRoom={(slug) => {
+              const foundSpace = spaces.find((s) => s.slug === slug);
+              if (foundSpace) {
+                void joinLiveSpace(foundSpace, false);
+              } else {
+                onNavigate?.('room', slug);
+              }
+            }}
+          />
 
           {/* Post-Live Space Client-Side Recording Choice Panel: Local Save (0 R2 Cost) vs 7-Day Cloud vs Publish Episode */}
           {pendingLiveRecording && (
@@ -2613,6 +2662,16 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               />
             </div>
 
+            <RtcAiAssistantPanel
+              mode="cast_shownotes"
+              castTitle={epTitle}
+              castShowName={epShow}
+              castHostName={user?.name || 'Penyiar'}
+              castNotes={epDesc}
+              applyButtonLabel="Terapkan ke Deskripsi Episode"
+              onApplyShowNotes={(text) => setEpDesc(text)}
+            />
+
             {epError && <p className="text-xs text-rose-500">{epError}</p>}
 
             <div className="flex items-center justify-end gap-2 pt-2">
@@ -2724,9 +2783,22 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                 value={spaceTopic}
                 onChange={(e) => setSpaceTopic(e.target.value)}
                 placeholder="Diskusi Terbuka · VZ Cast"
-                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
               />
             </div>
+
+            <RtcAiAssistantPanel
+              mode="cast_shownotes"
+              castTitle={spaceTitle || 'Siaran Live VZ Cast'}
+              castShowName="VZ Cast Live Space"
+              castHostName={user?.name || 'Host'}
+              castNotes={spaceTopic}
+              applyButtonLabel="Terapkan ke Topik Siaran"
+              onApplyShowNotes={(text, structured) => {
+                const firstLine = structured?.discussionTopics?.[0] || text.split('\n')[0] || text;
+                setSpaceTopic(firstLine.slice(0, 140));
+              }}
+            />
 
             <div className="space-y-1.5">
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">Visibilitas Siaran</label>

@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   EyeOff,
   Code2,
+  Sparkles,
 } from 'lucide-react';
 import type { SharedRecordingPublicDescriptor } from '../types/rtc';
 import { useAuth0Vz } from '../context/Auth0Context';
@@ -21,6 +22,7 @@ import { buildRecordingFilename } from '../utils/recordingAndCastPolicy';
 import { applyClientSeoMetadata, computeRtcSeoMetadata } from '../utils/seoManager';
 import { buildCanonicalRecordingShareUrl, formatDurationClock } from '../utils/routing';
 import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
+import { RtcAiAssistantPanel } from './RtcAiAssistantPanel';
 
 interface SharedRecordingViewProps {
   recordingId: string;
@@ -60,6 +62,7 @@ export const SharedRecordingView: React.FC<SharedRecordingViewProps> = ({
   const [mediaGrant, setMediaGrant] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [embedPanelOpen, setEmbedPanelOpen] = useState(false);
+  const [aiSummaryOpen, setAiSummaryOpen] = useState(false);
 
   const loadDescriptor = useCallback(
     async (grantToken?: string | null) => {
@@ -410,6 +413,19 @@ export const SharedRecordingView: React.FC<SharedRecordingViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setAiSummaryOpen((prev) => !prev)}
+              data-testid="shared-recording-ai-toggle"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                aiSummaryOpen
+                  ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#161A24] hover:bg-slate-100 dark:hover:bg-[#1E2330] text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Ringkas Sorotan AI
+            </button>
+            <button
+              type="button"
               onClick={() => setEmbedPanelOpen((prev) => !prev)}
               data-testid="shared-recording-embed-toggle"
               className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
@@ -441,6 +457,15 @@ export const SharedRecordingView: React.FC<SharedRecordingViewProps> = ({
             </button>
           </div>
         </div>
+
+        {aiSummaryOpen && (
+          <RtcAiAssistantPanel
+            mode="recording"
+            recordingTitle={rec.title}
+            recordingDurationSec={rec.durationSec}
+            recordingHostName={rec.ownerName}
+          />
+        )}
 
         {embedPanelOpen && (
           <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-slate-50/70 dark:bg-[#0D1017] p-4">
