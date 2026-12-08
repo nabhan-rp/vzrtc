@@ -33,7 +33,8 @@ type DoPeerRole =
   | 'participant'
   | 'speaker'
   | 'listener'
-  | 'waiting';
+  | 'waiting'
+  | 'obs_overlay';
 
 interface PeerAttachment {
   clientId: string;
@@ -93,6 +94,20 @@ abstract class BaseRealtimeRoomDO {
   protected roomE2eeEnabled = false;
   protected polls: DoPollState[] = [];
   protected qaItems: DoQaState[] = [];
+  protected publicChatHistory: Array<Record<string, unknown>> = [];
+  protected obsState: {
+    whipActive: boolean;
+    whipSessionId: string | null;
+    whipIngestLabel: string;
+    whipStartedAt: string | null;
+    pinnedQaId: string | null;
+  } = {
+    whipActive: false,
+    whipSessionId: null,
+    whipIngestLabel: 'Siaran Studio OBS (WHIP)',
+    whipStartedAt: null,
+    pinnedQaId: null,
+  };
   protected ephemeralR2Keys = new Set<string>();
 
   constructor(state: CfDurableObjectState, env: DoEnv = {}) {
@@ -117,6 +132,39 @@ abstract class BaseRealtimeRoomDO {
       return Response.json({ ok: true, deleted });
     }
 
+    if (url.pathname === '/internal/obs-state' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Partial<typeof this.obsState>;
+      this.obsState = {
+        whipActive: typeof body.whipActive === 'boolean' ? body.whipActive : this.obsState.whipActive,
+        whipSessionId:
+          body.whipSessionId !== undefined ? body.whipSessionId : this.obsState.whipSessionId,
+        whipIngestLabel:
+          typeof body.whipIngestLabel === 'string' && body.whipIngestLabel.trim()
+            ? body.whipIngestLabel.trim().slice(0, 60)
+            : this.obsState.whipIngestLabel,
+        whipStartedAt:
+          body.whipStartedAt !== undefined ? body.whipStartedAt : this.obsState.whipStartedAt,
+        pinnedQaId: body.pinnedQaId !== undefined ? body.pinnedQaId : this.obsState.pinnedQaId,
+      };
+      this.broadcastActive({ type: 'obs-state', ...this.obsState });
+      return Response.json({ ok: true, obsState: this.obsState });
+    }
+
+    if (url.pathname === '/internal/obs-snapshot' && request.method === 'GET') {
+      const peers = this.state
+        .getWebSockets()
+        .map((sock) => sock.deserializeAttachment() as PeerAttachment)
+        .filter((a) => Boolean(a && a.role !== 'waiting' && a.role !== 'obs_overlay'));
+      return Response.json({
+        peers,
+        polls: this.polls,
+        qaItems: this.qaItems,
+        publicChat: this.publicChatHistory,
+        obsState: this.obsState,
+        isRecording: this.isRecording,
+      });
+    }
+
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
@@ -131,7 +179,8 @@ abstract class BaseRealtimeRoomDO {
       rawRole === 'collaborator' ||
       rawRole === 'speaker' ||
       rawRole === 'listener' ||
-      rawRole === 'waiting'
+      rawRole === 'waiting' ||
+      rawRole === 'obs_overlay'
         ? rawRole
         : 'participant';
 
@@ -169,7 +218,7 @@ abstract class BaseRealtimeRoomDO {
         .getWebSockets()
         .map((sock) => sock.deserializeAttachment() as PeerAttachment)
         .filter(Boolean);
-      const peers = attachments.filter((a) => a.role !== 'waiting');
+      const peers = attachments.filter((a) => a.role !== 'waiting' && a.role !== 'obs_overlay');
       const waitingList = isModeratorOrHost(role)
         ? attachments
             .filter((a) => a.role === 'waiting')
@@ -189,12 +238,16 @@ abstract class BaseRealtimeRoomDO {
           e2eeEnabled: this.roomE2eeEnabled,
           polls: this.polls,
           qaItems: this.qaItems,
+          publicChat: this.publicChatHistory,
+          obsState: this.obsState,
         })
       );
-      this.broadcastActive(
-        { type: 'peer-joined', clientId, name, role, talkIdBadge },
-        serverSocket
-      );
+      if (role !== 'obs_overlay') {
+        this.broadcastActive(
+          { type: 'peer-joined', clientId, name, role, talkIdBadge },
+          serverSocket
+        );
+      }
     }
 
     // @ts-expect-error Cloudflare Workers ResponseInit.webSocket
@@ -205,10 +258,20 @@ abstract class BaseRealtimeRoomDO {
     if (typeof message !== 'string') return;
     const sender = ws.deserializeAttachment() as PeerAttachment | null;
     if (!sender) return;
+    // OBS Browser Source overlays are strictly read-only listeners
+    if (sender.role === 'obs_overlay') return;
 
     try {
       const data = JSON.parse(message) as Record<string, unknown>;
       const type = String(data.type || '');
+
+      if (type === 'obs-pin-qa') {
+        if (!isCollaboratorOrHost(sender.role)) return;
+        this.obsState.pinnedQaId =
+          typeof data.qaId === 'string' && data.qaId.trim() ? data.qaId.trim() : null;
+        this.broadcastActive({ type: 'obs-state', ...this.obsState });
+        return;
+      }
 
       // Waiting Room admission / denial (Host OR Moderator)
       if ((type === 'admit-guest' || type === 'deny-guest') && typeof data.targetId === 'string') {
@@ -407,6 +470,10 @@ abstract class BaseRealtimeRoomDO {
         };
 
         if (rawScope === 'everyone') {
+          this.publicChatHistory.push(chatPayload);
+          if (this.publicChatHistory.length > 40) {
+            this.publicChatHistory.splice(0, this.publicChatHistory.length - 40);
+          }
           this.broadcastActive(chatPayload);
         } else if (rawScope === 'admins') {
           this.broadcastToRoles(['host', 'moderator', 'collaborator'], chatPayload);
@@ -422,6 +489,7 @@ abstract class BaseRealtimeRoomDO {
       // Chat message deletion moderation (Host OR Moderator)
       if (type === 'chat-delete' && typeof data.messageId === 'string') {
         if (!isModeratorOrHost(sender.role)) return;
+        this.publicChatHistory = this.publicChatHistory.filter((m) => m.id !== data.messageId);
         this.broadcastActive({
           type: 'chat-deleted',
           messageId: data.messageId,
@@ -548,7 +616,7 @@ abstract class BaseRealtimeRoomDO {
 
   async webSocketClose(ws: CfWebSocket): Promise<void> {
     const sender = ws.deserializeAttachment() as PeerAttachment | null;
-    if (sender) {
+    if (sender && sender.role !== 'obs_overlay') {
       this.broadcastActive(
         {
           type: sender.role === 'waiting' ? 'waiting-left' : 'peer-left',
@@ -563,12 +631,13 @@ abstract class BaseRealtimeRoomDO {
     const remainingActive = this.state.getWebSockets().filter((sock) => {
       if (sock === ws) return false;
       const att = sock.deserializeAttachment() as PeerAttachment | null;
-      return Boolean(att && att.role !== 'waiting');
+      return Boolean(att && att.role !== 'waiting' && att.role !== 'obs_overlay');
     });
     if (remainingActive.length === 0) {
       await this.purgeEphemeralFiles();
       this.polls = [];
       this.qaItems = [];
+      this.publicChatHistory = [];
       this.isRecording = false;
       this.recordingStartedBy = null;
     }

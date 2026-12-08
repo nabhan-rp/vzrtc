@@ -23,11 +23,18 @@ import {
   resolveCrossSubdomainRedirect,
   resolveServiceNavigationAction,
 } from './utils/routing';
+import { ObsBrowserSourceView } from './components/ObsBrowserSourceView';
+import { parseObsOverlayQuery } from './utils/obsIntegration';
 import { applyClientSeoMetadata, computeRtcSeoMetadata } from './utils/seoManager';
 
 function AppShell() {
   const [route, setRoute] = useState(() =>
     resolveAppRoute(window.location.hostname, window.location.pathname)
+  );
+  const obsOverlay = parseObsOverlayQuery(
+    window.location.search,
+    route.view === 'cast' || route.subdomainMode === 'cast' ? 'cast' : 'room',
+    route.entityCode
   );
   const [activeVisibility, setActiveVisibility] = useState<LinkVisibility | undefined>(undefined);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -135,6 +142,18 @@ function AppShell() {
         : activeBrandKey === 'cast'
           ? 'VZ Cast'
           : 'VZ RTC';
+
+  if (obsOverlay?.active) {
+    return (
+      <ObsBrowserSourceView
+        service={obsOverlay.service}
+        slug={obsOverlay.slug}
+        widget={obsOverlay.widget}
+        token={obsOverlay.token}
+        compact={obsOverlay.compact}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] dark:bg-[#0B0D11] text-slate-900 dark:text-slate-100 transition-colors duration-200">

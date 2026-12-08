@@ -9,6 +9,7 @@ import {
   Send,
   ThumbsUp,
   Trash2,
+  Tv,
   X,
 } from 'lucide-react';
 import type { RoomPoll, RoomQaItem, RoomRole } from '../types/rtc';
@@ -34,6 +35,9 @@ interface RoomPollsQaPanelProps {
   onUpvoteQa: (qaId: string) => void;
   onAnswerQa: (qaId: string, answerText: string) => void;
   onDismissQa: (qaId: string) => void;
+  canPinQaForObs?: boolean;
+  pinnedQaId?: string | null;
+  onPinQaForObs?: (qaId: string | null) => void;
 }
 
 export function RoomPollsQaPanel({
@@ -49,6 +53,9 @@ export function RoomPollsQaPanel({
   onUpvoteQa,
   onAnswerQa,
   onDismissQa,
+  canPinQaForObs = false,
+  pinnedQaId = null,
+  onPinQaForObs,
 }: RoomPollsQaPanelProps) {
   const perms = useMemo(() => getRoomPermissions(myRole), [myRole]);
 
@@ -558,6 +565,25 @@ export function RoomPollsQaPanel({
                             className="text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
                           >
                             Arsipkan
+                          </button>
+                        )}
+                        {canPinQaForObs && onPinQaForObs && (
+                          <button
+                            type="button"
+                            data-testid={`qa-pin-obs-${item.id}`}
+                            onClick={() =>
+                              onPinQaForObs(pinnedQaId === item.id ? null : item.id)
+                            }
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer ${
+                              pinnedQaId === item.id
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400'
+                            }`}
+                          >
+                            <Tv className="w-3 h-3" />
+                            <span>
+                              {pinnedQaId === item.id ? 'Sedang Disorot OBS' : 'Sorot ke OBS'}
+                            </span>
                           </button>
                         )}
                       </>

@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Tv,
   Upload,
   UploadCloud,
   UserCheck,
@@ -72,6 +73,7 @@ import {
 import { vzAudioEngine } from '../utils/audioSynth';
 import { AdaptiveLruCache, rtcMemoryCollector } from '../utils/memoryManager';
 import { VzCastDirectView } from './VzCastDirectView';
+import { ObsStudioHubModal } from './ObsStudioHubModal';
 
 interface PendingCastLiveRecording {
   blob: Blob;
@@ -208,10 +210,13 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
   const [spaceRecord, setSpaceRecord] = useState(false);
   const [spaceError, setSpaceError] = useState<string | null>(null);
 
-  // Modal: RSS Feed XML
+  // Modal: RSS Feed XML & OBS Studio Hub
   const [rssOpen, setRssOpen] = useState(false);
   const [rssXml, setRssXml] = useState('');
   const [copiedRss, setCopiedRss] = useState(false);
+  const [obsModalOpen, setObsModalOpen] = useState(false);
+  const [obsWhipActive, setObsWhipActive] = useState(false);
+  const [obsWhipLabel, setObsWhipLabel] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef(`cast-${Math.random().toString(36).slice(2, 9)}`);
@@ -726,7 +731,14 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data as string) as Record<string, unknown>;
-          if (msg.type === 'chat') {
+          if (msg.type === 'init' && msg.obsState && typeof msg.obsState === 'object') {
+            const st = msg.obsState as { whipActive?: boolean; whipIngestLabel?: string | null };
+            setObsWhipActive(Boolean(st.whipActive));
+            setObsWhipLabel(st.whipIngestLabel || null);
+          } else if (msg.type === 'obs-state') {
+            setObsWhipActive(Boolean(msg.whipActive));
+            setObsWhipLabel(typeof msg.whipIngestLabel === 'string' ? msg.whipIngestLabel : null);
+          } else if (msg.type === 'chat') {
             const incoming: ChatMessage = {
               id: String(msg.id || Date.now()),
               senderId: String(msg.senderId || ''),
@@ -1793,6 +1805,21 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                       </div>
                     )}
 
+                    {obsWhipActive && (
+                      <div
+                        data-testid="cast-obs-whip-banner"
+                        className="rounded-xl border border-rose-500/40 bg-slate-950 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                          <span className="font-semibold truncate">
+                            {obsWhipLabel || 'Siaran Audio Studio OBS (WHIP) Aktif'}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-emerald-300">WHIP LIVE</span>
+                      </div>
+                    )}
+
                     {(media.notice || liveRecorderNotice) && (
                       <div className="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
                         <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1996,6 +2023,22 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                               </button>
                             )}
                           </>
+                        )}
+
+                        {(castPerms.canManageObs || !isProductionVzHost(window.location.hostname)) && (
+                          <button
+                            type="button"
+                            data-testid="cast-open-obs-btn"
+                            onClick={() => setObsModalOpen(true)}
+                            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                              obsWhipActive
+                                ? 'border-emerald-500 bg-emerald-600 text-white hover:bg-emerald-500'
+                                : 'border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10'
+                            }`}
+                          >
+                            <Tv className="w-4 h-4" />
+                            <span>{obsWhipActive ? 'Studio OBS (LIVE)' : 'Studio OBS'}</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -2742,6 +2785,23 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
             </pre>
           </div>
         </div>
+      )}
+
+      {activeSpace && (
+        <ObsStudioHubModal
+          isOpen={obsModalOpen}
+          onClose={() => setObsModalOpen(false)}
+          service="cast"
+          slug={activeSpace.slug || activeSpace.id}
+          title={activeSpace.title}
+          media={media}
+          whipActiveExternal={obsWhipActive}
+          whipLabelExternal={obsWhipLabel}
+          onWhipStateSync={(active, label) => {
+            setObsWhipActive(active);
+            setObsWhipLabel(label ?? null);
+          }}
+        />
       )}
     </>
   );

@@ -346,3 +346,39 @@ export interface ReactionBurst {
   senderName: string;
   createdAt: number;
 }
+
+export type ObsServiceScope = 'room' | 'cast';
+export type ObsWidgetType = 'stage' | 'chat' | 'poll' | 'qa' | 'waveform';
+export type ObsCapturePreset = '720p30' | '1080p60';
+
+export interface ObsStageConfig {
+  service: ObsServiceScope;
+  slug: string;
+  whipEndpointUrl: string;
+  streamKey: string;
+  overlayToken: string;
+  whipActive: boolean;
+  whipSessionId: string | null;
+  whipIngestLabel: string;
+  whipStartedAt: string | null;
+  pinnedQaId: string | null;
+  updatedAt: string;
+}
+
+export interface ObsWebSocketScene {
+  sceneName: string;
+  sceneIndex: number;
+}
+
+export interface ObsWebSocketStatus {
+  connected: boolean;
+  obsVersion?: string;
+  obsWebSocketVersion?: string;
+  currentProgramScene: string;
+  scenes: ObsWebSocketScene[];
+  streaming: boolean;
+  recording: boolean;
+  streamTimecode: string;
+  recordTimecode: string;
+}
+

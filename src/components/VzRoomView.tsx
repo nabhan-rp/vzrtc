@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   Smile,
   Square,
+  Tv,
   UploadCloud,
   UserCheck,
   UserCog,
@@ -96,6 +97,7 @@ import { AccessGate, type AccessGrantedPayload } from './AccessGate';
 import { E2eeShieldModal } from './E2eeShieldModal';
 import { RoomChatPanel } from './RoomChatPanel';
 import { RoomPollsQaPanel } from './RoomPollsQaPanel';
+import { ObsStudioHubModal } from './ObsStudioHubModal';
 
 interface PendingLocalRoomRecording {
   blob: Blob;
@@ -196,6 +198,10 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
   const [qaItems, setQaItems] = useState<RoomQaItem[]>([]);
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [obsModalOpen, setObsModalOpen] = useState(false);
+  const [obsWhipActive, setObsWhipActive] = useState(false);
+  const [obsWhipLabel, setObsWhipLabel] = useState<string | null>(null);
+  const [obsPinnedQaId, setObsPinnedQaId] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef(`rm-${Math.random().toString(36).slice(2, 9)}`);
@@ -431,6 +437,20 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           if (Array.isArray(msg.qaItems)) {
             setQaItems(msg.qaItems as RoomQaItem[]);
           }
+          if (msg.obsState && typeof msg.obsState === 'object') {
+            const st = msg.obsState as {
+              whipActive?: boolean;
+              whipIngestLabel?: string | null;
+              pinnedQaId?: string | null;
+            };
+            setObsWhipActive(Boolean(st.whipActive));
+            setObsWhipLabel(st.whipIngestLabel || null);
+            setObsPinnedQaId(st.pinnedQaId || null);
+          }
+        } else if (msg.type === 'obs-state') {
+          setObsWhipActive(Boolean(msg.whipActive));
+          setObsWhipLabel(typeof msg.whipIngestLabel === 'string' ? msg.whipIngestLabel : null);
+          setObsPinnedQaId(typeof msg.pinnedQaId === 'string' ? msg.pinnedQaId : null);
         } else if (msg.type === 'recording-state') {
           setIsRoomRecording(Boolean(msg.isRecording) || Boolean(session.descriptor.recordingEnabled));
         } else if (msg.type === 'role-updated') {
@@ -1895,6 +1915,36 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       {/* Main Grid + Side Drawer */}
       <div className="grid lg:grid-cols-12 gap-4 items-start">
         <div className={`${sidePanel !== 'none' ? 'lg:col-span-8' : 'lg:col-span-12'} space-y-3`}>
+          {obsWhipActive && (
+            <div
+              data-testid="room-obs-whip-banner"
+              className="rounded-xl border border-rose-500/40 bg-slate-950 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-400/40 flex items-center justify-center shrink-0">
+                  <Tv className="w-4 h-4 text-rose-400" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-bold">
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                    <span className="truncate">{obsWhipLabel || 'Siaran Studio OBS (WHIP)'}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-300">
+                    Jalur ingest WHIP latensi rendah aktif di panggung VZ Room.
+                  </p>
+                </div>
+              </div>
+              {(myPerms.canManageObs || !isProductionVzHost(window.location.hostname)) && (
+                <button
+                  type="button"
+                  onClick={() => setObsModalOpen(true)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-white/20 hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  Kelola Studio OBS
+                </button>
+              )}
+            </div>
+          )}
           <div className={`grid ${gridColsClass} gap-3`}>
             {gridResult.visibleParticipants.map((p) => {
               const isPinned = pinnedId === p.id;
@@ -2091,6 +2141,21 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                 onUpvoteQa={handleUpvoteQa}
                 onAnswerQa={handleAnswerQa}
                 onDismissQa={handleDismissQa}
+                canPinQaForObs={myPerms.canManageObs || !isProductionVzHost(window.location.hostname)}
+                pinnedQaId={obsPinnedQaId}
+                onPinQaForObs={(qaId) => {
+                  setObsPinnedQaId(qaId);
+                  if (wsRef.current?.readyState === WebSocket.OPEN) {
+                    wsRef.current.send(JSON.stringify({ type: 'obs-pin-qa', qaId }));
+                  }
+                  if (session) {
+                    void authFetch(`/api/obs/config/room/${encodeURIComponent(session.descriptor.slug)}/pin-qa`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ qaId }),
+                    }).catch(() => {});
+                  }
+                }}
               />
             )}
 
@@ -2429,6 +2494,22 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
           </div>
         )}
 
+        {(myPerms.canManageObs || !isProductionVzHost(window.location.hostname)) && (
+          <button
+            type="button"
+            data-testid="room-open-obs-btn"
+            onClick={() => setObsModalOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              obsWhipActive
+                ? 'border-emerald-500 bg-emerald-600 text-white hover:bg-emerald-500'
+                : 'border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-500/10'
+            }`}
+          >
+            <Tv className="w-4 h-4" />
+            <span>{obsWhipActive ? 'Studio OBS (LIVE)' : 'Studio OBS'}</span>
+          </button>
+        )}
+
         {myPerms.canEndSessionForAll && (
           <button
             type="button"
@@ -2459,6 +2540,22 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
         contextTitle={`${session.descriptor.title} (${session.descriptor.slug})`}
         mode="room"
         fingerprint={roomSecurityFp}
+      />
+
+      {/* OBS Studio Integration Hub Modal */}
+      <ObsStudioHubModal
+        isOpen={obsModalOpen}
+        onClose={() => setObsModalOpen(false)}
+        service="room"
+        slug={session.descriptor.slug}
+        title={session.descriptor.title}
+        media={media}
+        whipActiveExternal={obsWhipActive}
+        whipLabelExternal={obsWhipLabel}
+        onWhipStateSync={(active, label) => {
+          setObsWhipActive(active);
+          setObsWhipLabel(label ?? null);
+        }}
       />
     </div>
   );

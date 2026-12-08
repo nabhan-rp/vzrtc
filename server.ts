@@ -67,6 +67,13 @@ import {
   sanitizeDownloadFilename,
   validateChatUploadFile,
 } from './src/utils/vzDeskCatalog';
+import {
+  buildWhipSdpAnswer,
+  constantTimeTokenEqual,
+  generateObsOverlayToken,
+  generateObsStreamKey,
+  validateWhipBearerAuth,
+} from './src/utils/obsIntegration';
 import type {
   AccessMode,
   CastEpisode,
@@ -76,6 +83,8 @@ import type {
   LinkPublicDescriptor,
   LinkVisibility,
   ManagedLink,
+  ObsServiceScope,
+  ObsStageConfig,
   RevocationReason,
   RoomPoll,
   RoomQaItem,
@@ -933,7 +942,8 @@ type ServerPeerRole =
   | 'participant'
   | 'speaker'
   | 'listener'
-  | 'waiting';
+  | 'waiting'
+  | 'obs_overlay';
 
 interface SocketClient {
   ws: WebSocket;
@@ -954,14 +964,24 @@ interface ChannelSessionState {
   e2eeEnabled: boolean;
   polls: RoomPoll[];
   qaItems: RoomQaItem[];
+  publicChatHistory: Array<Record<string, unknown>>;
+  obsState: {
+    whipActive: boolean;
+    whipSessionId: string | null;
+    whipIngestLabel: string;
+    whipStartedAt: string | null;
+    pinnedQaId: string | null;
+  };
 }
 
 const channels = new Map<string, Map<string, SocketClient>>();
 const channelSessions = new Map<string, ChannelSessionState>();
+const localObsConfigs = new Map<string, ObsStageConfig>();
 
 function getOrCreateChannelSession(channelKey: string): ChannelSessionState {
   let state = channelSessions.get(channelKey);
   if (!state) {
+    const existingObs = localObsConfigs.get(channelKey);
     state = {
       isRecording: false,
       startedBy: null,
@@ -969,10 +989,48 @@ function getOrCreateChannelSession(channelKey: string): ChannelSessionState {
       e2eeEnabled: false,
       polls: [],
       qaItems: [],
+      publicChatHistory: [],
+      obsState: {
+        whipActive: Boolean(existingObs?.whipActive),
+        whipSessionId: existingObs?.whipSessionId ?? null,
+        whipIngestLabel: existingObs?.whipIngestLabel || 'Siaran Studio OBS (WHIP)',
+        whipStartedAt: existingObs?.whipStartedAt ?? null,
+        pinnedQaId: existingObs?.pinnedQaId ?? null,
+      },
     };
     channelSessions.set(channelKey, state);
   }
   return state;
+}
+
+function getOrCreateLocalObsConfig(
+  service: ObsServiceScope,
+  rawSlug: string,
+  originBase: string
+): ObsStageConfig {
+  const slug = normalizeRoomCode(rawSlug);
+  const key = `${service}:${slug}`;
+  const existing = localObsConfigs.get(key);
+  const whipEndpointUrl = `${originBase.replace(/\/+$/, '')}/api/obs/whip/${service}/${encodeURIComponent(slug)}`;
+  if (existing) {
+    existing.whipEndpointUrl = whipEndpointUrl;
+    return existing;
+  }
+  const created: ObsStageConfig = {
+    service,
+    slug,
+    whipEndpointUrl,
+    streamKey: generateObsStreamKey(),
+    overlayToken: generateObsOverlayToken(),
+    whipActive: false,
+    whipSessionId: null,
+    whipIngestLabel: 'Siaran Studio OBS (WHIP)',
+    whipStartedAt: null,
+    pinnedQaId: null,
+    updatedAt: new Date().toISOString(),
+  };
+  localObsConfigs.set(key, created);
+  return created;
 }
 
 function getChannelKey(type: ServiceType, id: string): string {
@@ -998,6 +1056,7 @@ const ACTIVE_ROLES: ServerPeerRole[] = [
   'participant',
   'speaker',
   'listener',
+  'obs_overlay',
 ];
 
 function broadcastToChannel(
@@ -2927,6 +2986,239 @@ ${itemsXml}
   });
 
   // ============================================================================
+  // OBS Studio Integration APIs: WHIP Ingest (OBS 30+), Stream Key, Overlay Token
+  // ============================================================================
+  const resolveOriginForReq = (req: Request): string => {
+    const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']).split(',')[0] : req.protocol || 'http';
+    const host = req.headers['x-forwarded-host'] ? String(req.headers['x-forwarded-host']).split(',')[0] : req.get('host') || 'localhost:3000';
+    return `${proto}://${host}`;
+  };
+
+  app.get('/api/obs/config/:service/:slug', async (req: Request, res: Response) => {
+    const svc = req.params.service;
+    if (svc !== 'room' && svc !== 'cast') {
+      return res.status(400).json({ error: 'Integrasi OBS Studio hanya tersedia untuk VZ Room dan VZ Cast Live.' });
+    }
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO sebagai Host atau Collaborator untuk membuka konfigurasi OBS Studio.' });
+    }
+    const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+    return res.json({ config: cfg });
+  });
+
+  app.post('/api/obs/config/:service/:slug/rotate', async (req: Request, res: Response) => {
+    const svc = req.params.service;
+    if (svc !== 'room' && svc !== 'cast') {
+      return res.status(400).json({ error: 'Layanan tidak didukung untuk OBS Studio.' });
+    }
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk memutar ulang kunci OBS Studio.' });
+    }
+    const body = (req.body || {}) as { target?: 'stream_key' | 'overlay_token' | 'both' };
+    const target = body.target || 'stream_key';
+    const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+    if (target === 'stream_key' || target === 'both') {
+      cfg.streamKey = generateObsStreamKey();
+      cfg.whipActive = false;
+      cfg.whipSessionId = null;
+      cfg.whipStartedAt = null;
+      const channelKey = getChannelKey(svc, cfg.slug);
+      const sessionState = getOrCreateChannelSession(channelKey);
+      sessionState.obsState.whipActive = false;
+      sessionState.obsState.whipSessionId = null;
+      sessionState.obsState.whipStartedAt = null;
+      broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+    }
+    if (target === 'overlay_token' || target === 'both') {
+      cfg.overlayToken = generateObsOverlayToken();
+    }
+    cfg.updatedAt = new Date().toISOString();
+    return res.json({ config: cfg });
+  });
+
+  app.post('/api/obs/config/:service/:slug/pin-qa', async (req: Request, res: Response) => {
+    const svc = req.params.service;
+    if (svc !== 'room' && svc !== 'cast') {
+      return res.status(400).json({ error: 'Layanan tidak didukung.' });
+    }
+    const user = await resolveDevOrAuthUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO.' });
+    }
+    const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+    const body = (req.body || {}) as { qaId?: string | null };
+    cfg.pinnedQaId = typeof body.qaId === 'string' && body.qaId.trim() ? body.qaId.trim() : null;
+    cfg.updatedAt = new Date().toISOString();
+    const channelKey = getChannelKey(svc, cfg.slug);
+    const sessionState = getOrCreateChannelSession(channelKey);
+    sessionState.obsState.pinnedQaId = cfg.pinnedQaId;
+    broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+    return res.json({ config: cfg });
+  });
+
+  app.options(['/api/obs/whip/:service/:slug', '/api/obs/whip/:service/:slug/:sessionId'], (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-OBS-Ingest-Label');
+    res.setHeader('Access-Control-Expose-Headers', 'Location, ETag, Link');
+    return res.status(204).end();
+  });
+
+  app.post(
+    '/api/obs/whip/:service/:slug',
+    express.text({ type: ['application/sdp', 'text/plain'], limit: '256kb' }),
+    (req: Request, res: Response) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Location, ETag, Link');
+      const svc = req.params.service;
+      if (svc !== 'room' && svc !== 'cast') {
+        return res.status(400).json({ error: 'WHIP Ingest hanya mendukung VZ Room dan VZ Cast Live.' });
+      }
+      const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+      if (!validateWhipBearerAuth(req.headers.authorization, cfg.streamKey)) {
+        return res.status(401).json({ error: 'Stream Key WHIP tidak valid atau telah dicabut.' });
+      }
+
+      const ct = (req.headers['content-type'] || '').toLowerCase();
+      const channelKey = getChannelKey(svc, cfg.slug);
+      const sessionState = getOrCreateChannelSession(channelKey);
+
+      if (ct.includes('application/json')) {
+        const body = (req.body || {}) as { action?: string; label?: string };
+        if (body.action === 'simulate_stop') {
+          cfg.whipActive = false;
+          cfg.whipSessionId = null;
+          cfg.whipStartedAt = null;
+          cfg.updatedAt = new Date().toISOString();
+          sessionState.obsState = { ...sessionState.obsState, whipActive: false, whipSessionId: null, whipStartedAt: null };
+          broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+          return res.json({ ok: true, config: cfg });
+        }
+        const sid = `whip-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+        const label =
+          typeof body.label === 'string' && body.label.trim()
+            ? body.label.trim().slice(0, 60)
+            : 'Siaran Studio OBS (WHIP)';
+        const nowIso = new Date().toISOString();
+        cfg.whipActive = true;
+        cfg.whipSessionId = sid;
+        cfg.whipIngestLabel = label;
+        cfg.whipStartedAt = nowIso;
+        cfg.updatedAt = nowIso;
+        sessionState.obsState = {
+          ...sessionState.obsState,
+          whipActive: true,
+          whipSessionId: sid,
+          whipIngestLabel: label,
+          whipStartedAt: nowIso,
+        };
+        broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+        return res.status(201).json({ ok: true, sessionId: sid, config: cfg });
+      }
+
+      // Native RFC 9725 OBS Studio 30+ WHIP SDP Offer
+      const offerSdp = typeof req.body === 'string' ? req.body : '';
+      if (!offerSdp.includes('v=0')) {
+        return res.status(400).send('SDP Offer WHIP tidak valid.');
+      }
+      const sid = `whip-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      cfg.whipActive = true;
+      cfg.whipSessionId = sid;
+      cfg.whipStartedAt = nowIso;
+      cfg.updatedAt = nowIso;
+      sessionState.obsState = {
+        ...sessionState.obsState,
+        whipActive: true,
+        whipSessionId: sid,
+        whipIngestLabel: cfg.whipIngestLabel,
+        whipStartedAt: nowIso,
+      };
+      broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+
+      const answerSdp = buildWhipSdpAnswer(offerSdp, sid);
+      res.setHeader('Content-Type', 'application/sdp');
+      res.setHeader('Location', `/api/obs/whip/${svc}/${encodeURIComponent(cfg.slug)}/${encodeURIComponent(sid)}`);
+      res.setHeader('ETag', `"${sid}"`);
+      return res.status(201).send(answerSdp);
+    }
+  );
+
+  app.delete(['/api/obs/whip/:service/:slug', '/api/obs/whip/:service/:slug/:sessionId'], async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const svc = req.params.service;
+    if (svc !== 'room' && svc !== 'cast') {
+      return res.status(400).json({ error: 'Layanan tidak valid.' });
+    }
+    const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+    const bearerOk = validateWhipBearerAuth(req.headers.authorization, cfg.streamKey);
+    const authUser = bearerOk ? null : await resolveDevOrAuthUser(req);
+    if (!bearerOk && !authUser) {
+      return res.status(401).json({ error: 'Autentikasi WHIP atau Host diperlukan untuk menghentikan stream.' });
+    }
+    cfg.whipActive = false;
+    cfg.whipSessionId = null;
+    cfg.whipStartedAt = null;
+    cfg.updatedAt = new Date().toISOString();
+    const channelKey = getChannelKey(svc, cfg.slug);
+    const sessionState = getOrCreateChannelSession(channelKey);
+    sessionState.obsState = { ...sessionState.obsState, whipActive: false, whipSessionId: null, whipStartedAt: null };
+    broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+    return res.json({ ok: true, config: cfg });
+  });
+
+  app.get('/api/obs/overlay/:service/:slug/snapshot', (req: Request, res: Response) => {
+    const svc = req.params.service;
+    if (svc !== 'room' && svc !== 'cast') {
+      return res.status(400).json({ error: 'Layanan tidak valid.' });
+    }
+    const cfg = getOrCreateLocalObsConfig(svc, req.params.slug, resolveOriginForReq(req));
+    const submittedToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!constantTimeTokenEqual(submittedToken, cfg.overlayToken)) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      return res.status(401).json({ error: 'Token OBS Browser Source tidak valid atau telah dirotasi oleh Host.' });
+    }
+
+    const channelKey = getChannelKey(svc, cfg.slug);
+    const sessionState = getOrCreateChannelSession(channelKey);
+    const members = channels.get(channelKey);
+    const peers = members
+      ? Array.from(members.values())
+          .filter((m) => m.role !== 'waiting' && m.role !== 'obs_overlay')
+          .map((m) => ({
+            clientId: m.clientId,
+            name: m.name,
+            role: m.role,
+            meta: m.meta,
+          }))
+      : [];
+
+    const linkObj = managedLinksStore.find((l) => l.service === svc && l.slug === cfg.slug);
+    const castSpace = svc === 'cast' ? liveSpacesStore.find((s) => s.slug === cfg.slug) : undefined;
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      service: svc,
+      slug: cfg.slug,
+      title: linkObj?.title || castSpace?.title || (svc === 'cast' ? `VZ Cast Live · ${cfg.slug}` : `VZ Room · ${cfg.slug}`),
+      peers,
+      castSpeakers: castSpace?.speakers || [],
+      polls: sessionState.polls,
+      qaItems: sessionState.qaItems,
+      publicChat: sessionState.publicChatHistory,
+      obsState: {
+        whipActive: cfg.whipActive,
+        whipSessionId: cfg.whipSessionId,
+        whipIngestLabel: cfg.whipIngestLabel,
+        whipStartedAt: cfg.whipStartedAt,
+        pinnedQaId: cfg.pinnedQaId || sessionState.obsState.pinnedQaId,
+      },
+    });
+  });
+
+  // ============================================================================
   // Vector Brand Icons, PNG Apple Touch Icon, Service Worker, OG Card & SEO
   // ============================================================================
   app.get('/sw.js', (_req: Request, res: Response) => {
@@ -3085,13 +3377,28 @@ ${itemsXml}
     const name = (reqUrl.searchParams.get('name') || 'Peserta').slice(0, 80);
     const talkIdBadge = reqUrl.searchParams.get('talkId') || undefined;
     const rawRole = reqUrl.searchParams.get('role');
+    const obsTokenParam = (reqUrl.searchParams.get('obsToken') || '').trim();
+    if (rawRole === 'obs_overlay') {
+      if (channelType !== 'room' && channelType !== 'cast') {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const cfg = getOrCreateLocalObsConfig(channelType, channelId, 'http://localhost:3000');
+      if (!constantTimeTokenEqual(obsTokenParam, cfg.overlayToken)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
     const role: ServerPeerRole =
       rawRole === 'host' ||
       rawRole === 'moderator' ||
       rawRole === 'collaborator' ||
       rawRole === 'speaker' ||
       rawRole === 'listener' ||
-      rawRole === 'waiting'
+      rawRole === 'waiting' ||
+      rawRole === 'obs_overlay'
         ? rawRole
         : 'participant';
 
@@ -3138,7 +3445,7 @@ ${itemsXml}
         );
       } else {
         const activePeers = Array.from(members.values())
-          .filter((m) => m.role !== 'waiting')
+          .filter((m) => m.role !== 'waiting' && m.role !== 'obs_overlay')
           .map((m) => ({
             clientId: m.clientId,
             name: m.name,
@@ -3173,21 +3480,38 @@ ${itemsXml}
             e2eeEnabled: sessionState.e2eeEnabled,
             polls: sessionState.polls,
             qaItems: sessionState.qaItems,
+            publicChat: sessionState.publicChatHistory,
+            obsState: sessionState.obsState,
           })
         );
 
-        broadcastToChannel(
-          channelKey,
-          { type: 'peer-joined', clientId, name, role, talkIdBadge, meta: client.meta },
-          clientId,
-          ACTIVE_ROLES
-        );
+        if (role !== 'obs_overlay') {
+          broadcastToChannel(
+            channelKey,
+            { type: 'peer-joined', clientId, name, role, talkIdBadge, meta: client.meta },
+            clientId,
+            ACTIVE_ROLES
+          );
+        }
       }
 
       ws.on('message', (raw) => {
         try {
+          if (client.role === 'obs_overlay') return;
           const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
           const msgType = typeof msg.type === 'string' ? msg.type : '';
+
+          if (msgType === 'obs-pin-qa') {
+            if (!isServerCollabOrHost(client.role)) return;
+            const nextQaId = typeof msg.qaId === 'string' && msg.qaId.trim() ? msg.qaId.trim() : null;
+            sessionState.obsState.pinnedQaId = nextQaId;
+            if (channelType === 'room' || channelType === 'cast') {
+              const cfg = getOrCreateLocalObsConfig(channelType, channelId, 'http://localhost:3000');
+              cfg.pinnedQaId = nextQaId;
+            }
+            broadcastToChannel(channelKey, { type: 'obs-state', ...sessionState.obsState }, undefined, ACTIVE_ROLES);
+            return;
+          }
 
           if ((msgType === 'admit-guest' || msgType === 'deny-guest') && typeof msg.targetId === 'string') {
             if (!isServerModOrHost(client.role)) return;
@@ -3408,6 +3732,10 @@ ${itemsXml}
               ivBase64: typeof msg.ivBase64 === 'string' ? msg.ivBase64 : undefined,
             };
             if (rawScope === 'everyone') {
+              sessionState.publicChatHistory.push(chatPayload);
+              if (sessionState.publicChatHistory.length > 40) {
+                sessionState.publicChatHistory.shift();
+              }
               broadcastToChannel(channelKey, chatPayload, undefined, ACTIVE_ROLES);
             } else if (rawScope === 'admins') {
               broadcastToChannel(channelKey, chatPayload, undefined, ['host', 'moderator', 'collaborator']);
@@ -3568,13 +3896,17 @@ ${itemsXml}
 
       ws.on('close', () => {
         members.delete(clientId);
-        broadcastToChannel(
-          channelKey,
-          { type: client.role === 'waiting' ? 'waiting-left' : 'peer-left', clientId, name: client.name },
-          undefined,
-          ACTIVE_ROLES
+        if (client.role !== 'obs_overlay') {
+          broadcastToChannel(
+            channelKey,
+            { type: client.role === 'waiting' ? 'waiting-left' : 'peer-left', clientId, name: client.name },
+            undefined,
+            ACTIVE_ROLES
+          );
+        }
+        const remainingActive = Array.from(members.values()).filter(
+          (m) => m.role !== 'waiting' && m.role !== 'obs_overlay'
         );
-        const remainingActive = Array.from(members.values()).filter((m) => m.role !== 'waiting');
         if (remainingActive.length === 0) {
           purgeLocalEphemeralFilesForRoom(channelId);
           channels.delete(channelKey);

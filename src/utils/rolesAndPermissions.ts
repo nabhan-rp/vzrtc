@@ -15,6 +15,7 @@ export interface RoomPermissionSet {
   canRecordSession: boolean;
   canUseAdminChat: boolean;
   canPresentScreen: boolean;
+  canManageObs: boolean;
 }
 
 export interface CastPermissionSet {
@@ -26,6 +27,7 @@ export interface CastPermissionSet {
   canRecordLive: boolean;
   canPublishEpisode: boolean;
   canEndSpace: boolean;
+  canManageObs: boolean;
 }
 
 export const ROOM_ROLE_META: Record<
@@ -129,6 +131,7 @@ export function getRoomPermissions(role: RoomRole): RoomPermissionSet {
     canRecordSession: isHost || isCollab,
     canUseAdminChat: isAdmin,
     canPresentScreen: true,
+    canManageObs: isHost || isCollab,
   };
 }
 
@@ -147,6 +150,7 @@ export function getCastPermissions(role: CastRole): CastPermissionSet {
     canRecordLive: isHost || isCollab,
     canPublishEpisode: isHost || isCollab,
     canEndSpace: isHost,
+    canManageObs: isHost || isCollab,
   };
 }
 

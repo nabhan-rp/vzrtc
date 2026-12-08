@@ -85,6 +85,14 @@ import {
   sanitizeDownloadFilename,
   validateChatUploadFile,
 } from '../src/utils/vzDeskCatalog';
+import {
+  buildWhipSdpAnswer,
+  constantTimeTokenEqual,
+  generateObsOverlayToken,
+  generateObsStreamKey,
+  validateWhipBearerAuth,
+} from '../src/utils/obsIntegration';
+import type { ObsServiceScope, ObsStageConfig } from '../src/types/rtc';
 import type { TalkIdRecord, TalkIdStyle } from '../src/types/rtc';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
@@ -836,6 +844,20 @@ export default {
           : service === 'room'
             ? env.ROOM_CONFERENCE
             : env.CAST_STAGE;
+
+      if (url.searchParams.get('role') === 'obs_overlay') {
+        if (service !== 'room' && service !== 'cast') {
+          return new Response('OBS Overlay hanya mendukung VZ Room & VZ Cast Live.', { status: 403 });
+        }
+        const obsToken = (url.searchParams.get('obsToken') || '').trim();
+        const obsKvKey = `obs:cfg:${service}:${normalizeWorkerSlug(channelId)}`;
+        const storedRaw = env.RTC_CACHE_KV ? await env.RTC_CACHE_KV.get(obsKvKey, 'text') : null;
+        const storedCfg = typeof storedRaw === 'string' ? (JSON.parse(storedRaw) as ObsStageConfig) : null;
+        if (!storedCfg || !constantTimeTokenEqual(obsToken, storedCfg.overlayToken)) {
+          return new Response('Token OBS Browser Source tidak valid atau telah dirotasi.', { status: 401 });
+        }
+      }
+
       const stub = binding.get(binding.idFromName(channelId));
       return stub.fetch(request);
     }
@@ -4180,6 +4202,250 @@ ${itemsXml}
       headers.set('X-Robots-Tag', 'noindex, nofollow');
       headers.set('Cache-Control', 'no-store');
       return new Response(obj.body, { status: 200, headers });
+    }
+
+    // ============================================================================
+    // 17d. OBS Studio Integration APIs: WHIP Ingest (OBS 30+), Stream Key, Overlay
+    // ============================================================================
+    const loadOrCreateWorkerObsConfig = async (
+      svc: ObsServiceScope,
+      rawSlug: string
+    ): Promise<ObsStageConfig> => {
+      const slug = normalizeWorkerSlug(rawSlug);
+      const kvKey = `obs:cfg:${svc}:${slug}`;
+      const whipEndpointUrl = `${url.origin}/api/obs/whip/${svc}/${encodeURIComponent(slug)}`;
+      if (env.RTC_CACHE_KV) {
+        const raw = await env.RTC_CACHE_KV.get(kvKey, 'text');
+        if (typeof raw === 'string' && raw) {
+          try {
+            const parsed = JSON.parse(raw) as ObsStageConfig;
+            parsed.whipEndpointUrl = whipEndpointUrl;
+            return parsed;
+          } catch {
+            // regenerate
+          }
+        }
+      }
+      const created: ObsStageConfig = {
+        service: svc,
+        slug,
+        whipEndpointUrl,
+        streamKey: generateObsStreamKey(),
+        overlayToken: generateObsOverlayToken(),
+        whipActive: false,
+        whipSessionId: null,
+        whipIngestLabel: 'Siaran Studio OBS (WHIP)',
+        whipStartedAt: null,
+        pinnedQaId: null,
+        updatedAt: new Date().toISOString(),
+      };
+      if (env.RTC_CACHE_KV) {
+        await env.RTC_CACHE_KV.put(kvKey, JSON.stringify(created), { expirationTtl: 60 * 60 * 24 * 7 });
+      }
+      return created;
+    };
+
+    const saveAndBroadcastWorkerObsConfig = async (cfg: ObsStageConfig): Promise<void> => {
+      cfg.updatedAt = new Date().toISOString();
+      if (env.RTC_CACHE_KV) {
+        await env.RTC_CACHE_KV.put(`obs:cfg:${cfg.service}:${cfg.slug}`, JSON.stringify(cfg), {
+          expirationTtl: 60 * 60 * 24 * 7,
+        });
+      }
+      const binding = cfg.service === 'room' ? env.ROOM_CONFERENCE : env.CAST_STAGE;
+      if (binding) {
+        try {
+          const stub = binding.get(binding.idFromName(cfg.slug));
+          await stub.fetch(
+            new Request('https://do.internal/internal/obs-state', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                whipActive: cfg.whipActive,
+                whipSessionId: cfg.whipSessionId,
+                whipIngestLabel: cfg.whipIngestLabel,
+                whipStartedAt: cfg.whipStartedAt,
+                pinnedQaId: cfg.pinnedQaId,
+              }),
+            })
+          );
+        } catch {
+          // Non-fatal
+        }
+      }
+    };
+
+    const obsConfigMatch = url.pathname.match(
+      /^\/api\/obs\/config\/(room|cast)\/([a-zA-Z0-9_-]{2,80})(?:\/(rotate|pin-qa))?$/
+    );
+    if (obsConfigMatch) {
+      const svc = obsConfigMatch[1] as ObsServiceScope;
+      const slug = obsConfigMatch[2];
+      const subAction = obsConfigMatch[3] || '';
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Wajib login Auth0 SSO sebagai Host atau Collaborator untuk mengelola OBS Studio.' },
+          { status: 401 }
+        );
+      }
+      const cfg = await loadOrCreateWorkerObsConfig(svc, slug);
+      if (!subAction && request.method === 'GET') {
+        return Response.json({ config: cfg });
+      }
+      if (subAction === 'rotate' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          target?: 'stream_key' | 'overlay_token' | 'both';
+        };
+        const target = body.target || 'stream_key';
+        if (target === 'stream_key' || target === 'both') {
+          cfg.streamKey = generateObsStreamKey();
+          cfg.whipActive = false;
+          cfg.whipSessionId = null;
+          cfg.whipStartedAt = null;
+        }
+        if (target === 'overlay_token' || target === 'both') {
+          cfg.overlayToken = generateObsOverlayToken();
+        }
+        await saveAndBroadcastWorkerObsConfig(cfg);
+        return Response.json({ config: cfg });
+      }
+      if (subAction === 'pin-qa' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { qaId?: string | null };
+        cfg.pinnedQaId = typeof body.qaId === 'string' && body.qaId.trim() ? body.qaId.trim() : null;
+        await saveAndBroadcastWorkerObsConfig(cfg);
+        return Response.json({ config: cfg });
+      }
+    }
+
+    const obsWhipMatch = url.pathname.match(
+      /^\/api\/obs\/whip\/(room|cast)\/([a-zA-Z0-9_-]{2,80})(?:\/([a-zA-Z0-9_-]{3,80}))?$/
+    );
+    if (obsWhipMatch) {
+      const corsHeaders = {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Expose-Headers': 'Location, ETag, Link',
+      };
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
+      const svc = obsWhipMatch[1] as ObsServiceScope;
+      const slug = obsWhipMatch[2];
+      const cfg = await loadOrCreateWorkerObsConfig(svc, slug);
+
+      if (request.method === 'POST') {
+        if (!validateWhipBearerAuth(request.headers.get('authorization'), cfg.streamKey)) {
+          return Response.json(
+            { error: 'Stream Key WHIP tidak valid atau telah dicabut.' },
+            { status: 401, headers: corsHeaders }
+          );
+        }
+        const ct = (request.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const body = (await request.json().catch(() => ({}))) as { action?: string; label?: string };
+          if (body.action === 'simulate_stop') {
+            cfg.whipActive = false;
+            cfg.whipSessionId = null;
+            cfg.whipStartedAt = null;
+            await saveAndBroadcastWorkerObsConfig(cfg);
+            return Response.json({ ok: true, config: cfg }, { headers: corsHeaders });
+          }
+          const sid = createId('whip');
+          cfg.whipActive = true;
+          cfg.whipSessionId = sid;
+          cfg.whipIngestLabel =
+            typeof body.label === 'string' && body.label.trim()
+              ? body.label.trim().slice(0, 60)
+              : 'Siaran Studio OBS (WHIP)';
+          cfg.whipStartedAt = new Date().toISOString();
+          await saveAndBroadcastWorkerObsConfig(cfg);
+          return Response.json({ ok: true, sessionId: sid, config: cfg }, { status: 201, headers: corsHeaders });
+        }
+
+        const offerSdp = await request.text();
+        if (!offerSdp.includes('v=0')) {
+          return new Response('SDP Offer WHIP tidak valid.', { status: 400, headers: corsHeaders });
+        }
+        const sid = createId('whip');
+        cfg.whipActive = true;
+        cfg.whipSessionId = sid;
+        cfg.whipStartedAt = new Date().toISOString();
+        await saveAndBroadcastWorkerObsConfig(cfg);
+        const answerSdp = buildWhipSdpAnswer(offerSdp, sid);
+        return new Response(answerSdp, {
+          status: 201,
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'application/sdp',
+            Location: `/api/obs/whip/${svc}/${encodeURIComponent(cfg.slug)}/${encodeURIComponent(sid)}`,
+            ETag: `"${sid}"`,
+          },
+        });
+      }
+
+      if (request.method === 'DELETE') {
+        const bearerOk = validateWhipBearerAuth(request.headers.get('authorization'), cfg.streamKey);
+        const user = bearerOk ? null : await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+        if (!bearerOk && !user) {
+          return Response.json(
+            { error: 'Autentikasi WHIP atau Host diperlukan.' },
+            { status: 401, headers: corsHeaders }
+          );
+        }
+        cfg.whipActive = false;
+        cfg.whipSessionId = null;
+        cfg.whipStartedAt = null;
+        await saveAndBroadcastWorkerObsConfig(cfg);
+        return Response.json({ ok: true, config: cfg }, { headers: corsHeaders });
+      }
+    }
+
+    const obsSnapshotMatch = url.pathname.match(
+      /^\/api\/obs\/overlay\/(room|cast)\/([a-zA-Z0-9_-]{2,80})\/snapshot$/
+    );
+    if (obsSnapshotMatch && request.method === 'GET') {
+      const svc = obsSnapshotMatch[1] as ObsServiceScope;
+      const slug = obsSnapshotMatch[2];
+      const cfg = await loadOrCreateWorkerObsConfig(svc, slug);
+      const token = (url.searchParams.get('token') || '').trim();
+      if (!constantTimeTokenEqual(token, cfg.overlayToken)) {
+        return Response.json(
+          { error: 'Token OBS Browser Source tidak valid atau telah dirotasi oleh Host.' },
+          { status: 401, headers: { 'X-Robots-Tag': 'noindex, nofollow' } }
+        );
+      }
+      const binding = svc === 'room' ? env.ROOM_CONFERENCE : env.CAST_STAGE;
+      let doSnap: Record<string, unknown> = { peers: [], polls: [], qaItems: [], publicChat: [] };
+      if (binding) {
+        try {
+          const snapRes = await binding
+            .get(binding.idFromName(cfg.slug))
+            .fetch(new Request('https://do.internal/internal/obs-snapshot'));
+          if (snapRes.ok) {
+            doSnap = (await snapRes.json()) as Record<string, unknown>;
+          }
+        } catch {
+          // fallback empty snapshot
+        }
+      }
+      return Response.json(
+        {
+          service: svc,
+          slug: cfg.slug,
+          title: svc === 'cast' ? `VZ Cast Live · ${cfg.slug}` : `VZ Room · ${cfg.slug}`,
+          ...doSnap,
+          obsState: {
+            whipActive: cfg.whipActive,
+            whipSessionId: cfg.whipSessionId,
+            whipIngestLabel: cfg.whipIngestLabel,
+            whipStartedAt: cfg.whipStartedAt,
+            pinnedQaId: cfg.pinnedQaId,
+          },
+        },
+        { headers: { 'X-Robots-Tag': 'noindex, nofollow', 'Cache-Control': 'no-store' } }
+      );
     }
 
     if (url.pathname.startsWith('/api/')) {
