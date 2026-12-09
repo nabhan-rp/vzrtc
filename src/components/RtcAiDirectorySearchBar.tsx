@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
+  Layers,
   Loader2,
   Radio,
   RefreshCw,
@@ -29,10 +30,20 @@ interface DirectorySearchResult {
 
 interface RtcAiDirectorySearchBarProps {
   contextLabel?: string;
+  channels?: Array<{
+    slug: string;
+    name: string;
+    creatorAlias?: string;
+    category?: string;
+    description?: string;
+    episodeCount?: number;
+    activeLiveCount?: number;
+  }>;
   episodes?: Array<{
     slug: string;
     title: string;
     showName?: string;
+    channelSlug?: string | null;
     category?: string;
     description?: string;
     hostName?: string;
@@ -44,13 +55,14 @@ interface RtcAiDirectorySearchBarProps {
     description?: string;
     service?: string;
   }>;
+  onSelectChannel?: (slug: string) => void;
   onSelectEpisode?: (slug: string) => void;
   onSelectRoom?: (slug: string) => void;
 }
 
 const QUICK_PROMPTS = [
-  'Rekomendasi episode podcast teknologi dan komunitas',
-  'Ruang rapat publik apa yang bisa saya ikuti sekarang?',
+  'Rekomendasi channel dan episode podcast yang cocok hari ini',
+  'Channel mana yang membahas produk, privasi, atau kreator audio?',
   'Ringkas topik utama dari direktori publik VZ RTC',
 ];
 
@@ -59,8 +71,10 @@ const GEMINI_MODELS = RTC_AI_MODELS.filter((m) => m.provider === 'gemini-server'
 
 export function RtcAiDirectorySearchBar({
   contextLabel = 'Hub & Direktori Publik VZ RTC',
+  channels = [],
   episodes = [],
   rooms = [],
+  onSelectChannel,
   onSelectEpisode,
   onSelectRoom,
 }: RtcAiDirectorySearchBarProps) {
@@ -85,10 +99,20 @@ export function RtcAiDirectorySearchBar({
           prompt: trimmed,
           bypassCache,
           context: {
+            channels: channels.slice(0, 15).map((ch) => ({
+              slug: ch.slug,
+              name: ch.name,
+              creatorAlias: ch.creatorAlias || ch.name,
+              category: ch.category || 'Umum',
+              description: ch.description || '',
+              episodeCount: ch.episodeCount || 0,
+              activeLiveCount: ch.activeLiveCount || 0,
+            })),
             episodes: episodes.slice(0, 15).map((ep) => ({
               slug: ep.slug,
               title: ep.title,
               showName: ep.showName || 'VZ Cast',
+              channelSlug: ep.channelSlug || null,
               hostName: ep.hostName || 'Penyiar',
               description: ep.description || ep.category || '',
             })),
@@ -299,7 +323,9 @@ export function RtcAiDirectorySearchBar({
                     type="button"
                     data-testid={`rtc-ai-rec-${rec.kind}-${rec.slug}`}
                     onClick={() => {
-                      if (rec.kind === 'episode') {
+                      if (rec.kind === 'channel') {
+                        onSelectChannel?.(rec.slug);
+                      } else if (rec.kind === 'episode') {
                         onSelectEpisode?.(rec.slug);
                       } else {
                         onSelectRoom?.(rec.slug);
@@ -309,16 +335,24 @@ export function RtcAiDirectorySearchBar({
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
-                        {rec.kind === 'episode' ? (
+                        {rec.kind === 'channel' ? (
+                          <Layers className="w-3.5 h-3.5 shrink-0" />
+                        ) : rec.kind === 'episode' ? (
                           <Radio className="w-3.5 h-3.5 shrink-0" />
                         ) : (
                           <Video className="w-3.5 h-3.5 shrink-0" />
                         )}
-                        <span>{rec.kind === 'episode' ? 'Putar Episode' : 'Masuk Ruang'}</span>
+                        <span>
+                          {rec.kind === 'channel'
+                            ? 'Buka Channel'
+                            : rec.kind === 'episode'
+                              ? 'Putar Episode'
+                              : 'Masuk Ruang'}
+                        </span>
                       </div>
                       <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">{rec.title}</p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {rec.subtitle} · <span className="font-mono">{rec.slug}</span>
+                        {rec.subtitle} · <span className="font-mono">{rec.kind === 'channel' ? `@${rec.slug}` : rec.slug}</span>
                       </p>
                     </div>
                     <ArrowUpRight className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />

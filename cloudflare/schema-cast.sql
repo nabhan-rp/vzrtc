@@ -32,6 +32,21 @@ CREATE TABLE IF NOT EXISTS cast_links (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Channel VZ Cast (YouTube-style Multi-Channel per akun SSO; nama channel & alias penyiar terpisah dari nama akun pribadi)
+CREATE TABLE IF NOT EXISTS cast_channels (
+  channel_id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  creator_alias TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'Umum',
+  accent_color TEXT NOT NULL DEFAULT '#2563EB',
+  visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'unlisted')),
+  owner_sub TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Katalog episode podcast on-demand (objek di R2 vz-rtc-media prefix cast/episodes/*)
 CREATE TABLE IF NOT EXISTS cast_episodes (
   episode_id TEXT PRIMARY KEY,
@@ -40,6 +55,8 @@ CREATE TABLE IF NOT EXISTS cast_episodes (
   title TEXT NOT NULL,
   host_name TEXT NOT NULL,
   owner_sub TEXT NOT NULL,
+  channel_id TEXT,
+  channel_slug TEXT,
   description TEXT NOT NULL,
   category TEXT NOT NULL DEFAULT 'Produk & Desain',
   visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'unlisted', 'private')),
@@ -60,6 +77,9 @@ CREATE TABLE IF NOT EXISTS cast_live_spaces (
   topic TEXT NOT NULL,
   host_name TEXT NOT NULL,
   owner_sub TEXT NOT NULL,
+  channel_id TEXT,
+  channel_slug TEXT,
+  channel_name TEXT,
   visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'unlisted', 'private')),
   sfu_session_id TEXT,
   is_recording_r2 INTEGER NOT NULL DEFAULT 1,
@@ -70,6 +90,9 @@ CREATE TABLE IF NOT EXISTS cast_live_spaces (
 );
 
 -- Index hemat Rows Read & Rows Written (Partial Index khusus item publik & ruang live aktif)
+CREATE INDEX IF NOT EXISTS idx_cast_channels_owner ON cast_channels(owner_sub, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cast_channels_public ON cast_channels(created_at DESC)
+  WHERE visibility = 'public';
 CREATE INDEX IF NOT EXISTS idx_cast_links_owner ON cast_links(owner_sub, created_at DESC)
   WHERE is_revoked = 0;
 CREATE INDEX IF NOT EXISTS idx_cast_links_owner_revoked ON cast_links(owner_sub, revoked_at DESC)
@@ -78,6 +101,10 @@ CREATE INDEX IF NOT EXISTS idx_cast_links_public ON cast_links(created_at DESC)
   WHERE visibility = 'public' AND is_active = 1 AND is_revoked = 0;
 CREATE INDEX IF NOT EXISTS idx_cast_episodes_public ON cast_episodes(published_at DESC)
   WHERE visibility = 'public';
+CREATE INDEX IF NOT EXISTS idx_cast_episodes_channel ON cast_episodes(channel_slug, published_at DESC)
+  WHERE visibility = 'public';
 CREATE INDEX IF NOT EXISTS idx_cast_episodes_owner ON cast_episodes(owner_sub, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cast_spaces_public ON cast_live_spaces(started_at DESC)
+  WHERE visibility = 'public' AND status = 'live';
+CREATE INDEX IF NOT EXISTS idx_cast_spaces_channel ON cast_live_spaces(channel_slug, started_at DESC)
   WHERE visibility = 'public' AND status = 'live';

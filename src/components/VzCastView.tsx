@@ -13,6 +13,7 @@ import {
   Hand,
   HardDrive,
   Headphones,
+  Layers,
   Link2,
   Loader2,
   Lock,
@@ -47,7 +48,10 @@ import { EmbedCodeGeneratorPanel } from './EmbedCodeGeneratorPanel';
 import { RtcAiDirectorySearchBar } from './RtcAiDirectorySearchBar';
 import { RtcAiAssistantPanel } from './RtcAiAssistantPanel';
 import { PwaEcoTelemetryBar } from './PwaEcoTelemetryBar';
+import { CastChannelManagerModal } from './CastChannelManagerModal';
+import { CastChannelDetailView } from './CastChannelDetailView';
 import type {
+  CastChannel,
   CastEpisode,
   CastLiveSpace,
   CastRole,
@@ -69,6 +73,15 @@ import {
   isProductionVzHost,
   normalizeRoomCode,
 } from '../utils/routing';
+import {
+  buildChannelRssPath,
+  deriveCastChannelCatalog,
+  filterEpisodesByChannel,
+  filterSpacesByChannel,
+  matchesChannelEpisode,
+  resolveEpisodeChannelSlug,
+  type DerivedCastChannel,
+} from '../utils/castChannels';
 import { buildRecordingFilename, MAX_MEDIA_UPLOAD_BYTES } from '../utils/recordingAndCastPolicy';
 import {
   CAST_ROLE_META,
@@ -90,6 +103,9 @@ interface PendingCastLiveRecording {
   spaceSlug: string;
   spaceTopic: string;
   spaceVisibility: LinkVisibility;
+  channelId?: string | null;
+  channelSlug?: string | null;
+  channelName?: string | null;
   createdAt: number;
 }
 
@@ -98,6 +114,7 @@ rtcMemoryCollector.registerCache(castEpisodeLruCache);
 
 interface VzCastViewProps {
   initialSlug?: string;
+  initialChannelHandle?: string;
   onVisibilityChange?: (visibility?: LinkVisibility) => void;
   onNavigate?: (view: ServiceView, entityCode?: string) => void;
 }
@@ -128,16 +145,36 @@ function readAudioFileDuration(file: File): Promise<number> {
   });
 }
 
-export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCastViewProps) {
+export function VzCastView({
+  initialSlug,
+  initialChannelHandle,
+  onVisibilityChange,
+  onNavigate,
+}: VzCastViewProps) {
   const { user, isAuthenticated, lang, login, signup, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
-  const [activeTab, setActiveTab] = useState<'episodes' | 'live'>('episodes');
+  const [activeTab, setActiveTab] = useState<'episodes' | 'channels' | 'live'>(
+    initialChannelHandle ? 'channels' : 'episodes'
+  );
 
-  // Public Cast Directory Episodes & Live Spaces
+  // Public Cast Directory Episodes, Channels & Live Spaces
   const [episodes, setEpisodes] = useState<CastEpisode[]>([]);
+  const [explicitChannels, setExplicitChannels] = useState<CastChannel[]>([]);
+  const [myChannels, setMyChannels] = useState<CastChannel[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(true);
   const [episodeSearch, setEpisodeSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('Semua');
+  const [channelFilter, setChannelFilter] = useState('Semua');
+  const [channelSearch, setChannelSearch] = useState('');
+  const [selectedChannelSlug, setSelectedChannelSlug] = useState<string | null>(
+    initialChannelHandle || null
+  );
+
+  // Channel Manager Modal (Multi-Channel YouTube-style)
+  const [channelManagerOpen, setChannelManagerOpen] = useState(false);
+  const [channelManagerMode, setChannelManagerMode] = useState<'list' | 'form'>('list');
+  const [editingChannel, setEditingChannel] = useState<CastChannel | null>(null);
+  const [channelSelectTarget, setChannelSelectTarget] = useState<'episode' | 'space' | null>(null);
 
   // Real HTML5 Audio Player State (+ local dev fallback only for un-uploaded seed items on localhost)
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -179,8 +216,8 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
   const spaceRecorderStreamRef = useRef<MediaStream | null>(null);
   const spaceRecordingSecRef = useRef(0);
 
-  // Auth0 Required Prompt Modal (for creating episodes or starting live broadcasts)
-  const [authPromptReason, setAuthPromptReason] = useState<'episode' | 'space' | null>(null);
+  // Auth0 Required Prompt Modal (for creating episodes, starting live broadcasts, or managing channels)
+  const [authPromptReason, setAuthPromptReason] = useState<'episode' | 'space' | 'channel' | null>(null);
 
   // Share Modal
   const [shareTarget, setShareTarget] = useState<{
@@ -194,6 +231,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
 
   // Modal: Publish Episode (Real Audio Upload to R2)
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [epChannelId, setEpChannelId] = useState('');
   const [epTitle, setEpTitle] = useState('');
   const [epCustomSlug, setEpCustomSlug] = useState('');
   const [epRandomSlug, setEpRandomSlug] = useState(() => generateRandomSlug(8));
@@ -209,6 +247,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
 
   // Modal: Start Live Space
   const [newSpaceOpen, setNewSpaceOpen] = useState(false);
+  const [spaceChannelId, setSpaceChannelId] = useState('');
   const [spaceTitle, setSpaceTitle] = useState('');
   const [spaceCustomSlug, setSpaceCustomSlug] = useState('');
   const [spaceRandomSlug, setSpaceRandomSlug] = useState(() => generateRandomSlug(8));
@@ -217,8 +256,9 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
   const [spaceRecord, setSpaceRecord] = useState(false);
   const [spaceError, setSpaceError] = useState<string | null>(null);
 
-  // Modal: RSS Feed XML & OBS Studio Hub
+  // Modal: RSS Feed XML (Global or Per-Channel) & OBS Studio Hub
   const [rssOpen, setRssOpen] = useState(false);
+  const [rssChannel, setRssChannel] = useState<{ slug: string; name: string } | null>(null);
   const [rssXml, setRssXml] = useState('');
   const [copiedRss, setCopiedRss] = useState(false);
   const [obsModalOpen, setObsModalOpen] = useState(false);
@@ -232,20 +272,39 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
   const loadDirectory = useCallback(async () => {
     setLoadingEpisodes(true);
     try {
-      const [epRes, spRes] = await Promise.all([
+      const [epRes, spRes, chRes] = await Promise.all([
         fetch('/api/cast/episodes'),
         fetch('/api/cast/spaces'),
+        fetch('/api/cast/channels'),
       ]);
       const epData = epRes.ok ? ((await epRes.json()) as { episodes?: CastEpisode[] }) : { episodes: [] };
       const spData = spRes.ok ? ((await spRes.json()) as { spaces?: CastLiveSpace[] }) : { spaces: [] };
+      const chData = chRes.ok ? ((await chRes.json()) as { channels?: CastChannel[] }) : { channels: [] };
       const fetchedEpisodes = epData.episodes || [];
       fetchedEpisodes.forEach((ep) => castEpisodeLruCache.set(ep.slug, ep));
       setEpisodes(fetchedEpisodes);
       setSpaces(spData.spaces || []);
+      setExplicitChannels(chData.channels || []);
     } finally {
       setLoadingEpisodes(false);
     }
   }, []);
+
+  const loadMyChannels = useCallback(async () => {
+    if (!isAuthenticated) {
+      setMyChannels([]);
+      return;
+    }
+    try {
+      const res = await authFetch('/api/cast/channels?mine=1');
+      if (res.ok) {
+        const data = (await res.json()) as { channels?: CastChannel[] };
+        setMyChannels(data.channels || []);
+      }
+    } catch {
+      // ignore
+    }
+  }, [authFetch, isAuthenticated]);
 
   const stopSpaceRecorderTracks = useCallback(() => {
     if (spaceRecorderStreamRef.current) {
@@ -268,6 +327,17 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
       setLoadingEpisodes(false);
     }
   }, [initialSlug, loadDirectory, onVisibilityChange]);
+
+  useEffect(() => {
+    void loadMyChannels();
+  }, [loadMyChannels]);
+
+  useEffect(() => {
+    if (initialChannelHandle) {
+      setSelectedChannelSlug(initialChannelHandle);
+      setActiveTab('channels');
+    }
+  }, [initialChannelHandle]);
 
   useEffect(() => {
     return () => {
@@ -454,6 +524,31 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     }
   };
 
+  const derivedChannels = useMemo(
+    () => deriveCastChannelCatalog(explicitChannels, episodes, spaces),
+    [explicitChannels, episodes, spaces]
+  );
+
+  const activeChannelDetail = useMemo<DerivedCastChannel | null>(() => {
+    if (!selectedChannelSlug) return null;
+    const norm = selectedChannelSlug.replace(/^@+/, '').toLowerCase();
+    return derivedChannels.find((ch) => ch.slug === norm) || null;
+  }, [derivedChannels, selectedChannelSlug]);
+
+  const filteredChannels = useMemo(() => {
+    const q = channelSearch.trim().toLowerCase();
+    if (!q) return derivedChannels;
+    return derivedChannels.filter(
+      (ch) =>
+        ch.name.toLowerCase().includes(q) ||
+        ch.slug.toLowerCase().includes(q) ||
+        `@${ch.slug}`.includes(q) ||
+        ch.creatorAlias.toLowerCase().includes(q) ||
+        ch.category.toLowerCase().includes(q) ||
+        ch.description.toLowerCase().includes(q)
+    );
+  }, [derivedChannels, channelSearch]);
+
   const categories = useMemo(() => {
     const set = new Set<string>(['Semua']);
     episodes.forEach((ep) => set.add(ep.category));
@@ -462,18 +557,67 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
 
   const filteredEpisodes = useMemo(() => {
     const q = episodeSearch.trim().toLowerCase();
+    const activeFilterCh =
+      channelFilter !== 'Semua' ? derivedChannels.find((c) => c.slug === channelFilter) || null : null;
     return episodes.filter((ep) => {
       const catOk = categoryFilter === 'Semua' || ep.category === categoryFilter;
+      const chOk =
+        channelFilter === 'Semua' ||
+        (activeFilterCh
+          ? matchesChannelEpisode(activeFilterCh, ep)
+          : resolveEpisodeChannelSlug(ep) === channelFilter);
       const qOk =
         !q ||
         ep.title.toLowerCase().includes(q) ||
         ep.hostName.toLowerCase().includes(q) ||
-        ep.showName.toLowerCase().includes(q);
-      return catOk && qOk;
+        ep.showName.toLowerCase().includes(q) ||
+        (ep.channelSlug || '').toLowerCase().includes(q);
+      return catOk && chOk && qOk;
     });
-  }, [episodes, episodeSearch, categoryFilter]);
+  }, [episodes, episodeSearch, categoryFilter, channelFilter, derivedChannels]);
 
-  const requestOpenUpload = (prefillSlug = '', desc?: LinkPublicDescriptor | null) => {
+  const openChannelDetail = useCallback((slug: string) => {
+    const clean = slug.replace(/^@+/, '').toLowerCase();
+    if (!clean) return;
+    setSelectedChannelSlug(clean);
+    setActiveTab('channels');
+    const isCastSubdomain = window.location.hostname.toLowerCase().startsWith('cast.');
+    const targetPath = isCastSubdomain ? `/@${clean}` : `/cast/@${clean}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const closeChannelDetail = useCallback(() => {
+    setSelectedChannelSlug(null);
+    const isCastSubdomain = window.location.hostname.toLowerCase().startsWith('cast.');
+    const basePath = isCastSubdomain ? '/' : '/cast';
+    if (window.location.pathname !== basePath) {
+      window.history.pushState({}, '', basePath);
+    }
+  }, []);
+
+  const requestOpenChannelManager = (
+    mode: 'list' | 'form' = 'list',
+    targetChannel: CastChannel | null = null,
+    selectTarget: 'episode' | 'space' | null = null
+  ) => {
+    if (!isAuthenticated) {
+      setAuthPromptReason('channel');
+      return;
+    }
+    setChannelManagerMode(mode);
+    setEditingChannel(targetChannel);
+    setChannelSelectTarget(selectTarget);
+    setChannelManagerOpen(true);
+  };
+
+  const requestOpenUpload = (
+    prefillSlug = '',
+    desc?: LinkPublicDescriptor | null,
+    prefillChannelId = ''
+  ) => {
     if (!isAuthenticated) {
       setAuthPromptReason('episode');
       return;
@@ -481,11 +625,22 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     if (prefillSlug) setEpCustomSlug(prefillSlug);
     if (desc?.title) setEpTitle(desc.title);
     if (desc?.visibility) setEpVisibility(desc.visibility);
+    const chosenId = prefillChannelId || epChannelId || myChannels[0]?.id || '';
+    setEpChannelId(chosenId);
+    const chosenCh = myChannels.find((c) => c.id === chosenId);
+    if (chosenCh) {
+      setEpShow(chosenCh.name);
+      if (chosenCh.category) setEpCategory(chosenCh.category);
+    }
     setEpError(null);
     setUploadOpen(true);
   };
 
-  const requestOpenNewSpace = (prefillSlug = '', desc?: LinkPublicDescriptor | null) => {
+  const requestOpenNewSpace = (
+    prefillSlug = '',
+    desc?: LinkPublicDescriptor | null,
+    prefillChannelId = ''
+  ) => {
     if (!isAuthenticated) {
       setAuthPromptReason('space');
       return;
@@ -493,6 +648,8 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     if (prefillSlug) setSpaceCustomSlug(prefillSlug);
     if (desc?.title) setSpaceTitle(desc.title);
     if (desc?.visibility) setSpaceVisibility(desc.visibility);
+    const chosenId = prefillChannelId || spaceChannelId || myChannels[0]?.id || '';
+    setSpaceChannelId(chosenId);
     setSpaceError(null);
     setNewSpaceOpen(true);
   };
@@ -557,15 +714,18 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
         return;
       }
 
-      // 2. Publish episode metadata tied to the real R2 object
+      // 2. Publish episode metadata tied to the real R2 object & optional VZ Cast Channel
+      const selectedChannel = myChannels.find((c) => c.id === epChannelId) || null;
       const res = await authFetch('/api/cast/episodes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: epTitle.trim(),
           slug: finalSlug,
-          showName: epShow.trim() || user?.name || 'VZ Cast',
-          category: epCategory.trim() || 'Umum',
+          channelId: selectedChannel?.id || null,
+          channelSlug: selectedChannel?.slug || null,
+          showName: selectedChannel?.name || epShow.trim() || user?.name || 'VZ Cast',
+          category: epCategory.trim() || selectedChannel?.category || 'Umum',
           format: epFormat,
           visibility: epVisibility,
           description: epDesc.trim(),
@@ -610,12 +770,17 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     }
   };
 
-  const openRssModal = async () => {
+  const openRssModal = async (channel?: { slug: string; name: string } | null) => {
+    setRssChannel(channel || null);
+    setRssXml('');
+    setCopiedRss(false);
     setRssOpen(true);
     try {
-      const res = await fetch('/api/cast/rss.xml');
+      const res = await fetch(buildChannelRssPath(channel?.slug));
       if (res.ok) {
         setRssXml(await res.text());
+      } else {
+        setRssXml('<!-- Feed RSS untuk channel ini belum tersedia -->');
       }
     } catch {
       setRssXml('<!-- Gagal memuat XML RSS -->');
@@ -833,6 +998,9 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
           spaceSlug: endedSpace.slug,
           spaceTopic: endedSpace.topic || 'Rekaman siaran suara langsung dari VZ Cast.',
           spaceVisibility: endedSpace.visibility,
+          channelId: endedSpace.channelId || null,
+          channelSlug: endedSpace.channelSlug || null,
+          channelName: endedSpace.channelName || null,
           createdAt: Date.now(),
         });
         setSavedLiveCloudRec(null);
@@ -870,7 +1038,9 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
         body: JSON.stringify({
           title: `${pendingLiveRecording.spaceTitle} (Rekaman Live)`,
           slug: epSlug,
-          showName: user?.name || 'VZ Cast Live',
+          channelId: pendingLiveRecording.channelId || null,
+          channelSlug: pendingLiveRecording.channelSlug || null,
+          showName: pendingLiveRecording.channelName || user?.name || 'VZ Cast Live',
           category: 'Rekaman Live',
           format: pendingLiveRecording.mimeType.includes('mp4') ? 'M4A' : 'OPUS',
           visibility: pendingLiveRecording.spaceVisibility,
@@ -957,12 +1127,15 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
     setSpaceError(null);
     try {
       const finalSlug = spaceCustomSlug.trim() ? normalizeRoomCode(spaceCustomSlug) : spaceRandomSlug;
+      const selectedChannel = myChannels.find((c) => c.id === spaceChannelId) || null;
       const res = await authFetch('/api/cast/spaces', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: spaceTitle.trim(),
           slug: finalSlug,
+          channelId: selectedChannel?.id || null,
+          channelSlug: selectedChannel?.slug || null,
           topic: spaceTopic.trim() || 'Diskusi Live · VZ Cast',
           isRecording: spaceRecord,
           visibility: spaceVisibility,
@@ -1190,18 +1363,22 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               </h1>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5 max-w-full">
               <div
                 role="tablist"
                 aria-label="Mode layanan VZ Cast"
-                className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#11141B] border border-slate-200 dark:border-[#232732]"
+                className="flex flex-wrap sm:flex-nowrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#11141B] border border-slate-200 dark:border-[#232732] max-w-full"
               >
                 <button
                   type="button"
                   role="tab"
+                  data-testid="cast-tab-episodes"
                   aria-selected={activeTab === 'episodes'}
-                  onClick={() => setActiveTab('episodes')}
-                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  onClick={() => {
+                    setActiveTab('episodes');
+                    if (selectedChannelSlug) closeChannelDetail();
+                  }}
+                  className={`px-2.5 sm:px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     activeTab === 'episodes'
                       ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -1212,9 +1389,30 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                 <button
                   type="button"
                   role="tab"
+                  data-testid="cast-tab-channels"
+                  aria-selected={activeTab === 'channels'}
+                  onClick={() => {
+                    setActiveTab('channels');
+                    if (selectedChannelSlug) closeChannelDetail();
+                  }}
+                  className={`px-2.5 sm:px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    activeTab === 'channels'
+                      ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Channel ({derivedChannels.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="cast-tab-live"
                   aria-selected={activeTab === 'live'}
-                  onClick={() => setActiveTab('live')}
-                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  onClick={() => {
+                    setActiveTab('live');
+                    if (selectedChannelSlug) closeChannelDetail();
+                  }}
+                  className={`px-2.5 sm:px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     activeTab === 'live'
                       ? 'bg-white dark:bg-[#1E2330] text-slate-900 dark:text-white'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -1223,6 +1421,18 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                   Siaran Live ({spaces.length})
                 </button>
               </div>
+
+              <button
+                type="button"
+                data-testid="cast-manage-channels-btn"
+                onClick={() => requestOpenChannelManager('list', null, null)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A1E28] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <span>
+                  Kelola Channel{myChannels.length > 0 ? ` (${myChannels.length})` : ''}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -1237,13 +1447,23 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
             serviceLabel="VZ Cast"
           />
 
-          {/* AI Directory Search for Public Podcast Episodes & Live Spaces */}
+          {/* AI Directory Search for Channels, Public Podcast Episodes & Live Spaces */}
           <RtcAiDirectorySearchBar
-            contextLabel="Direktori Podcast & Siaran VZ Cast"
+            contextLabel="Direktori Channel, Podcast & Siaran VZ Cast"
+            channels={derivedChannels.map((ch) => ({
+              slug: ch.slug,
+              name: ch.name,
+              creatorAlias: ch.creatorAlias,
+              category: ch.category,
+              description: ch.description,
+              episodeCount: ch.episodeCount,
+              activeLiveCount: ch.activeLiveCount,
+            }))}
             episodes={episodes.map((ep) => ({
               slug: ep.slug,
               title: ep.title,
               showName: ep.showName,
+              channelSlug: resolveEpisodeChannelSlug(ep),
               category: ep.category,
               description: ep.description,
               hostName: ep.hostName,
@@ -1254,6 +1474,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               ownerName: sp.hostName,
               service: 'cast',
             }))}
+            onSelectChannel={(slug) => openChannelDetail(slug)}
             onSelectEpisode={(slug) => {
               const found = episodes.find((e) => e.slug === slug);
               if (found) {
@@ -1546,6 +1767,58 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                 </div>
               </div>
 
+              {/* Channel Quick-Filter Strip */}
+              {derivedChannels.length > 0 && (
+                <div
+                  data-testid="cast-channel-filter-strip"
+                  className="flex flex-wrap items-center gap-2 text-xs"
+                >
+                  <span className="text-slate-500 dark:text-slate-400 font-medium inline-flex items-center gap-1 mr-1">
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Channel:</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setChannelFilter('Semua')}
+                    className={`px-2.5 py-1 rounded-md border font-medium transition-colors cursor-pointer ${
+                      channelFilter === 'Semua'
+                        ? 'border-blue-600 bg-blue-600 text-white'
+                        : 'border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#171B24]'
+                    }`}
+                  >
+                    Semua Channel
+                  </button>
+                  {derivedChannels.slice(0, 8).map((ch) => (
+                    <button
+                      key={ch.slug}
+                      type="button"
+                      onClick={() => setChannelFilter(channelFilter === ch.slug ? 'Semua' : ch.slug)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-medium transition-colors cursor-pointer ${
+                        channelFilter === ch.slug
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#171B24]'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: channelFilter === ch.slug ? '#FFFFFF' : ch.accentColor }}
+                      />
+                      <span>{ch.name}</span>
+                      <span className="font-mono text-[10px] opacity-80">({ch.episodeCount})</span>
+                    </button>
+                  ))}
+                  {channelFilter !== 'Semua' && (
+                    <button
+                      type="button"
+                      onClick={() => openChannelDetail(channelFilter)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-blue-600 dark:text-blue-400 hover:underline font-medium cursor-pointer"
+                    >
+                      <span>Buka Halaman Channel →</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Episode List */}
               {loadingEpisodes ? (
                 <div className="space-y-4">
@@ -1569,6 +1842,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                       onClick={() => {
                         setEpisodeSearch('');
                         setCategoryFilter('Semua');
+                        setChannelFilter('Semua');
                       }}
                       className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
@@ -1580,6 +1854,7 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                 <div className="divide-y divide-slate-200 dark:divide-[#232732] rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden">
                   {filteredEpisodes.map((ep) => {
                     const isCurrent = playingEpisode?.id === ep.id;
+                    const epChSlug = resolveEpisodeChannelSlug(ep);
                     return (
                       <article
                         key={ep.id}
@@ -1598,7 +1873,14 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                             {ep.showName && (
                               <>
-                                <span className="font-medium text-blue-600 dark:text-blue-400">{ep.showName}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => openChannelDetail(epChSlug)}
+                                  className="font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                  title={`Buka Channel @${epChSlug}`}
+                                >
+                                  {ep.showName}
+                                </button>
                                 <span aria-hidden="true">·</span>
                               </>
                             )}
@@ -1684,7 +1966,198 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
             </div>
           )}
 
-          {/* TAB 2: INTERACTIVE LIVE AUDIO SPACES */}
+          {/* TAB 2: CHANNEL DIRECTORY & CHANNEL DETAIL VIEW */}
+          {activeTab === 'channels' && (
+            <div className="space-y-6" data-testid="cast-channels-tab">
+              {selectedChannelSlug ? (
+                loadingEpisodes ? (
+                  <div className="h-48 rounded-2xl border border-slate-200 dark:border-[#232732] bg-slate-100 dark:bg-[#11141B] animate-pulse" />
+                ) : activeChannelDetail ? (
+                  <CastChannelDetailView
+                    channel={activeChannelDetail}
+                    episodes={filterEpisodesByChannel(activeChannelDetail, episodes)}
+                    liveSpaces={filterSpacesByChannel(activeChannelDetail, spaces)}
+                    isOwner={
+                      !activeChannelDetail.isAutoGrouped &&
+                      Boolean(
+                        isAuthenticated &&
+                          user?.sub &&
+                          (activeChannelDetail.ownerSub === user.sub ||
+                            myChannels.some((c) => c.id === activeChannelDetail.id))
+                      )
+                    }
+                    playingEpisodeId={playingEpisode?.id || null}
+                    isPlaying={isPlaying}
+                    onBack={closeChannelDetail}
+                    onSelectEpisode={(ep) => handleSelectEpisode(ep)}
+                    onOpenEpisodePage={(slug) => onNavigate?.('cast', slug)}
+                    onShareEpisode={(ep) =>
+                      setShareTarget({
+                        title: ep.title,
+                        slug: ep.slug,
+                        visibility: ep.visibility,
+                        embedType: 'cast_episode',
+                      })
+                    }
+                    onJoinSpace={(sp) => joinLiveSpace(sp, false)}
+                    onOpenRss={(ch) => void openRssModal({ slug: ch.slug, name: ch.name })}
+                    onEditChannel={(ch) => {
+                      const owned = myChannels.find((m) => m.id === ch.id) || null;
+                      if (owned) requestOpenChannelManager('form', owned, null);
+                    }}
+                    onPublishToChannel={(ch) => requestOpenUpload('', null, ch.isAutoGrouped ? '' : ch.id)}
+                    onStartLiveInChannel={(ch) => requestOpenNewSpace('', null, ch.isAutoGrouped ? '' : ch.id)}
+                  />
+                ) : (
+                  <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-10 text-center space-y-3">
+                    <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                      Channel <span className="font-mono">@{selectedChannelSlug}</span> tidak ditemukan di direktori publik.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={closeChannelDetail}
+                      className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+                    >
+                      Lihat Semua Channel
+                    </button>
+                  </div>
+                )
+              ) : (
+                <>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#232732]">
+                    <div className="relative w-full sm:w-80">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={channelSearch}
+                        onChange={(e) => setChannelSearch(e.target.value)}
+                        placeholder="Cari nama channel, @handle, atau penyiar..."
+                        aria-label="Cari channel VZ Cast"
+                        className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => requestOpenChannelManager('form', null, null)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Buat Channel Baru</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {loadingEpisodes ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                      {[1, 2].map((n) => (
+                        <div
+                          key={n}
+                          className="h-44 rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-100 dark:bg-[#11141B] animate-pulse"
+                        />
+                      ))}
+                    </div>
+                  ) : filteredChannels.length === 0 ? (
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-10 text-center space-y-2">
+                      <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                        {derivedChannels.length === 0
+                          ? 'Belum ada Channel publik di VZ Cast.'
+                          : 'Tidak ada Channel yang cocok dengan pencarian Anda.'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Satu akun SSO vz.gay dapat membuat banyak Channel dengan @handle dan nama penyiar yang terpisah.
+                      </p>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="cast-channel-directory-grid"
+                      className="grid grid-cols-1 md:grid-cols-2 gap-5"
+                    >
+                      {filteredChannels.map((ch) => (
+                        <article
+                          key={ch.slug}
+                          data-testid={`cast-channel-card-${ch.slug}`}
+                          className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] overflow-hidden flex flex-col justify-between"
+                        >
+                          <div className="h-1.5 w-full" style={{ backgroundColor: ch.accentColor }} />
+                          <div className="p-5 space-y-3.5 flex-1">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div
+                                  className="w-11 h-11 rounded-xl text-white font-display font-bold text-base flex items-center justify-center shrink-0"
+                                  style={{ backgroundColor: ch.accentColor }}
+                                >
+                                  {ch.name.slice(0, 2).toUpperCase()}
+                                </div>
+                                <div className="min-w-0">
+                                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
+                                    <button
+                                      type="button"
+                                      onClick={() => openChannelDetail(ch.slug)}
+                                      className="text-left hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+                                    >
+                                      {ch.name}
+                                    </button>
+                                  </h2>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                    <span className="font-mono text-blue-600 dark:text-blue-400">@{ch.slug}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="truncate">{ch.creatorAlias}</span>
+                                  </div>
+                                </div>
+                              </div>
+                              {ch.activeLiveCount > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 text-[11px] font-semibold shrink-0">
+                                  <Radio className="w-3 h-3" />
+                                  <span>LIVE ({ch.activeLiveCount})</span>
+                                </span>
+                              )}
+                            </div>
+
+                            {ch.description && (
+                              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed">
+                                {ch.description}
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-medium text-slate-700 dark:text-slate-300">{ch.category}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">{ch.episodeCount} episode</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                {ch.totalPlays.toLocaleString('id-ID')} putar
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0D1017] flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void openRssModal({ slug: ch.slug, name: ch.name })}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-[#2A303E] text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#171B24] cursor-pointer"
+                            >
+                              <Rss className="w-3.5 h-3.5 text-amber-500" />
+                              <span>RSS Channel</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openChannelDetail(ch.slug)}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
+                            >
+                              <span>Buka Channel</span>
+                            </button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: INTERACTIVE LIVE AUDIO SPACES */}
           {activeTab === 'live' && (
             <div className="space-y-6">
               {!activeSpace ? (
@@ -1736,7 +2209,20 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
                             </h2>
                             <p className="text-xs text-slate-500 dark:text-slate-400">{sp.topic}</p>
 
-                            <div className="flex flex-wrap items-center gap-2 pt-2 text-xs text-slate-600 dark:text-slate-300">
+                            {(sp.channelName || sp.channelSlug) && (
+                              <div className="text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => openChannelDetail(sp.channelSlug || sp.channelName || '')}
+                                  className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                >
+                                  <Layers className="w-3 h-3" />
+                                  <span>{sp.channelName || `@${sp.channelSlug}`}</span>
+                                </button>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-600 dark:text-slate-300">
                               <span>Pembicara:</span>
                               {sp.speakers.map((s) => (
                                 <span key={s.id} className="font-medium text-slate-900 dark:text-white">
@@ -2336,12 +2822,16 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                 {authPromptReason === 'episode'
                   ? 'Masuk untuk Menerbitkan Episode Podcast'
-                  : 'Masuk untuk Memulai Siaran Live'}
+                  : authPromptReason === 'channel'
+                    ? 'Masuk untuk Membuat & Mengelola Channel VZ Cast'
+                    : 'Masuk untuk Memulai Siaran Live'}
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Siapa saja dapat menjelajahi Direktori VZ Cast Publik dan mendengarkan episode tanpa login. Namun,
-                untuk menerbitkan episode atau membuka ruang siaran podcast baru, Anda wajib masuk dengan akun{' '}
-                <strong className="text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</strong>.
+                Siapa saja dapat menjelajahi Direktori Channel &amp; Podcast VZ Cast Publik tanpa login. Namun,
+                untuk membuat Channel dengan <span className="font-mono">@handle</span> sendiri, menerbitkan episode,
+                atau membuka siaran live baru, Anda wajib masuk dengan akun{' '}
+                <strong className="text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</strong>. Satu akun SSO dapat
+                memiliki banyak Channel yang terpisah dari nama pribadi Anda.
               </p>
             </div>
 
@@ -2601,15 +3091,65 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               </p>
             </div>
 
+            {/* Channel Selector (YouTube-style Multi-Channel) */}
+            <div className="space-y-1.5 rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50/70 dark:bg-[#0D1017] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="ep-channel-select" className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Pilih Channel Siaran
+                </label>
+                <button
+                  type="button"
+                  onClick={() => requestOpenChannelManager('form', null, 'episode')}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Buat Channel Baru</span>
+                </button>
+              </div>
+              <select
+                id="ep-channel-select"
+                value={epChannelId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setEpChannelId(id);
+                  const found = myChannels.find((c) => c.id === id);
+                  if (found) {
+                    setEpShow(found.name);
+                    if (found.category) setEpCategory(found.category);
+                  }
+                }}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-900 dark:text-white"
+              >
+                <option value="">Tanpa Channel Khusus (gunakan Nama Acara manual)</option>
+                {myChannels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.name} (@{ch.slug}) — Penyiar: {ch.creatorAlias}
+                  </option>
+                ))}
+              </select>
+              {epChannelId && (() => {
+                const chosen = myChannels.find((c) => c.id === epChannelId);
+                return chosen ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Ditampilkan publik atas nama penyiar <strong className="text-slate-800 dark:text-slate-200">{chosen.creatorAlias}</strong> ·{' '}
+                    <span className="font-mono">@{chosen.slug}</span> (terpisah dari nama akun SSO).
+                  </p>
+                ) : null;
+              })()}
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">Nama Acara</label>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Nama Acara {epChannelId ? '(otomatis dari Channel)' : ''}
+                </label>
                 <input
                   type="text"
                   value={epShow}
+                  disabled={Boolean(epChannelId)}
                   onChange={(e) => setEpShow(e.target.value)}
                   placeholder="Contoh: Podcast Tim Kami"
-                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0B0D11] text-slate-900 dark:text-white disabled:opacity-60"
                 />
               </div>
               <div className="space-y-1.5">
@@ -2776,6 +3316,36 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               </p>
             </div>
 
+            {/* Channel Selector for Live Space */}
+            <div className="space-y-1.5 rounded-xl border border-slate-200 dark:border-[#262B38] bg-slate-50/70 dark:bg-[#0D1017] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="space-channel-select" className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Channel Penyelenggara
+                </label>
+                <button
+                  type="button"
+                  onClick={() => requestOpenChannelManager('form', null, 'space')}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Buat Channel Baru</span>
+                </button>
+              </div>
+              <select
+                id="space-channel-select"
+                value={spaceChannelId}
+                onChange={(e) => setSpaceChannelId(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-[#2A303E] bg-white dark:bg-[#11141B] text-slate-900 dark:text-white"
+              >
+                <option value="">Siaran Mandiri (tanpa Channel khusus)</option>
+                {myChannels.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.name} (@{ch.slug}) — Penyiar: {ch.creatorAlias}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div className="space-y-1.5">
               <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">Topik / Catatan</label>
               <input
@@ -2848,26 +3418,31 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
         </div>
       )}
 
-      {/* MODAL: RSS 2.0 Feed XML (Public Episodes Only) */}
+      {/* MODAL: RSS 2.0 Feed XML (Global or Per-Channel Public Episodes) */}
       {rssOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Feed RSS 2.0 Publik VZ Cast"
+          aria-label={rssChannel ? `Feed RSS 2.0 Channel ${rssChannel.name}` : 'Feed RSS 2.0 Publik VZ Cast'}
           onClick={() => setRssOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
+            data-testid="cast-rss-modal"
             className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                  Feed RSS 2.0 Publik (cast.vz.gay)
+                  {rssChannel
+                    ? `Feed RSS 2.0 Channel: ${rssChannel.name}`
+                    : 'Feed RSS 2.0 Publik (cast.vz.gay)'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Hanya memuat episode berstatus Publik. Episode Tidak Publik &amp; Pribadi otomatis dikecualikan.
+                  {rssChannel
+                    ? `Khusus memuat episode Publik dari Channel @${rssChannel.slug}. Cocok ditempel ke Apple Podcasts, AntennaPod, atau Pocket Casts.`
+                    : 'Hanya memuat episode berstatus Publik. Episode Tidak Publik & Pribadi otomatis dikecualikan.'}
                 </p>
               </div>
               <button
@@ -2884,13 +3459,14 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
               <input
                 type="text"
                 readOnly
-                value={`${window.location.origin}/api/cast/rss.xml`}
+                value={`${window.location.origin}${buildChannelRssPath(rssChannel?.slug)}`}
                 className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2A303E] bg-slate-50 dark:bg-[#0D1017] font-mono text-xs text-slate-900 dark:text-white"
               />
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard?.writeText(`${window.location.origin}/api/cast/rss.xml`).catch(() => {});
+                  const feedUrl = `${window.location.origin}${buildChannelRssPath(rssChannel?.slug)}`;
+                  navigator.clipboard?.writeText(feedUrl).catch(() => {});
                   setCopiedRss(true);
                   window.setTimeout(() => setCopiedRss(false), 2000);
                 }}
@@ -2907,6 +3483,60 @@ export function VzCastView({ initialSlug, onVisibilityChange, onNavigate }: VzCa
           </div>
         </div>
       )}
+
+      <CastChannelManagerModal
+        open={channelManagerOpen}
+        myChannels={myChannels}
+        editingChannel={editingChannel}
+        initialMode={channelManagerMode}
+        authFetch={authFetch}
+        onClose={() => {
+          setChannelManagerOpen(false);
+          setEditingChannel(null);
+          setChannelSelectTarget(null);
+        }}
+        onChannelSaved={(saved, isEdit) => {
+          setMyChannels((prev) =>
+            isEdit
+              ? prev.map((c) => (c.id === saved.id ? saved : c))
+              : [saved, ...prev.filter((c) => c.id !== saved.id)]
+          );
+          if (saved.visibility === 'public') {
+            setExplicitChannels((prev) =>
+              isEdit
+                ? prev.map((c) => (c.id === saved.id ? saved : c))
+                : [saved, ...prev.filter((c) => c.id !== saved.id)]
+            );
+          } else {
+            setExplicitChannels((prev) => prev.filter((c) => c.id !== saved.id));
+          }
+          if (channelSelectTarget === 'episode') {
+            setEpChannelId(saved.id);
+            setEpShow(saved.name);
+            if (saved.category) setEpCategory(saved.category);
+            setChannelManagerOpen(false);
+            setChannelSelectTarget(null);
+          } else if (channelSelectTarget === 'space') {
+            setSpaceChannelId(saved.id);
+            setChannelManagerOpen(false);
+            setChannelSelectTarget(null);
+          }
+        }}
+        onChannelDeleted={(deletedId) => {
+          setMyChannels((prev) => prev.filter((c) => c.id !== deletedId));
+          setExplicitChannels((prev) => prev.filter((c) => c.id !== deletedId));
+          if (epChannelId === deletedId) setEpChannelId('');
+          if (spaceChannelId === deletedId) setSpaceChannelId('');
+        }}
+        onOpenChannel={(slug) => {
+          setChannelManagerOpen(false);
+          openChannelDetail(slug);
+        }}
+        onOpenChannelRss={(ch) => {
+          setChannelManagerOpen(false);
+          void openRssModal({ slug: ch.slug, name: ch.name });
+        }}
+      />
 
       {activeSpace && (
         <ObsStudioHubModal

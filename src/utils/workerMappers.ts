@@ -1,5 +1,6 @@
 import type {
   AccessMode,
+  CastChannel,
   CastEpisode,
   CastLiveSpace,
   LinkAccessKey,
@@ -65,6 +66,20 @@ export interface WorkerRoomRecordingRow {
   expires_at?: string | null;
 }
 
+export interface WorkerCastChannelRow {
+  channel_id: string;
+  slug: string;
+  name: string;
+  creator_alias?: string | null;
+  description?: string | null;
+  category?: string | null;
+  accent_color?: string | null;
+  visibility?: string | null;
+  owner_sub: string;
+  created_at: string;
+  updated_at?: string | null;
+}
+
 export interface WorkerCastEpisodeRow {
   episode_id: string;
   slug: string;
@@ -72,6 +87,8 @@ export interface WorkerCastEpisodeRow {
   title: string;
   host_name: string;
   owner_sub: string;
+  channel_id?: string | null;
+  channel_slug?: string | null;
   description: string;
   category: string;
   visibility: LinkVisibility;
@@ -91,6 +108,9 @@ export interface WorkerCastSpaceRow {
   topic: string;
   host_name: string;
   owner_sub: string;
+  channel_id?: string | null;
+  channel_slug?: string | null;
+  channel_name?: string | null;
   visibility: LinkVisibility;
   is_recording_r2: number;
   status: string;
@@ -422,6 +442,8 @@ export function mapDbRowToCastEpisode(
     showName: row.show_name,
     hostName: row.host_name,
     ownerSub: row.owner_sub,
+    channelId: row.channel_id ?? null,
+    channelSlug: row.channel_slug ?? null,
     description: row.description,
     category: row.category || 'Produk & Desain',
     visibility: row.visibility,
@@ -435,6 +457,23 @@ export function mapDbRowToCastEpisode(
     hasAudioFile,
     plays: Number(row.play_count || 0),
     synthSeed: index % 4,
+  };
+}
+
+export function mapDbRowToCastChannel(row: WorkerCastChannelRow): CastChannel {
+  return {
+    id: row.channel_id,
+    slug: row.slug,
+    name: row.name,
+    creatorAlias: (row.creator_alias || '').trim() || row.name,
+    description: row.description || '',
+    category: row.category || 'Umum',
+    accentColor: row.accent_color || '#2563EB',
+    visibility: row.visibility === 'unlisted' ? 'unlisted' : 'public',
+    ownerSub: row.owner_sub,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at || row.created_at,
+    isAutoGrouped: false,
   };
 }
 
@@ -472,6 +511,9 @@ export function mapDbRowToCastLiveSpace(row: WorkerCastSpaceRow): CastLiveSpace 
     topic: row.topic,
     hostName: row.host_name,
     ownerSub: row.owner_sub,
+    channelId: row.channel_id ?? null,
+    channelSlug: row.channel_slug ?? null,
+    channelName: row.channel_name ?? null,
     visibility: row.visibility,
     accessMode: row.visibility === 'private' ? 'sso_only' : 'open',
     startedAt: row.started_at,

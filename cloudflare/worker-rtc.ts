@@ -24,6 +24,7 @@ import {
   canOwnerReclaimTombstone,
   generateCaseSensitiveWorkerSlug,
   generatePersonalAccessKeys,
+  mapDbRowToCastChannel,
   mapDbRowToCastEpisode,
   mapDbRowToCastLiveSpace,
   mapDbRowToManagedLink,
@@ -36,11 +37,20 @@ import {
   parseAllowedEmailsInput,
   parseAllowedEmailsJson,
   resolveAccessMode,
+  type WorkerCastChannelRow,
   type WorkerCastEpisodeRow,
   type WorkerCastSpaceRow,
   type WorkerLinkDbRow,
   type WorkerRoomRecordingRow,
 } from '../src/utils/workerMappers';
+import {
+  buildCastRssXml,
+  deriveCastChannelCatalog,
+  filterEpisodesByChannel,
+  sanitizeChannelAccentColor,
+  sanitizeChannelHandle,
+  validateChannelHandleInput,
+} from '../src/utils/castChannels';
 import {
   canExposeInPublicSsrMeta,
   computeRoomRecordingExpiry,
@@ -378,6 +388,40 @@ async function ensureRoomRecordingsColumns(db: D1DatabaseBinding | undefined): P
       await db.prepare(stmt).run();
     } catch {
       // Column already exists
+    }
+  }
+}
+
+async function ensureCastChannelsSchema(db: D1DatabaseBinding | undefined): Promise<void> {
+  if (!db || migratedLinkTables.has('cast_channels')) return;
+  migratedLinkTables.add('cast_channels');
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS cast_channels (
+      channel_id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      creator_alias TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Umum',
+      accent_color TEXT NOT NULL DEFAULT '#2563EB',
+      visibility TEXT NOT NULL DEFAULT 'public',
+      owner_sub TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_cast_channels_owner ON cast_channels(owner_sub, created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_cast_channels_public ON cast_channels(created_at DESC) WHERE visibility = 'public'`,
+    `ALTER TABLE cast_episodes ADD COLUMN channel_id TEXT`,
+    `ALTER TABLE cast_episodes ADD COLUMN channel_slug TEXT`,
+    `ALTER TABLE cast_live_spaces ADD COLUMN channel_id TEXT`,
+    `ALTER TABLE cast_live_spaces ADD COLUMN channel_slug TEXT`,
+    `ALTER TABLE cast_live_spaces ADD COLUMN channel_name TEXT`,
+  ];
+  for (const stmt of statements) {
+    try {
+      await db.prepare(stmt).run();
+    } catch {
+      // Table/column already exists
     }
   }
 }
@@ -2517,10 +2561,254 @@ export default {
       return new Response(r2Obj.body, { status: 200, headers });
     }
 
+    // 9b2. VZ Cast — YouTube-style Multi-Channel per SSO Account (`GET/POST /api/cast/channels`, `PATCH/DELETE /api/cast/channels/:id`)
+    if (url.pathname === '/api/cast/channels' && request.method === 'GET') {
+      if (!env.DB_CAST) return Response.json({ channels: [], myChannels: [] });
+      await ensureCastChannelsSchema(env.DB_CAST);
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const { results: pubRows } = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_channels WHERE visibility = 'public' ORDER BY updated_at DESC, created_at DESC LIMIT 100`
+      ).all<WorkerCastChannelRow>();
+      let myRows: WorkerCastChannelRow[] = [];
+      if (user) {
+        const owned = await env.DB_CAST.prepare(
+          `SELECT * FROM cast_channels WHERE owner_sub = ? ORDER BY updated_at DESC, created_at DESC LIMIT 50`
+        )
+          .bind(user.sub)
+          .all<WorkerCastChannelRow>();
+        myRows = owned.results || [];
+      }
+      return Response.json(
+        {
+          channels: (pubRows || []).map(mapDbRowToCastChannel),
+          myChannels: myRows.map(mapDbRowToCastChannel),
+        },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    if (url.pathname === '/api/cast/channels' && request.method === 'POST') {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json(
+          { error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat membuat Channel VZ Cast.' },
+          { status: 401 }
+        );
+      }
+      if (!env.DB_CAST) {
+        return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+      }
+      await ensureCastChannelsSchema(env.DB_CAST);
+      const body = (await request.json().catch(() => ({}))) as {
+        name?: string;
+        slug?: string;
+        creatorAlias?: string;
+        description?: string;
+        category?: string;
+        accentColor?: string;
+        visibility?: string;
+      };
+      const cleanName = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+      if (cleanName.length < 2) {
+        return Response.json({ error: 'Nama channel minimal 2 karakter.' }, { status: 400 });
+      }
+      const handleCheck = validateChannelHandleInput(
+        body.slug || cleanName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+      );
+      if (!handleCheck.ok) {
+        return Response.json({ error: handleCheck.message, code: handleCheck.code }, { status: 400 });
+      }
+      const existing = await env.DB_CAST.prepare(
+        `SELECT channel_id FROM cast_channels WHERE slug = ? LIMIT 1`
+      )
+        .bind(handleCheck.handle)
+        .first();
+      if (existing) {
+        return Response.json(
+          { error: `Handle @${handleCheck.handle} sudah digunakan oleh channel lain.` },
+          { status: 409 }
+        );
+      }
+      const channelId = createId('ch');
+      const creatorAlias =
+        typeof body.creatorAlias === 'string' && body.creatorAlias.trim()
+          ? body.creatorAlias.trim().slice(0, 64)
+          : cleanName;
+      const description = typeof body.description === 'string' ? body.description.trim().slice(0, 320) : '';
+      const category =
+        typeof body.category === 'string' && body.category.trim() ? body.category.trim().slice(0, 60) : 'Umum';
+      const accentColor = sanitizeChannelAccentColor(body.accentColor);
+      const visibility = body.visibility === 'unlisted' ? 'unlisted' : 'public';
+      const nowIso = new Date().toISOString();
+
+      await env.DB_CAST.prepare(
+        `INSERT INTO cast_channels
+          (channel_id, slug, name, creator_alias, description, category, accent_color, visibility, owner_sub, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          channelId,
+          handleCheck.handle,
+          cleanName,
+          creatorAlias,
+          description,
+          category,
+          accentColor,
+          visibility,
+          user.sub,
+          nowIso,
+          nowIso
+        )
+        .run();
+
+      await syncMasterUserAndAudit(env, user, 'cast', 'channel.create', channelId, {
+        slug: handleCheck.handle,
+        visibility,
+      });
+
+      const inserted = await env.DB_CAST.prepare(`SELECT * FROM cast_channels WHERE channel_id = ? LIMIT 1`)
+        .bind(channelId)
+        .first<WorkerCastChannelRow>();
+      return Response.json(
+        { channel: inserted ? mapDbRowToCastChannel(inserted) : null },
+        { status: 201 }
+      );
+    }
+
+    const castChannelMatch = url.pathname.match(/^\/api\/cast\/channels\/([^/]+)$/);
+    if (castChannelMatch && (request.method === 'PATCH' || request.method === 'DELETE')) {
+      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      if (!user) {
+        return Response.json({ error: 'Wajib login Auth0 SSO untuk mengelola Channel.' }, { status: 401 });
+      }
+      if (!env.DB_CAST) {
+        return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
+      }
+      await ensureCastChannelsSchema(env.DB_CAST);
+      const rawId = decodeURIComponent(castChannelMatch[1]);
+      const existing = await env.DB_CAST.prepare(
+        `SELECT * FROM cast_channels WHERE channel_id = ? OR slug = ? LIMIT 1`
+      )
+        .bind(rawId, sanitizeChannelHandle(rawId) || rawId)
+        .first<WorkerCastChannelRow>();
+      if (!existing) {
+        return Response.json({ error: 'Channel tidak ditemukan.' }, { status: 404 });
+      }
+      if (existing.owner_sub !== user.sub) {
+        return Response.json(
+          { error: 'Hanya pemilik Channel yang dapat mengubah atau menghapus Channel ini.' },
+          { status: 403 }
+        );
+      }
+
+      if (request.method === 'DELETE') {
+        await env.DB_CAST.prepare(`DELETE FROM cast_channels WHERE channel_id = ?`)
+          .bind(existing.channel_id)
+          .run();
+        if (env.RTC_CACHE_KV) {
+          await env.RTC_CACHE_KV.delete(`${KV_CAST_RSS_KEY}:ch:${existing.slug}`).catch(() => {});
+        }
+        return Response.json({ deleted: true, id: existing.channel_id, slug: existing.slug });
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        name?: string;
+        slug?: string;
+        creatorAlias?: string;
+        description?: string;
+        category?: string;
+        accentColor?: string;
+        visibility?: string;
+      };
+      const nextName =
+        typeof body.name === 'string' && body.name.trim().length >= 2
+          ? body.name.trim().slice(0, 80)
+          : existing.name;
+      let nextSlug = existing.slug;
+      if (body.slug !== undefined) {
+        const handleCheck = validateChannelHandleInput(body.slug);
+        if (!handleCheck.ok) {
+          return Response.json({ error: handleCheck.message, code: handleCheck.code }, { status: 400 });
+        }
+        if (handleCheck.handle !== existing.slug) {
+          const conflict = await env.DB_CAST.prepare(
+            `SELECT channel_id FROM cast_channels WHERE slug = ? AND channel_id != ? LIMIT 1`
+          )
+            .bind(handleCheck.handle, existing.channel_id)
+            .first();
+          if (conflict) {
+            return Response.json(
+              { error: `Handle @${handleCheck.handle} sudah digunakan.` },
+              { status: 409 }
+            );
+          }
+          nextSlug = handleCheck.handle;
+        }
+      }
+      const nextAlias =
+        typeof body.creatorAlias === 'string'
+          ? body.creatorAlias.trim().slice(0, 64) || nextName
+          : existing.creator_alias || nextName;
+      const nextDesc =
+        typeof body.description === 'string'
+          ? body.description.trim().slice(0, 320)
+          : existing.description || '';
+      const nextCategory =
+        typeof body.category === 'string' && body.category.trim()
+          ? body.category.trim().slice(0, 60)
+          : existing.category || 'Umum';
+      const nextAccent =
+        body.accentColor !== undefined
+          ? sanitizeChannelAccentColor(body.accentColor)
+          : existing.accent_color || '#2563EB';
+      const nextVisibility =
+        body.visibility === 'unlisted' || body.visibility === 'public'
+          ? body.visibility
+          : existing.visibility || 'public';
+      const nowIso = new Date().toISOString();
+
+      await env.DB_CAST.prepare(
+        `UPDATE cast_channels
+         SET slug = ?, name = ?, creator_alias = ?, description = ?, category = ?, accent_color = ?, visibility = ?, updated_at = ?
+         WHERE channel_id = ?`
+      )
+        .bind(nextSlug, nextName, nextAlias, nextDesc, nextCategory, nextAccent, nextVisibility, nowIso, existing.channel_id)
+        .run();
+
+      await env.DB_CAST.prepare(
+        `UPDATE cast_episodes SET channel_slug = ?, show_name = ? WHERE channel_id = ? OR channel_slug = ?`
+      )
+        .bind(nextSlug, nextName, existing.channel_id, existing.slug)
+        .run()
+        .catch(() => {});
+      await env.DB_CAST.prepare(
+        `UPDATE cast_live_spaces SET channel_slug = ?, channel_name = ? WHERE channel_id = ? OR channel_slug = ?`
+      )
+        .bind(nextSlug, nextName, existing.channel_id, existing.slug)
+        .run()
+        .catch(() => {});
+
+      if (env.RTC_CACHE_KV) {
+        await Promise.all([
+          env.RTC_CACHE_KV.delete(`${KV_CAST_RSS_KEY}:ch:${existing.slug}`).catch(() => {}),
+          env.RTC_CACHE_KV.delete(`${KV_CAST_RSS_KEY}:ch:${nextSlug}`).catch(() => {}),
+          purgeCastRssCache(env),
+        ]);
+      }
+
+      const updated = await env.DB_CAST.prepare(`SELECT * FROM cast_channels WHERE channel_id = ? LIMIT 1`)
+        .bind(existing.channel_id)
+        .first<WorkerCastChannelRow>();
+      return Response.json({ channel: updated ? mapDbRowToCastChannel(updated) : null });
+    }
+
     // 9c. VZ Cast — Public Episodes Directory (Synchronized with cast_links!) & Authenticated Episode Publishing (DB_CAST)
     if (url.pathname === '/api/cast/episodes' && request.method === 'GET') {
       if (!env.DB_CAST) return Response.json({ episodes: [] });
-      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+      await Promise.all([
+        ensureLinkTableColumns(env.DB_CAST, 'cast_links'),
+        ensureCastChannelsSchema(env.DB_CAST),
+      ]);
       const r2Base = resolveR2BaseUrl(env);
       const { results } = await env.DB_CAST.prepare(
         `SELECT e.*
@@ -2548,12 +2836,18 @@ export default {
       if (!env.DB_CAST) {
         return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
       }
-      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+      await Promise.all([
+        ensureLinkTableColumns(env.DB_CAST, 'cast_links'),
+        ensureCastChannelsSchema(env.DB_CAST),
+      ]);
 
       const body = (await request.json().catch(() => ({}))) as {
         title?: string;
         slug?: string;
         showName?: string;
+        hostName?: string;
+        channelId?: string;
+        channelSlug?: string;
         description?: string;
         category?: string;
         durationSec?: number;
@@ -2567,6 +2861,24 @@ export default {
       const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
       if (title.length < 3) {
         return Response.json({ error: 'Judul episode minimal 3 karakter.' }, { status: 400 });
+      }
+
+      let ownedChannel: WorkerCastChannelRow | null = null;
+      if (typeof body.channelId === 'string' && body.channelId.trim()) {
+        ownedChannel = await env.DB_CAST.prepare(
+          `SELECT * FROM cast_channels WHERE channel_id = ? AND owner_sub = ? LIMIT 1`
+        )
+          .bind(body.channelId.trim(), user.sub)
+          .first<WorkerCastChannelRow>();
+      } else if (typeof body.channelSlug === 'string' && body.channelSlug.trim()) {
+        const cleanChSlug = sanitizeChannelHandle(body.channelSlug);
+        if (cleanChSlug) {
+          ownedChannel = await env.DB_CAST.prepare(
+            `SELECT * FROM cast_channels WHERE slug = ? AND owner_sub = ? LIMIT 1`
+          )
+            .bind(cleanChSlug, user.sub)
+            .first<WorkerCastChannelRow>();
+        }
       }
 
       const customSlug = typeof body.slug === 'string' ? body.slug.trim() : '';
@@ -2605,9 +2917,15 @@ export default {
           ? body.visibility
           : 'public';
 
-      const showName =
-        typeof body.showName === 'string' && body.showName.trim()
+      const showName = ownedChannel
+        ? ownedChannel.name
+        : typeof body.showName === 'string' && body.showName.trim()
           ? body.showName.trim().slice(0, 100)
+          : user.name;
+      const effectiveHostName = ownedChannel
+        ? (ownedChannel.creator_alias || '').trim() || ownedChannel.name
+        : typeof body.hostName === 'string' && body.hostName.trim()
+          ? body.hostName.trim().slice(0, 64)
           : user.name;
       const description =
         typeof body.description === 'string' && body.description.trim()
@@ -2616,7 +2934,7 @@ export default {
       const category =
         typeof body.category === 'string' && body.category.trim()
           ? body.category.trim().slice(0, 60)
-          : 'Umum';
+          : ownedChannel?.category || 'Umum';
       const durationSec = Number.isFinite(Number(body.durationSec))
         ? Math.max(1, Math.round(Number(body.durationSec)))
         : 0;
@@ -2644,18 +2962,20 @@ export default {
 
       await env.DB_CAST.prepare(
         `INSERT INTO cast_episodes
-          (episode_id, slug, show_name, title, host_name, owner_sub, description, category,
+          (episode_id, slug, show_name, title, host_name, owner_sub, channel_id, channel_slug, description, category,
            visibility, r2_object_key, cover_object_key, audio_format, file_size_bytes,
            duration_sec, play_count, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)`
       )
         .bind(
           episodeId,
           slug,
           showName,
           title,
-          user.name,
+          effectiveHostName,
           user.sub,
+          ownedChannel?.channel_id ?? null,
+          ownedChannel?.slug ?? null,
           description,
           category,
           visibility,
@@ -2666,6 +2986,10 @@ export default {
           publishedAt
         )
         .run();
+
+      if (ownedChannel && env.RTC_CACHE_KV) {
+        await env.RTC_CACHE_KV.delete(`${KV_CAST_RSS_KEY}:ch:${ownedChannel.slug}`).catch(() => {});
+      }
 
       // Upsert companion entry in cast_links so owner can manage visibility/access/keys from Dashboard
       const existingOwnedLink = await env.DB_CAST.prepare(
@@ -2958,7 +3282,10 @@ export default {
       if (!env.DB_CAST) {
         return Response.json({ error: 'Database VZ Cast belum terhubung.' }, { status: 503 });
       }
-      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
+      await Promise.all([
+        ensureLinkTableColumns(env.DB_CAST, 'cast_links'),
+        ensureCastChannelsSchema(env.DB_CAST),
+      ]);
 
       const body = (await request.json().catch(() => ({}))) as {
         title?: string;
@@ -2966,11 +3293,31 @@ export default {
         topic?: string;
         isRecording?: boolean;
         visibility?: LinkVisibility;
+        channelId?: string;
+        channelSlug?: string;
       };
 
       const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
       if (title.length < 3) {
         return Response.json({ error: 'Judul ruang siaran minimal 3 karakter.' }, { status: 400 });
+      }
+
+      let ownedChannel: WorkerCastChannelRow | null = null;
+      if (typeof body.channelId === 'string' && body.channelId.trim()) {
+        ownedChannel = await env.DB_CAST.prepare(
+          `SELECT * FROM cast_channels WHERE channel_id = ? AND owner_sub = ? LIMIT 1`
+        )
+          .bind(body.channelId.trim(), user.sub)
+          .first<WorkerCastChannelRow>();
+      } else if (typeof body.channelSlug === 'string' && body.channelSlug.trim()) {
+        const cleanChSlug = sanitizeChannelHandle(body.channelSlug);
+        if (cleanChSlug) {
+          ownedChannel = await env.DB_CAST.prepare(
+            `SELECT * FROM cast_channels WHERE slug = ? AND owner_sub = ? LIMIT 1`
+          )
+            .bind(cleanChSlug, user.sub)
+            .first<WorkerCastChannelRow>();
+        }
       }
 
       const visibility: LinkVisibility =
@@ -3001,20 +3348,26 @@ export default {
       const spaceId = createId('space');
       const startedAt = new Date().toISOString();
       const isRecording = Boolean(body.isRecording);
+      const effectiveHostName = ownedChannel
+        ? (ownedChannel.creator_alias || '').trim() || ownedChannel.name
+        : user.name;
 
       await env.DB_CAST.prepare(
         `INSERT INTO cast_live_spaces
-          (space_id, slug, title, topic, host_name, owner_sub, visibility,
+          (space_id, slug, title, topic, host_name, owner_sub, channel_id, channel_slug, channel_name, visibility,
            is_recording_r2, status, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)`
       )
         .bind(
           spaceId,
           slug,
           title,
           topic,
-          user.name,
+          effectiveHostName,
           user.sub,
+          ownedChannel?.channel_id ?? null,
+          ownedChannel?.slug ?? null,
+          ownedChannel?.name ?? null,
           visibility,
           isRecording ? 1 : 0,
           startedAt
@@ -3580,11 +3933,15 @@ export default {
       return Response.json({ deleted: true, id: recId });
     }
 
-    // 13. VZ Cast Public RSS 2.0 Feed (RTC_CACHE_KV Edge Cache -> DB_CAST JOIN cast_links -> R2 Custom Domain CDN)
+    // 13. VZ Cast Public RSS 2.0 Feed (Global or Per-Channel `?channel=<slug>` with RTC_CACHE_KV Edge Cache)
     if (url.pathname === '/api/cast/rss.xml' && request.method === 'GET' && env.DB_CAST) {
+      const rawChannelParam = (url.searchParams.get('channel') || '').trim();
+      const requestedHandle = rawChannelParam ? sanitizeChannelHandle(rawChannelParam) : null;
+      const rssCacheKey = requestedHandle ? `${KV_CAST_RSS_KEY}:ch:${requestedHandle}` : KV_CAST_RSS_KEY;
+
       if (env.RTC_CACHE_KV) {
         try {
-          const cachedXml = (await env.RTC_CACHE_KV.get(KV_CAST_RSS_KEY, 'text')) as string | null;
+          const cachedXml = (await env.RTC_CACHE_KV.get(rssCacheKey, 'text')) as string | null;
           if (cachedXml) {
             return new Response(cachedXml, {
               headers: {
@@ -3599,65 +3956,77 @@ export default {
         }
       }
 
-      await ensureLinkTableColumns(env.DB_CAST, 'cast_links');
-      const { results } = await env.DB_CAST.prepare(
-        `SELECT e.episode_id, e.slug, e.title, e.description, e.host_name, e.duration_sec,
-                e.file_size_bytes, e.audio_format, e.r2_object_key, e.published_at
+      await Promise.all([
+        ensureLinkTableColumns(env.DB_CAST, 'cast_links'),
+        ensureCastChannelsSchema(env.DB_CAST),
+      ]);
+      const r2Base = resolveR2BaseUrl(env);
+      const { results: epRows } = await env.DB_CAST.prepare(
+        `SELECT e.*
          FROM cast_episodes e
          LEFT JOIN cast_links l ON l.slug = e.slug
          WHERE e.visibility = 'public'
            AND (l.id IS NULL OR (l.visibility = 'public' AND l.is_active = 1 AND l.is_revoked = 0))
          ORDER BY e.published_at DESC
          LIMIT 100`
-      ).all<{
-        episode_id: string;
-        slug: string;
-        title: string;
-        description: string;
-        host_name: string;
-        duration_sec: number;
-        file_size_bytes: number;
-        audio_format: string;
-        r2_object_key: string;
-        published_at: string;
-      }>();
+      ).all<WorkerCastEpisodeRow>();
 
-      const itemsXml = results
-        .map((ep) => {
-          const mime =
-            ep.audio_format === 'OPUS'
-              ? 'audio/ogg'
-              : ep.audio_format === 'M4A'
-                ? 'audio/mp4'
-                : 'audio/mpeg';
-          return `    <item>
-      <title>${escapeXml(ep.title)}</title>
-      <link>https://cast.vz.gay/e/${escapeXml(ep.slug)}</link>
-      <guid isPermaLink="false">${escapeXml(ep.episode_id)}</guid>
-      <pubDate>${new Date(ep.published_at).toUTCString()}</pubDate>
-      <description>${escapeXml(ep.description)}</description>
-      <itunes:author>${escapeXml(ep.host_name)}</itunes:author>
-      <itunes:duration>${ep.duration_sec}</itunes:duration>
-      <enclosure url="${escapeXml(`https://cast.vz.gay/api/cast/media/${encodeURIComponent(ep.slug)}`)}" length="${ep.file_size_bytes}" type="${mime}" />
-    </item>`;
-        })
-        .join('\n');
+      const mappedEpisodes = (epRows || []).map((row, idx) => mapDbRowToCastEpisode(row, r2Base, idx));
+      let selectedChannel:
+        | { slug: string; name: string; creatorAlias?: string; description?: string; category?: string }
+        | null = null;
+      let scopedEpisodes = mappedEpisodes;
 
-      const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
-  <channel>
-    <title>VZ Cast — Direktori Podcast Ekosistem vz.gay</title>
-    <link>https://cast.vz.gay</link>
-    <language>id-ID</language>
-    <description>Katalog publik episode audio dan arsip siaran interaktif dari cast.vz.gay.</description>
-    <itunes:author>PT Galeri Langkah Bahagia Yuwana (galbay)</itunes:author>
-${itemsXml}
-  </channel>
-</rss>`;
+      if (requestedHandle) {
+        const { results: chRows } = await env.DB_CAST.prepare(
+          `SELECT * FROM cast_channels WHERE visibility = 'public' OR slug = ? LIMIT 100`
+        )
+          .bind(requestedHandle)
+          .all<WorkerCastChannelRow>();
+        const catalog = deriveCastChannelCatalog(
+          (chRows || []).map(mapDbRowToCastChannel),
+          mappedEpisodes,
+          []
+        );
+        const found = catalog.find((c) => c.slug === requestedHandle || c.id === rawChannelParam);
+        if (found) {
+          selectedChannel = {
+            slug: found.slug,
+            name: found.name,
+            creatorAlias: found.creatorAlias,
+            description: found.description,
+            category: found.category,
+          };
+          scopedEpisodes = filterEpisodesByChannel(found, mappedEpisodes);
+        } else {
+          selectedChannel = {
+            slug: requestedHandle,
+            name: `@${requestedHandle}`,
+            creatorAlias: `@${requestedHandle}`,
+            description: `Umpan RSS channel @${requestedHandle} di cast.vz.gay.`,
+          };
+          scopedEpisodes = [];
+        }
+      }
+
+      const xml = buildCastRssXml({
+        channel: selectedChannel,
+        episodes: scopedEpisodes.map((ep) => ({
+          id: ep.id,
+          slug: ep.slug,
+          title: ep.title,
+          description: ep.description,
+          hostName: ep.hostName,
+          publishedAt: ep.publishedAt,
+          durationSec: ep.durationSec,
+          fileSizeBytes: Math.round((ep.fileSizeMb || 0) * 1024 * 1024),
+          format: ep.format,
+        })),
+      });
 
       if (env.RTC_CACHE_KV) {
         try {
-          await env.RTC_CACHE_KV.put(KV_CAST_RSS_KEY, xml, {
+          await env.RTC_CACHE_KV.put(rssCacheKey, xml, {
             expirationTtl: KV_RSS_TTL_SEC,
           });
         } catch {
@@ -5111,19 +5480,38 @@ ${itemsXml}
       const requestedModel = resolveAllowedRtcAiModel(body.model);
 
       // Enrich directory_search from D1 when client didn't provide preloaded lists
+      let dirChannels = body.context?.channels || [];
       let dirEpisodes = body.context?.episodes || [];
       let dirRooms = body.context?.publicRooms || [];
       if (body.task === 'directory_search') {
+        if (dirChannels.length === 0 && env.DB_CAST) {
+          try {
+            await ensureCastChannelsSchema(env.DB_CAST);
+            const chRows = await env.DB_CAST.prepare(
+              `SELECT slug, name, creator_alias, category, description FROM cast_channels WHERE visibility = 'public' ORDER BY updated_at DESC LIMIT 12`
+            ).all<Record<string, unknown>>();
+            dirChannels = (chRows.results || []).map((r) => ({
+              slug: String(r.slug || ''),
+              name: String(r.name || ''),
+              creatorAlias: String(r.creator_alias || r.name || ''),
+              category: String(r.category || 'Umum'),
+              description: String(r.description || ''),
+            }));
+          } catch {
+            // non-fatal
+          }
+        }
         if (dirEpisodes.length === 0 && env.DB_CAST) {
           try {
             const epRows = await env.DB_CAST.prepare(
-              `SELECT episode_id, slug, title, show_name, host_name, description, duration_sec FROM cast_episodes WHERE visibility = 'public' AND is_active = 1 ORDER BY published_at DESC LIMIT 12`
+              `SELECT episode_id, slug, title, show_name, channel_slug, host_name, description, duration_sec FROM cast_episodes WHERE visibility = 'public' ORDER BY published_at DESC LIMIT 12`
             ).all<Record<string, unknown>>();
             dirEpisodes = (epRows.results || []).map((r) => ({
               id: String(r.episode_id || ''),
               slug: String(r.slug || ''),
               title: String(r.title || ''),
               showName: String(r.show_name || 'VZ Cast'),
+              channelSlug: r.channel_slug ? String(r.channel_slug) : null,
               hostName: String(r.host_name || 'Host'),
               description: String(r.description || ''),
               durationSec: Number(r.duration_sec || 0),
@@ -5152,6 +5540,7 @@ ${itemsXml}
         ...body,
         context: {
           ...(body.context || {}),
+          channels: dirChannels,
           episodes: dirEpisodes,
           publicRooms: dirRooms,
         },
@@ -5300,7 +5689,7 @@ ${itemsXml}
           : undefined;
       const recommendations =
         enrichedPayload.task === 'directory_search'
-          ? matchDirectoryRecommendations(enrichedPayload.prompt || '', dirEpisodes, dirRooms)
+          ? matchDirectoryRecommendations(enrichedPayload.prompt || '', dirEpisodes, dirRooms, dirChannels)
           : undefined;
 
       const resultPayload: Record<string, unknown> = {

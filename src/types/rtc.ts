@@ -301,6 +301,24 @@ export interface CastSpeaker {
   isLocal?: boolean;
 }
 
+export interface CastChannel {
+  id: string;
+  slug: string;
+  name: string;
+  creatorAlias: string;
+  description: string;
+  category: string;
+  accentColor: string;
+  visibility: 'public' | 'unlisted';
+  ownerSub: string;
+  createdAt: string;
+  updatedAt?: string;
+  isAutoGrouped?: boolean;
+  episodeCount?: number;
+  activeLiveCount?: number;
+  totalPlays?: number;
+}
+
 export interface CastLiveSpace {
   id: string;
   slug: string;
@@ -308,6 +326,9 @@ export interface CastLiveSpace {
   topic: string;
   hostName: string;
   ownerSub: string;
+  channelId?: string | null;
+  channelSlug?: string | null;
+  channelName?: string | null;
   visibility: LinkVisibility;
   accessMode: AccessMode;
   hasPin?: boolean;
@@ -324,6 +345,8 @@ export interface CastEpisode {
   showName: string;
   hostName: string;
   ownerSub: string;
+  channelId?: string | null;
+  channelSlug?: string | null;
   description: string;
   category: string;
   visibility: LinkVisibility;

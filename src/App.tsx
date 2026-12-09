@@ -211,6 +211,7 @@ function AppShell() {
         {route.view === 'cast' && (
           <VzCastView
             initialSlug={route.entityCode}
+            initialChannelHandle={route.channelHandle}
             onVisibilityChange={(vis) => setActiveVisibility(vis)}
             onNavigate={navigate}
           />

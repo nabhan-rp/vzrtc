@@ -160,3 +160,33 @@ test('buildRtcAiMessages produces clean prompts for all 5 tasks without private 
   assert.ok(msg.userPrompt.includes('Sepakat lanjut ke tahap uji'));
   assert.equal(msg.userPrompt.includes('RAHASIA_MOD'), false);
 });
+
+test('matchDirectoryRecommendations surfaces matching VZ Cast Channels alongside episodes', () => {
+  const recs = matchDirectoryRecommendations(
+    'channel @kode.malam teknologi',
+    [],
+    [],
+    [
+      {
+        slug: 'kode.malam',
+        name: 'Kode Malam Studio',
+        creatorAlias: 'Tim Kode Malam',
+        category: 'Teknologi & Web',
+        description: 'Bincang arsitektur edge',
+        episodeCount: 5,
+        activeLiveCount: 1,
+      },
+      {
+        slug: 'cerita-senja',
+        name: 'Cerita Senja',
+        category: 'Budaya & Cerita',
+        episodeCount: 2,
+      },
+    ]
+  );
+  assert.ok(recs.length >= 1);
+  assert.equal(recs[0].kind, 'channel');
+  assert.equal(recs[0].slug, 'kode.malam');
+  assert.ok(recs[0].subtitle.includes('@kode.malam'));
+});
+

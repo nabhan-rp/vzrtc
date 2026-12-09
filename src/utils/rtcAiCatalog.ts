@@ -138,12 +138,23 @@ export interface RtcAiPollInput {
   options: Array<{ text: string; votes: number }>;
 }
 
+export interface RtcAiDirectoryChannelRef {
+  slug: string;
+  name: string;
+  creatorAlias?: string;
+  category?: string;
+  description?: string;
+  episodeCount?: number;
+  activeLiveCount?: number;
+}
+
 export interface RtcAiDirectoryEpisodeRef {
   id: string;
   slug: string;
   title: string;
   showName: string;
   hostName: string;
+  channelSlug?: string | null;
   description: string;
   durationSec?: number;
 }
@@ -182,6 +193,7 @@ export interface RtcAiRequestPayload {
     recordingOwner?: string;
     recordingDurationSec?: number;
     episodes?: RtcAiDirectoryEpisodeRef[];
+    channels?: RtcAiDirectoryChannelRef[];
     publicRooms?: RtcAiDirectoryRoomRef[];
   };
 }
@@ -201,7 +213,7 @@ export interface ParsedCastShowNotes {
 }
 
 export interface DirectoryRecommendationItem {
-  kind: 'episode' | 'room';
+  kind: 'channel' | 'episode' | 'room';
   slug: string;
   title: string;
   subtitle: string;
@@ -270,6 +282,7 @@ export function buildRtcAiCacheKey(payload: RtcAiRequestPayload, resolvedModelId
     showName: payload.context?.showName || '',
     topicNotes: (payload.context?.topicNotes || '').slice(0, 400),
     recordingTitle: payload.context?.recordingTitle || '',
+    channelCount: payload.context?.channels?.length || 0,
     epCount: payload.context?.episodes?.length || 0,
     roomCount: payload.context?.publicRooms?.length || 0,
   });
@@ -385,9 +398,19 @@ Catatan/Permintaan: ${(payload.prompt || 'Ringkas sorotan utama & poin diskusi d
   }
 
   // directory_search
+  const channelsText = (ctx.channels || [])
+    .slice(0, 12)
+    .map(
+      (c) =>
+        `- [CHANNEL @${c.slug}] "${c.name}" (Kreator: ${c.creatorAlias || c.name}, Kategori: ${c.category || 'Umum'}, ${c.episodeCount || 0} episode${c.activeLiveCount ? `, ${c.activeLiveCount} LIVE` : ''}): ${(c.description || '').slice(0, 140)}`
+    )
+    .join('\n');
   const epsText = (ctx.episodes || [])
     .slice(0, 12)
-    .map((e) => `- [EPISODE slug:${e.slug}] "${e.title}" (${e.showName}, Host: ${e.hostName}): ${e.description.slice(0, 160)}`)
+    .map(
+      (e) =>
+        `- [EPISODE slug:${e.slug}] "${e.title}" (Channel: ${e.showName}${e.channelSlug ? ` @${e.channelSlug}` : ''}, Penyiar: ${e.hostName}): ${e.description.slice(0, 160)}`
+    )
     .join('\n');
   const roomsText = (ctx.publicRooms || [])
     .slice(0, 8)
@@ -396,8 +419,11 @@ Catatan/Permintaan: ${(payload.prompt || 'Ringkas sorotan utama & poin diskusi d
 
   return {
     systemInstruction:
-      'Anda adalah Asisten Penelusuran Direktori VZ RTC (cast.vz.gay & room.vz.gay). Jawab pertanyaan pengguna secara ringkas, ramah, dan faktual dalam bahasa Indonesia berdasarkan daftar Episode VZ Cast dan Ruang Publik VZ Room yang tersedia. Rekomendasikan episode/ruang yang paling cocok dengan menyebut judulnya secara persis.',
-    userPrompt: `Pertanyaan Pengguna: ${(payload.prompt || 'Rekomendasikan episode atau ruang diskusi menarik hari ini').slice(0, 450)}
+      'Anda adalah Asisten Penelusuran Direktori VZ RTC (cast.vz.gay & room.vz.gay). Jawab pertanyaan pengguna secara ringkas, ramah, dan faktual dalam bahasa Indonesia berdasarkan daftar Channel VZ Cast, Episode VZ Cast, dan Ruang Publik VZ Room yang tersedia. Rekomendasikan channel/episode/ruang yang paling cocok dengan menyebut nama atau handle @channel secara persis.',
+    userPrompt: `Pertanyaan Pengguna: ${(payload.prompt || 'Rekomendasikan channel, episode, atau ruang diskusi menarik hari ini').slice(0, 450)}
+
+Channel VZ Cast:
+${channelsText || '(Belum ada channel khusus)'}
 
 Episode Publik VZ Cast:
 ${epsText || '(Tidak ada episode publik)'}
@@ -534,13 +560,15 @@ export function parseCastShowNotesFromAi(
 export function matchDirectoryRecommendations(
   query: string,
   episodes: RtcAiDirectoryEpisodeRef[] = [],
-  publicRooms: RtcAiDirectoryRoomRef[] = []
+  publicRooms: RtcAiDirectoryRoomRef[] = [],
+  channels: RtcAiDirectoryChannelRef[] = []
 ): DirectoryRecommendationItem[] {
   const tokens = (query || '')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^a-z0-9._-\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3);
+    .map((w) => w.replace(/^@+/, ''))
+    .filter((w) => w.length >= 2);
 
   const scoreText = (haystack: string): number => {
     if (tokens.length === 0) return 1;
@@ -552,6 +580,21 @@ export function matchDirectoryRecommendations(
     return score;
   };
 
+  const chRanked = channels
+    .map((c) => ({
+      item: {
+        kind: 'channel' as const,
+        slug: c.slug,
+        title: c.name,
+        subtitle: `@${c.slug} · ${c.episodeCount || 0} episode${c.activeLiveCount ? ` · ${c.activeLiveCount} LIVE` : ''}`,
+        reason: (c.description || c.category || 'Channel VZ Cast').slice(0, 110),
+      },
+      score:
+        scoreText(`${c.name} ${c.slug} ${c.creatorAlias || ''} ${c.category || ''} ${c.description || ''}`) +
+        (/\b(channel|kanal|acara|acara|rss)\b/i.test(query) ? 1 : 0),
+    }))
+    .sort((a, b) => b.score - a.score);
+
   const epRanked = episodes
     .map((e) => ({
       item: {
@@ -561,7 +604,7 @@ export function matchDirectoryRecommendations(
         subtitle: `${e.showName} · ${e.hostName}`,
         reason: e.description.slice(0, 110),
       },
-      score: scoreText(`${e.title} ${e.showName} ${e.hostName} ${e.description}`),
+      score: scoreText(`${e.title} ${e.showName} ${e.channelSlug || ''} ${e.hostName} ${e.description}`),
     }))
     .sort((a, b) => b.score - a.score);
 
@@ -578,14 +621,16 @@ export function matchDirectoryRecommendations(
     }))
     .sort((a, b) => b.score - a.score);
 
+  const matchedChannels = chRanked.filter((x) => x.score > 0).slice(0, 2).map((x) => x.item);
   const matchedEps = epRanked.filter((x) => x.score > 0).slice(0, 3).map((x) => x.item);
   const matchedRooms = roomRanked.filter((x) => x.score > 0).slice(0, 2).map((x) => x.item);
 
-  if (matchedEps.length === 0 && matchedRooms.length === 0) {
+  if (matchedChannels.length === 0 && matchedEps.length === 0 && matchedRooms.length === 0) {
     return [
+      ...chRanked.slice(0, 2).map((x) => x.item),
       ...epRanked.slice(0, 2).map((x) => x.item),
       ...roomRanked.slice(0, 1).map((x) => x.item),
     ];
   }
-  return [...matchedEps, ...matchedRooms];
+  return [...matchedChannels, ...matchedEps, ...matchedRooms];
 }

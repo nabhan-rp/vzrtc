@@ -3,6 +3,7 @@ import type { LinkVisibility, ServiceType, ServiceView } from '../types/rtc';
 export interface ParsedAppRoute {
   view: ServiceView;
   entityCode?: string;
+  channelHandle?: string;
   recordingId?: string;
   subdomainMode: 'hub' | ServiceType;
 }
@@ -140,10 +141,13 @@ export function resolveCrossSubdomainRedirect(hostname: string, pathname: string
     return second ? `https://room.vz.gay/r/${second}` : 'https://room.vz.gay/';
   }
   if (first === 'cast') {
+    if (segments[1]?.startsWith('@')) {
+      return `https://cast.vz.gay/@${segments[1].slice(1).toLowerCase()}`;
+    }
     return second ? `https://cast.vz.gay/e/${second}` : 'https://cast.vz.gay/';
   }
 
-  // 2. Short invite prefixes (/c/, /r/, /rec/, /e/, /live/) opened on the wrong dedicated subdomain
+  // 2. Short invite prefixes (/c/, /r/, /rec/, /e/, /live/, /@handle) opened on the wrong dedicated subdomain
   if (first === 'c' && second && subdomainMode !== 'talk') {
     return `https://talk.vz.gay/c/${second}`;
   }
@@ -155,6 +159,9 @@ export function resolveCrossSubdomainRedirect(hostname: string, pathname: string
   }
   if ((first === 'e' || first === 'live') && second && subdomainMode !== 'cast') {
     return `https://cast.vz.gay/${first}/${second}`;
+  }
+  if (first.startsWith('@') && first.length > 2 && subdomainMode !== 'cast') {
+    return `https://cast.vz.gay/${first}`;
   }
 
   return null;
@@ -261,8 +268,16 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
         return { view: 'room', entityCode: segments[1], subdomainMode };
       }
     }
-    if (subdomainMode === 'cast' && (first === 'e' || first === 'live' || first === 'cast')) {
-      return { view: 'cast', entityCode: segments[1], subdomainMode };
+    if (subdomainMode === 'cast') {
+      if (first.startsWith('@') && first.length > 2) {
+        return { view: 'cast', channelHandle: first.slice(1).toLowerCase(), subdomainMode };
+      }
+      if (first === 'channel' && segments[1]) {
+        return { view: 'cast', channelHandle: segments[1].replace(/^@+/, '').toLowerCase(), subdomainMode };
+      }
+      if (first === 'e' || first === 'live' || first === 'cast') {
+        return { view: 'cast', entityCode: segments[1], subdomainMode };
+      }
     }
     return { view: subdomainMode, subdomainMode };
   }
@@ -285,7 +300,16 @@ export function resolveAppRoute(hostname: string, pathname: string): ParsedAppRo
     const code = first === 'room' && segments[1] === 'r' && segments[2] ? segments[2] : segments[1];
     return { view: 'room', entityCode: code, subdomainMode: 'hub' };
   }
+  if (first.startsWith('@') && first.length > 2) {
+    return { view: 'cast', channelHandle: first.slice(1).toLowerCase(), subdomainMode: 'hub' };
+  }
   if (first === 'cast' || first === 'e' || first === 'live') {
+    if (first === 'cast' && segments[1]?.startsWith('@') && segments[1].length > 2) {
+      return { view: 'cast', channelHandle: segments[1].slice(1).toLowerCase(), subdomainMode: 'hub' };
+    }
+    if (first === 'cast' && segments[1]?.toLowerCase() === 'channel' && segments[2]) {
+      return { view: 'cast', channelHandle: segments[2].replace(/^@+/, '').toLowerCase(), subdomainMode: 'hub' };
+    }
     const code =
       first === 'cast' && (segments[1] === 'e' || segments[1] === 'live') && segments[2]
         ? segments[2]

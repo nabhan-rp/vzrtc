@@ -120,8 +120,9 @@ export function GuideView({ onNavigate }: GuideViewProps) {
               <span>VZ Cast (cast.vz.gay)</span>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Direktori podcast publik, pemutar rekaman audio, panggung siaran suara interaktif, feed RSS 2.0, serta
-              dukungan ingest WHIP &amp; overlay OBS Browser Source untuk siaran langsung.
+              Direktori podcast publik dengan sistem <strong>Multi-Channel</strong> (<span className="font-mono">@handle</span>{' '}
+              &amp; nama penyiar terpisah dari nama akun SSO), panggung siaran suara interaktif, feed RSS 2.0 global
+              maupun per-Channel, serta dukungan ingest WHIP &amp; overlay OBS Browser Source.
             </p>
           </div>
         </div>
@@ -633,8 +634,9 @@ export function GuideView({ onNavigate }: GuideViewProps) {
                 buat draf Polling 1-klik (<em>Smart Apply</em>). Pesan DM &amp; Moderator dikecualikan.
               </li>
               <li>
-                <strong>VZ Cast</strong>: penelusuran AI direktori episode/siaran serta penyusunan <em>Show Notes</em>,
-                bab waktu, dan topik siaran langsung ke formulir.
+                <strong>VZ Cast</strong>: penelusuran AI direktori Channel, episode, &amp; siaran live (dengan tombol
+                1-klik <em>Buka Channel</em>), pengelompokan Multi-Channel dengan <span className="font-mono">@handle</span>{' '}
+                &amp; RSS per-Channel, serta penyusunan <em>Show Notes</em> dan topik siaran langsung ke formulir.
               </li>
               <li>
                 <strong>Rekaman 7 Hari</strong>: diskusi multi-giliran untuk ringkasan sorotan dan tindak lanjut di

@@ -115,8 +115,17 @@ import {
   parseDeveloperEmbedPolicy,
   summarizeDeveloperEmbedPolicy,
 } from './src/utils/embedIntegration';
+import {
+  buildCastRssXml,
+  deriveCastChannelCatalog,
+  filterEpisodesByChannel,
+  sanitizeChannelAccentColor,
+  sanitizeChannelHandle,
+  validateChannelHandleInput,
+} from './src/utils/castChannels';
 import type {
   AccessMode,
+  CastChannel,
   CastEpisode,
   CastLiveSpace,
   ChatExportPolicy,
@@ -596,14 +605,49 @@ function generateUniqueLocalSlug(service: ServiceType): string {
   return generateRandomSlug(10);
 }
 
+const castChannelsStore: CastChannel[] = [
+  {
+    id: 'ch-suara-ekosistem',
+    slug: 'suara-ekosistem-vz',
+    name: 'Suara Ekosistem VZ',
+    creatorAlias: 'Tim Ekosistem VZ',
+    description:
+      'Kanal resmi diskusi produk, arsitektur privasi, dan etika komunikasi modern di ekosistem vz.gay.',
+    category: 'Produk & Desain',
+    accentColor: '#2563EB',
+    visibility: 'public',
+    ownerSub: 'auth0|vz-official',
+    createdAt: '2026-11-10',
+    updatedAt: '2026-12-01',
+    isAutoGrouped: false,
+  },
+  {
+    id: 'ch-studio-kreator',
+    slug: 'studio-kreator-vz',
+    name: 'Studio Kreator VZ',
+    creatorAlias: 'Alya & Kolektif Audio',
+    description:
+      'Ruang berbagi praktik terbaik produksi audio, siaran Live Space interaktif, dan distribusi podcast RSS.',
+    category: 'Kreator Audio',
+    accentColor: '#10B981',
+    visibility: 'public',
+    ownerSub: 'auth0|vz-official',
+    createdAt: '2026-11-12',
+    updatedAt: '2026-11-15',
+    isAutoGrouped: false,
+  },
+];
+
 const episodesStore: CastEpisode[] = [
   {
     id: 'ep-desain-produk-01',
     slug: 'merancang-komunikasi-ringan-dan-privat',
     title: 'Merancang Pengalaman Komunikasi Video yang Ringan dan Menghormati Privasi',
     showName: 'Suara Ekosistem VZ',
-    hostName: 'Nabhan Rafli',
+    hostName: 'Tim Ekosistem VZ',
     ownerSub: 'auth0|vz-official',
+    channelId: 'ch-suara-ekosistem',
+    channelSlug: 'suara-ekosistem-vz',
     description:
       'Bagaimana merancang ruang rapat video agar tetap mulus pada ratusan peserta sekaligus memastikan izin kamera dan mikrofon selalu berada penuh di tangan pengguna.',
     category: 'Produk & Desain',
@@ -624,6 +668,8 @@ const episodesStore: CastEpisode[] = [
     showName: 'Suara Ekosistem VZ',
     hostName: 'Raka Pratama & Nadya Putri',
     ownerSub: 'auth0|vz-official',
+    channelId: 'ch-suara-ekosistem',
+    channelSlug: 'suara-ekosistem-vz',
     description:
       'Membahas keseimbangan antara kemudahan tamu bergabung dengan nama panggilan dan keamanan ruang rapat pribadi menggunakan kode PIN serta daftar undangan.',
     category: 'Kolaborasi',
@@ -642,8 +688,10 @@ const episodesStore: CastEpisode[] = [
     slug: 'membangun-komunitas-melalui-podcast-live',
     title: 'Membangun Komunitas Interaktif Lewat Siaran Audio Live & Arsip RSS',
     showName: 'Studio Kreator VZ',
-    hostName: 'Alya Kusuma',
+    hostName: 'Alya & Kolektif Audio',
     ownerSub: 'auth0|vz-official',
+    channelId: 'ch-studio-kreator',
+    channelSlug: 'studio-kreator-vz',
     description:
       'Tips mengelola panggung diskusi suara interaktif agar pendengar aktif bertanya serta mendistribusikan ulang rekaman ke berbagai pemutar podcast via RSS 2.0.',
     category: 'Kreator Audio',
@@ -770,8 +818,11 @@ const liveSpacesStore: CastLiveSpace[] = [
     slug: 'ngobrol-produk-ekosistem-vz',
     title: 'Ngobrol Produk & Rilis Dev VZ Talk, Room & Cast',
     topic: 'Tanya Jawab Terbuka · Komunitas vz.gay',
-    hostName: 'Nabhan Rafli',
+    hostName: 'Tim Ekosistem VZ',
     ownerSub: 'auth0|vz-official',
+    channelId: 'ch-suara-ekosistem',
+    channelSlug: 'suara-ekosistem-vz',
+    channelName: 'Suara Ekosistem VZ',
     visibility: 'public',
     accessMode: 'open',
     startedAt: new Date(Date.now() - 28 * 60 * 1000).toISOString(),
@@ -1929,6 +1980,138 @@ async function startServer() {
     return res.send(blob.buffer);
   });
 
+  // 6b. VZ Cast Channels — YouTube-style Multi-Channel per SSO Account (decoupled from personal SSO name)
+  app.get('/api/cast/channels', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    const publicChannels = castChannelsStore.filter((c) => c.visibility === 'public');
+    const myChannels = verifiedUser
+      ? castChannelsStore.filter((c) => c.ownerSub === verifiedUser.sub)
+      : [];
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ channels: publicChannels, myChannels });
+  });
+
+  app.post('/api/cast/channels', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res
+        .status(401)
+        .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat membuat Channel VZ Cast.' });
+    }
+    const { name, slug: rawSlug, creatorAlias, description, category, accentColor, visibility } = req.body ?? {};
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+    if (cleanName.length < 2) {
+      return res.status(400).json({ error: 'Nama channel minimal 2 karakter.' });
+    }
+    const handleCheck = validateChannelHandleInput(rawSlug || cleanName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-'));
+    if (!handleCheck.ok) {
+      return res.status(400).json({ error: handleCheck.message, code: handleCheck.code });
+    }
+    const handle = handleCheck.handle;
+    if (castChannelsStore.some((c) => c.slug === handle)) {
+      return res.status(409).json({ error: `Handle @${handle} sudah digunakan oleh channel lain.` });
+    }
+    const cleanAlias =
+      typeof creatorAlias === 'string' && creatorAlias.trim()
+        ? creatorAlias.trim().slice(0, 64)
+        : cleanName;
+    const nowIso = new Date().toISOString();
+    const created: CastChannel = {
+      id: `ch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      slug: handle,
+      name: cleanName,
+      creatorAlias: cleanAlias,
+      description: typeof description === 'string' ? description.trim().slice(0, 320) : '',
+      category: typeof category === 'string' && category.trim() ? category.trim().slice(0, 60) : 'Umum',
+      accentColor: sanitizeChannelAccentColor(accentColor),
+      visibility: visibility === 'unlisted' ? 'unlisted' : 'public',
+      ownerSub: verifiedUser.sub,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      isAutoGrouped: false,
+    };
+    castChannelsStore.unshift(created);
+    return res.status(201).json({ channel: created });
+  });
+
+  app.patch('/api/cast/channels/:id', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk mengubah Channel.' });
+    }
+    const target = castChannelsStore.find(
+      (c) => c.id === req.params.id || c.slug === sanitizeChannelHandle(req.params.id)
+    );
+    if (!target) return res.status(404).json({ error: 'Channel tidak ditemukan.' });
+    if (target.ownerSub !== verifiedUser.sub) {
+      return res.status(403).json({ error: 'Hanya pemilik Channel yang dapat mengubah pengaturan ini.' });
+    }
+    const { name, slug: rawSlug, creatorAlias, description, category, accentColor, visibility } = req.body ?? {};
+    const prevSlug = target.slug;
+    if (typeof name === 'string' && name.trim().length >= 2) {
+      target.name = name.trim().slice(0, 80);
+    }
+    if (rawSlug !== undefined) {
+      const handleCheck = validateChannelHandleInput(rawSlug);
+      if (!handleCheck.ok) {
+        return res.status(400).json({ error: handleCheck.message, code: handleCheck.code });
+      }
+      if (castChannelsStore.some((c) => c.slug === handleCheck.handle && c.id !== target.id)) {
+        return res.status(409).json({ error: `Handle @${handleCheck.handle} sudah digunakan.` });
+      }
+      target.slug = handleCheck.handle;
+    }
+    if (typeof creatorAlias === 'string') {
+      target.creatorAlias = creatorAlias.trim().slice(0, 64) || target.name;
+    }
+    if (typeof description === 'string') {
+      target.description = description.trim().slice(0, 320);
+    }
+    if (typeof category === 'string' && category.trim()) {
+      target.category = category.trim().slice(0, 60);
+    }
+    if (accentColor !== undefined) {
+      target.accentColor = sanitizeChannelAccentColor(accentColor);
+    }
+    if (visibility === 'public' || visibility === 'unlisted') {
+      target.visibility = visibility;
+    }
+    target.updatedAt = new Date().toISOString();
+
+    // Keep linked episodes & live spaces in sync with updated channel slug/name
+    for (const ep of episodesStore) {
+      if (ep.channelId === target.id || ep.channelSlug === prevSlug) {
+        ep.channelId = target.id;
+        ep.channelSlug = target.slug;
+        ep.showName = target.name;
+      }
+    }
+    for (const sp of liveSpacesStore) {
+      if (sp.channelId === target.id || sp.channelSlug === prevSlug) {
+        sp.channelId = target.id;
+        sp.channelSlug = target.slug;
+        sp.channelName = target.name;
+      }
+    }
+    return res.json({ channel: target });
+  });
+
+  app.delete('/api/cast/channels/:id', async (req: Request, res: Response) => {
+    const verifiedUser = await resolveVerifiedAuth0User(req);
+    if (!verifiedUser) {
+      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk menghapus Channel.' });
+    }
+    const idx = castChannelsStore.findIndex(
+      (c) => c.id === req.params.id || c.slug === sanitizeChannelHandle(req.params.id)
+    );
+    if (idx === -1) return res.status(404).json({ error: 'Channel tidak ditemukan.' });
+    if (castChannelsStore[idx].ownerSub !== verifiedUser.sub) {
+      return res.status(403).json({ error: 'Hanya pemilik Channel yang dapat menghapus Channel ini.' });
+    }
+    const [removed] = castChannelsStore.splice(idx, 1);
+    return res.json({ deleted: true, id: removed.id, slug: removed.slug });
+  });
+
   app.get('/api/cast/episodes', (_req, res) => {
     const linkMap = buildLocalCastLinkMap();
     res.setHeader('Cache-Control', 'no-store');
@@ -1987,6 +2170,9 @@ async function startServer() {
       title,
       slug: rawCustomSlug,
       showName,
+      hostName: rawHostName,
+      channelId: rawChannelId,
+      channelSlug: rawChannelSlug,
       description,
       category,
       durationSec,
@@ -1999,6 +2185,16 @@ async function startServer() {
     if (typeof title !== 'string' || title.trim().length < 3) {
       return res.status(400).json({ error: 'Judul episode minimal 3 karakter.' });
     }
+
+    const ownedChannel =
+      (typeof rawChannelId === 'string' && rawChannelId
+        ? castChannelsStore.find((c) => c.id === rawChannelId && c.ownerSub === verifiedUser.sub)
+        : undefined) ||
+      (typeof rawChannelSlug === 'string' && rawChannelSlug
+        ? castChannelsStore.find(
+            (c) => c.slug === sanitizeChannelHandle(rawChannelSlug) && c.ownerSub === verifiedUser.sub
+          )
+        : undefined);
 
     const covers = [COVER_EDGE, COVER_MIC, COVER_WAVE];
     const customSlug = typeof rawCustomSlug === 'string' && rawCustomSlug.trim() ? normalizeRoomCode(rawCustomSlug) : '';
@@ -2024,18 +2220,34 @@ async function startServer() {
     const episodeId = `ep-${Date.now().toString(36)}`;
     episodeObjectKeyById.set(episodeId, r2ObjectKey);
 
+    const effectiveShowName = ownedChannel
+      ? ownedChannel.name
+      : typeof showName === 'string' && showName.trim()
+        ? showName.trim()
+        : verifiedUser.name;
+    const effectiveHostName = ownedChannel
+      ? ownedChannel.creatorAlias || ownedChannel.name
+      : typeof rawHostName === 'string' && rawHostName.trim()
+        ? rawHostName.trim().slice(0, 64)
+        : verifiedUser.name;
+
     const newEpisode: CastEpisode = {
       id: episodeId,
       slug,
       title: title.trim(),
-      showName: typeof showName === 'string' && showName.trim() ? showName.trim() : verifiedUser.name,
-      hostName: verifiedUser.name,
+      showName: effectiveShowName,
+      hostName: effectiveHostName,
       ownerSub: verifiedUser.sub,
+      channelId: ownedChannel?.id ?? null,
+      channelSlug: ownedChannel?.slug ?? null,
       description:
         typeof description === 'string' && description.trim()
           ? description.trim()
           : 'Episode audio yang diterbitkan melalui VZ Cast.',
-      category: typeof category === 'string' && category.trim() ? category.trim() : 'Umum',
+      category:
+        typeof category === 'string' && category.trim()
+          ? category.trim()
+          : ownedChannel?.category || 'Umum',
       visibility: vis,
       accessMode: vis === 'private' ? 'sso_only' : 'open',
       publishedAt: new Date().toISOString().slice(0, 10),
@@ -2119,36 +2331,57 @@ async function startServer() {
     return res.json({ id: ep.id, plays: ep.plays });
   });
 
-  // 7. VZ Cast Podcast 2.0 RSS XML Feed (Strictly Synchronized PUBLIC episodes only)
-  app.get('/api/cast/rss.xml', (_req, res) => {
+  // 7. VZ Cast Podcast 2.0 RSS XML Feed (Global or Per-Channel `?channel=<slug>`)
+  app.get('/api/cast/rss.xml', (req, res) => {
     const linkMap = buildLocalCastLinkMap();
     const publicEpisodes = filterSynchronizedPublicCastItems(episodesStore, linkMap);
-    const itemsXml = publicEpisodes
-      .map(
-        (ep) => `    <item>
-      <title>${escapeXml(ep.title)}</title>
-      <link>https://cast.vz.gay/e/${escapeXml(ep.slug)}</link>
-      <guid isPermaLink="false">${escapeXml(ep.id)}</guid>
-      <pubDate>${new Date(ep.publishedAt).toUTCString()}</pubDate>
-      <description>${escapeXml(ep.description)}</description>
-      <itunes:author>${escapeXml(ep.hostName)}</itunes:author>
-      <itunes:duration>${ep.durationSec}</itunes:duration>
-      <enclosure url="${escapeXml(`https://cast.vz.gay/api/cast/media/${encodeURIComponent(ep.slug)}`)}" length="${Math.round(ep.fileSizeMb * 1024 * 1024)}" type="${ep.format === 'OPUS' ? 'audio/ogg' : ep.format === 'M4A' ? 'audio/mp4' : 'audio/mpeg'}" />
-    </item>`
-      )
-      .join('\n');
+    const publicSpaces = filterSynchronizedPublicCastItems(liveSpacesStore, linkMap);
+    const rawChannelParam = typeof req.query.channel === 'string' ? req.query.channel : '';
+    const requestedHandle = rawChannelParam ? sanitizeChannelHandle(rawChannelParam) : null;
 
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
-  <channel>
-    <title>VZ Cast — Direktori Podcast Ekosistem vz.gay</title>
-    <link>https://cast.vz.gay</link>
-    <language>id-ID</language>
-    <description>Katalog publik episode audio dan arsip siaran interaktif dari cast.vz.gay.</description>
-    <itunes:author>PT Galeri Langkah Bahagia Yuwana (galbay)</itunes:author>
-${itemsXml}
-  </channel>
-</rss>`;
+    let selectedChannel:
+      | { slug: string; name: string; creatorAlias?: string; description?: string; category?: string }
+      | null = null;
+    let scopedEpisodes = publicEpisodes;
+
+    if (requestedHandle) {
+      const catalog = deriveCastChannelCatalog(castChannelsStore, publicEpisodes, publicSpaces);
+      const found = catalog.find((c) => c.slug === requestedHandle || c.id === rawChannelParam);
+      if (found) {
+        selectedChannel = {
+          slug: found.slug,
+          name: found.name,
+          creatorAlias: found.creatorAlias,
+          description: found.description,
+          category: found.category,
+        };
+        scopedEpisodes = filterEpisodesByChannel(found, publicEpisodes);
+      } else {
+        selectedChannel = {
+          slug: requestedHandle,
+          name: `@${requestedHandle}`,
+          creatorAlias: `@${requestedHandle}`,
+          description: `Umpan RSS channel @${requestedHandle} di cast.vz.gay.`,
+        };
+        scopedEpisodes = [];
+      }
+    }
+
+    const xml = buildCastRssXml({
+      channel: selectedChannel,
+      episodes: scopedEpisodes.map((ep) => ({
+        id: ep.id,
+        slug: ep.slug,
+        title: ep.title,
+        description: ep.description,
+        hostName: ep.hostName,
+        publishedAt: ep.publishedAt,
+        durationSec: ep.durationSec,
+        fileSizeBytes: Math.round((ep.fileSizeMb || 0) * 1024 * 1024),
+        format: ep.format,
+      })),
+    });
+
     res.setHeader('Content-Type', 'application/rss+xml; charset=utf-8');
     res.send(xml);
   });
@@ -2212,24 +2445,45 @@ ${itemsXml}
         .json({ error: 'Hanya pengguna yang masuk dengan Auth0 SSO yang dapat memulai siaran podcast live.' });
     }
 
-    const { title, slug: rawCustomSlug, topic, isRecording, visibility } = req.body ?? {};
+    const {
+      title,
+      slug: rawCustomSlug,
+      topic,
+      isRecording,
+      visibility,
+      channelId: rawChannelId,
+      channelSlug: rawChannelSlug,
+    } = req.body ?? {};
     if (typeof title !== 'string' || title.trim().length < 3) {
       return res.status(400).json({ error: 'Judul ruang siaran minimal 3 karakter.' });
     }
+    const ownedChannel =
+      (typeof rawChannelId === 'string' && rawChannelId
+        ? castChannelsStore.find((c) => c.id === rawChannelId && c.ownerSub === verifiedUser.sub)
+        : undefined) ||
+      (typeof rawChannelSlug === 'string' && rawChannelSlug
+        ? castChannelsStore.find(
+            (c) => c.slug === sanitizeChannelHandle(rawChannelSlug) && c.ownerSub === verifiedUser.sub
+          )
+        : undefined);
     const vis: LinkVisibility =
       visibility === 'public' || visibility === 'unlisted' || visibility === 'private'
         ? visibility
         : 'public';
     const customSlug = typeof rawCustomSlug === 'string' && rawCustomSlug.trim() ? normalizeRoomCode(rawCustomSlug) : '';
     const slug = customSlug || generateUniqueLocalSlug('cast');
+    const effectiveHostName = ownedChannel ? ownedChannel.creatorAlias || ownedChannel.name : verifiedUser.name;
 
     const created: CastLiveSpace = {
       id: `space-${Date.now().toString(36)}`,
       slug,
       title: title.trim(),
       topic: typeof topic === 'string' && topic.trim() ? topic.trim() : 'Diskusi Terbuka · VZ Cast',
-      hostName: verifiedUser.name,
+      hostName: effectiveHostName,
       ownerSub: verifiedUser.sub,
+      channelId: ownedChannel?.id ?? null,
+      channelSlug: ownedChannel?.slug ?? null,
+      channelName: ownedChannel?.name ?? null,
       visibility: vis,
       accessMode: vis === 'private' ? 'sso_only' : 'open',
       startedAt: new Date().toISOString(),
@@ -2238,12 +2492,12 @@ ${itemsXml}
       speakers: [
         {
           id: `sp-${Date.now().toString(36)}`,
-          name: verifiedUser.name,
+          name: effectiveHostName,
           role: 'host',
           micOn: false, // Opt-in mic starts OFF
           isSpeaking: false,
           handRaised: false,
-          accentColor: '#2563EB',
+          accentColor: ownedChannel?.accentColor || '#2563EB',
         },
       ],
     };
@@ -3813,20 +4067,42 @@ ${itemsXml}
 
     const requestedModel = resolveAllowedRtcAiModel(body.model);
 
-    // Enrich directory_search context with live public episodes & public rooms from server stores
+    // Enrich directory_search context with live public channels, episodes & public rooms from server stores
+    const publicEpisodesForAi = filterPublicDirectoryItems(episodesStore);
+    const publicSpacesForAi = filterPublicDirectoryItems(liveSpacesStore);
+    const derivedChannelsForAi = deriveCastChannelCatalog(
+      castChannelsStore.filter((c) => c.visibility === 'public'),
+      publicEpisodesForAi,
+      publicSpacesForAi
+    );
     const enrichedPayload: RtcAiRequestPayload = {
       ...body,
       context: {
         ...(body.context || {}),
+        channels:
+          body.task === 'directory_search'
+            ? (body.context?.channels && body.context.channels.length > 0
+                ? body.context.channels
+                : derivedChannelsForAi.map((c) => ({
+                    slug: c.slug,
+                    name: c.name,
+                    creatorAlias: c.creatorAlias,
+                    category: c.category,
+                    description: c.description,
+                    episodeCount: c.episodeCount,
+                    activeLiveCount: c.activeLiveCount,
+                  })))
+            : body.context?.channels,
         episodes:
           body.task === 'directory_search'
             ? (body.context?.episodes && body.context.episodes.length > 0
                 ? body.context.episodes
-                : filterPublicDirectoryItems(episodesStore).map((ep) => ({
+                : publicEpisodesForAi.map((ep) => ({
                     id: ep.id,
                     slug: ep.slug,
                     title: ep.title,
                     showName: ep.showName,
+                    channelSlug: ep.channelSlug,
                     hostName: ep.hostName,
                     description: ep.description,
                     durationSec: ep.durationSec,
@@ -4004,7 +4280,8 @@ ${itemsXml}
         ? matchDirectoryRecommendations(
             enrichedPayload.prompt || '',
             enrichedPayload.context?.episodes || [],
-            enrichedPayload.context?.publicRooms || []
+            enrichedPayload.context?.publicRooms || [],
+            enrichedPayload.context?.channels || []
           )
         : undefined;
 
