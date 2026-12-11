@@ -25,15 +25,19 @@ export type TalkIdStyle = 'bb_pin' | 'zangi_number';
 
 export interface VzAuthUser {
   sub: string;
+  legacyAuth0Sub?: string | null;
   name: string;
   nickname?: string;
+  preferredUsername?: string;
   email: string;
+  vzMail?: string | null;
   email_verified?: boolean;
   picture?: string;
   avatarInitials: string;
 }
 
-export interface Auth0RuntimeConfig {
+export interface VzAuthRuntimeConfig {
+  issuer: string;
   domain: string;
   clientId: string;
   audience: string;
@@ -41,7 +45,10 @@ export interface Auth0RuntimeConfig {
   roomDomain: string;
   castDomain: string;
   portalUrl: string;
+  myAccountUrl: string;
 }
+
+export type Auth0RuntimeConfig = VzAuthRuntimeConfig;
 
 /**
  * One-Time / Quota-Limited Link Access Key (modeled after VZ Forms ?key=pk_... & VZ Menfess private links).

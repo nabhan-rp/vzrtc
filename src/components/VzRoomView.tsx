@@ -149,7 +149,7 @@ function generateCrowdParticipants(count: number): RoomParticipant[] {
 }
 
 export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: VzRoomViewProps) {
-  const { isAuthenticated, authFetch } = useAuth0Vz();
+  const { isAuthenticated, getAccessToken, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
 
   const [joinInput, setJoinInput] = useState(initialRoomCode ? normalizeRoomCode(initialRoomCode) : '');
@@ -397,14 +397,22 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       void activateRoomE2eeKey(slug);
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const talkIdParam = session.talkIdBadge ? `&talkIdBadge=${encodeURIComponent(session.talkIdBadge)}` : '';
-    const wsUrl = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(session.displayName)}&role=${initialRole}${talkIdParam}`;
+    let cancelled = false;
+    let activeWs: WebSocket | null = null;
 
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    const connectRoomSocket = async () => {
+      const accessToken = await getAccessToken();
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const talkIdParam = session.talkIdBadge ? `&talkIdBadge=${encodeURIComponent(session.talkIdBadge)}` : '';
+      const tokenParam = accessToken ? `&access_token=${encodeURIComponent(accessToken)}` : '';
+      const wsUrl = `${proto}//${window.location.host}/ws/room/${encodeURIComponent(slug)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(session.displayName)}&role=${initialRole}${talkIdParam}${tokenParam}`;
 
-    ws.onmessage = (ev) => {
+      const ws = new WebSocket(wsUrl);
+      activeWs = ws;
+      wsRef.current = ws;
+
+      ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data as string) as Record<string, unknown>;
         if (msg.type === 'init') {
@@ -642,13 +650,17 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
       } catch {
         // ignore malformed frames
       }
+      };
     };
 
+    void connectRoomSocket();
+
     return () => {
-      ws.close();
+      cancelled = true;
+      activeWs?.close();
       wsRef.current = null;
     };
-  }, [session, activateRoomE2eeKey]);
+  }, [session, activateRoomE2eeKey, getAccessToken]);
 
   const broadcastState = (meta: Record<string, unknown>) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1368,7 +1380,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                 >
                   <Link2 className="w-3.5 h-3.5" />
                   <span>
-                    {isAuthenticated ? 'Buat Ruang Baru di Dashboard' : 'Masuk Auth0 untuk Buat Ruang Baru'}
+                    {isAuthenticated ? 'Buat Ruang Baru di Dashboard' : 'Masuk Akun VZ untuk Buat Ruang Baru'}
                   </span>
                 </button>
               </div>
@@ -1640,11 +1652,11 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                     1. Simpan ke Perangkat Sekarang
                   </span>
                   <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400">
-                    0 Byte R2 · Gratis
+                    0 Biaya Cloud · Gratis
                   </span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Unduh langsung berkas rekaman dari memori browser ke komputer/ponsel Anda tanpa mengunggah ke Cloudflare R2.
+                  Unduh langsung berkas rekaman dari memori browser ke komputer/ponsel Anda tanpa mengunggah ke penyimpanan cloud.
                 </p>
               </div>
 
@@ -1809,7 +1821,7 @@ export function VzRoomView({ initialRoomCode, onDescriptorChange, onNavigate }: 
                   {formatDurationClock(savedRecording.durationSec)} ·{' '}
                   {Math.max(0.01, savedRecording.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB
                 </span>{' '}
-                · Tautan otomatis menjadi <strong>404 File Not Found</strong> dan berkas R2 dihapus permanen setelah 7 hari.
+                · Tautan otomatis menjadi <strong>404 File Not Found</strong> dan berkas cloud dihapus permanen setelah 7 hari.
               </p>
             </div>
             <button

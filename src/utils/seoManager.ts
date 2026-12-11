@@ -21,7 +21,7 @@ export interface SeoMetadataPayload {
 }
 
 const SERVICE_KEYWORDS: Record<RtcAppIdentity, string> = {
-  talk: 'vz talk, talk.vz.gay, panggilan 1:1 privat, telepon suara video webrtc, auth0 sso, komunikasi terenkripsi vz.gay',
+  talk: 'vz talk, talk.vz.gay, panggilan 1:1 privat, telepon suara video webrtc, akun vz, komunikasi terenkripsi vz.gay',
   room: 'vz room, room.vz.gay, konferensi video 100 peserta, rapat daring, ruang tunggu host, pin rapat, ekran berbagi layar, vz.gay',
   cast: 'vz cast, cast.vz.gay, podcast live indonesia, direktori podcast publik, rss 2.0 podcast, siaran audio interaktif, vz.gay',
   hub: 'vz rtc, vz talk, vz room, vz cast, talk.vz.gay, room.vz.gay, cast.vz.gay, komunikasi real-time webrtc, ekosistem vz.gay',
@@ -86,7 +86,7 @@ export function computeRtcSeoMetadata(params: {
       ? `Panggilan 1:1 (${entityCode}) — VZ Talk | talk.vz.gay`
       : 'VZ Talk — Panggilan Suara & Video 1:1 Privat | talk.vz.gay';
     description =
-      'Panggilan telepon suara dan video 1 lawan 1 privat di talk.vz.gay dengan verifikasi dua arah Auth0 SSO serta kamera dan mikrofon opt-in.';
+      'Panggilan telepon suara dan video 1 lawan 1 privat di talk.vz.gay dengan verifikasi dua arah Akun VZ serta kamera dan mikrofon opt-in.';
   } else if (view === 'room') {
     title = entityCode
       ? `Ruang Rapat ${entityCode} — VZ Room | room.vz.gay`
@@ -118,7 +118,7 @@ export function computeRtcSeoMetadata(params: {
   } else if (view === 'changelog') {
     title = `Catatan Rilis & Pembaruan — ${meta.label} | vz.gay`;
     description =
-      'Riwayat pembaruan fitur, keamanan slug tombstone anti-reuse, pertahanan Auth0 SSO, dan optimasi performa VZ Talk, Room & Cast.';
+      'Riwayat pembaruan fitur, keamanan slug tombstone anti-reuse, pertahanan Akun VZ, dan optimasi performa VZ Talk, Room & Cast.';
   }
 
   const robots = resolveRobotsMeta(view, episode ? episode.visibility : activeVisibility);
@@ -535,7 +535,7 @@ export function buildLlmsDiscoveryText(
     '',
     '## Subdomain Resmi & Layanan Inti',
     '- [VZ RTC — Beranda Ekosistem Terpadu](https://rtc.vz.gay/): Portal ringkasan ekosistem komunikasi real-time (Talk, Room, Cast) dan formulir gabung cepat.',
-    '- [VZ Talk — Panggilan 1:1 Privat](https://talk.vz.gay/): Telepon suara & video 1 lawan 1 berlatensi rendah (WebRTC P2P + TURN relay) dengan verifikasi dua arah wajib Auth0 SSO (`accounts.vz.gay`).',
+    '- [VZ Talk — Panggilan 1:1 Privat](https://talk.vz.gay/): Telepon suara & video 1 lawan 1 berlatensi rendah (WebRTC P2P + TURN relay) dengan verifikasi dua arah wajib Akun VZ (`accounts.vz.gay`).',
     '- [VZ Room — Konferensi Video 100+ Peserta](https://room.vz.gay/): Ruang rapat video grup berbasis SFU simulcast dengan dukungan nama panggilan tamu (Meet/Zoom hybrid), kode PIN rapat, Ruang Tunggu Host (Waiting Room), Allowlist Email SSO, serta kunci tautan sekali-pakai (`?key=pk_...`).',
     '- [VZ Cast — Direktori Podcast & Live Audio](https://cast.vz.gay/): Panggung diskusi audio interaktif (angkat tangan, giliran bicara Host/Co-Host/Speaker) dan katalog episode podcast on-demand dengan sindikasi terbuka [Podcast RSS 2.0](https://cast.vz.gay/api/cast/rss.xml).',
     '- [Panduan Penggunaan & Privasi](https://room.vz.gay/guide): Dokumentasi kontrol akses 3 tingkat (Publik, Tidak Publik/Unlisted, Pribadi) dan jaminan izin kamera/mikrofon opt-in.',
@@ -565,9 +565,9 @@ export function buildLlmsDiscoveryText(
     '## Arsitektur Keamanan, Privasi & Anti-Reuse Slug',
     '- **Izin Kamera & Mikrofon Opt-In 100%**: Browser tidak pernah meminta `getUserMedia` otomatis saat membuka halaman. Kamera dan mikrofon selalu mulai dalam kondisi nonaktif hingga pengguna menekan tombol aktifkan.',
     '- **Slug Acak 8 Karakter Case-Sensitive (`A-Z, a-z, 0-9`)**: Ruang kombinasi 62^8 (218,34 triliun) mencegah serangan tebak tautan (enumeration).',
-    '- **Proteksi Anti-Reuse Permanen (Tombstone) & Pemulihan Khusus Pemilik Asli**: Setiap slug yang dicabut atau dirotasi disimpan sebagai tombstone permanen di Cloudflare D1 sehingga pengguna lain atau generator acak memiliki 0% peluang memakainya ulang. Pengunjung yang membuka slug bekas hanya melihat halaman 404 netral tanpa kebocoran riwayat tautan, sementara pemilik akun asli (terverifikasi via Auth0 SSO) dapat memulihkan custom slug miliknya.',
+    '- **Proteksi Anti-Reuse Permanen (Tombstone) & Pemulihan Khusus Pemilik Asli**: Setiap slug yang dicabut atau dirotasi disimpan sebagai tombstone permanen di server terpusat sehingga pengguna lain atau generator acak memiliki 0% peluang memakainya ulang. Pengunjung yang membuka slug bekas hanya melihat halaman 404 netral tanpa kebocoran riwayat tautan, sementara pemilik akun asli (terverifikasi via Akun VZ) dapat memulihkan custom slug miliknya.',
     '- **Kunci Undangan Berkuota (`?key=pk_...`)**: Penyelenggara dapat menerbitkan kunci akses sekali-pakai (1x) atau berkuota tertentu yang otomatis hangus saat kuota terpenuhi.',
-    '- **Isolasi Sesi SSO Per Subdomain**: Setiap subdomain (`talk.vz.gay`, `room.vz.gay`, `cast.vz.gay`) menjaga isolasi sesi Auth0 masing-masing dengan sanitasi redirect satu-origin.',
+    '- **Isolasi Sesi Akun VZ Per Subdomain**: Setiap subdomain (`talk.vz.gay`, `room.vz.gay`, `cast.vz.gay`) menjaga isolasi sesi Akun VZ masing-masing dengan sanitasi redirect satu-origin.',
     '',
     '## Direktori Episode Podcast Publik (cast.vz.gay)',
     ...(publicEpisodes.length > 0

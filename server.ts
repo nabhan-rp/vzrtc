@@ -146,12 +146,39 @@ import type {
   TalkIdRecord,
   TalkIdStyle,
 } from './src/types/rtc';
+import {
+  VZ_ACCOUNTS_DEFAULT_CLIENT_ID,
+  VZ_ACCOUNTS_DEFAULT_ISSUER,
+  VZ_MYACCOUNT_URL,
+  buildIdentityCandidates,
+  buildRtcInternalUserSummaryPayload,
+  constantTimeEqualString,
+  decodeJwtPayloadUnsafe,
+  matchesAllowlistIdentity,
+  matchesUserIdentity,
+  normalizeEmailLower,
+  normalizeIssuerUrl,
+} from './src/utils/vzAccountsAuth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AUTH0_DOMAIN = (process.env.VITE_AUTH0_DOMAIN || 'accounts.vz.gay').trim();
-const AUTH0_CLIENT_ID = (process.env.VITE_AUTH0_CLIENT_ID || 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im').trim();
+const VZ_ACCOUNTS_ISSUER = normalizeIssuerUrl(
+  process.env.VZ_ACCOUNTS_ISSUER ||
+    process.env.VITE_VZ_ACCOUNTS_ISSUER ||
+    VZ_ACCOUNTS_DEFAULT_ISSUER
+);
+const AUTH0_DOMAIN = new URL(VZ_ACCOUNTS_ISSUER).host;
+const AUTH0_CLIENT_ID = (
+  process.env.VZ_ACCOUNTS_CLIENT_ID ||
+  process.env.VITE_VZ_ACCOUNTS_CLIENT_ID ||
+  VZ_ACCOUNTS_DEFAULT_CLIENT_ID
+).trim();
+const MYACCOUNT_URL = (
+  process.env.MYACCOUNT_URL ||
+  process.env.VITE_MYACCOUNT_URL ||
+  VZ_MYACCOUNT_URL
+).trim();
 
 // ==============================================================================
 // Server-side scrypt PIN hashing (never exposes plaintext or hash to clients)
@@ -173,12 +200,16 @@ function verifyPinHash(pin: string, storedHash: string | null): boolean {
 }
 
 // ==============================================================================
-// Verified Auth0 Identity Resolution (caches valid /userinfo responses briefly)
+// Verified Akun VZ Identity Resolution (caches valid /oauth/userinfo & ES256 JWKS briefly)
 // ==============================================================================
 interface VerifiedAuth0User {
   sub: string;
+  legacyAuth0Sub?: string | null;
   email: string;
+  vzMail?: string | null;
   name: string;
+  preferredUsername?: string;
+  picture?: string;
   cachedUntil: number;
 }
 
@@ -197,38 +228,220 @@ function getClientIp(req: Request): string {
   return req.socket.remoteAddress || 'local';
 }
 
-async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User | null> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+interface LocalJwksKey {
+  kid?: string;
+  kty?: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+}
+
+let localJwksCache: { keys: LocalJwksKey[]; expiresAt: number } | null = null;
+
+async function verifyLocalEs256Jwt(token: string): Promise<Record<string, unknown> | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'ES256') return null;
+    const payload = decodeJwtPayloadUnsafe(token);
+    if (!payload || typeof payload.sub !== 'string' || !payload.sub) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp === 'number' && payload.exp < nowSec - 15) return null;
+    if (typeof payload.iss === 'string' && normalizeIssuerUrl(payload.iss) !== VZ_ACCOUNTS_ISSUER) {
+      return null;
+    }
+
+    let keys: LocalJwksKey[] = [];
+    if (localJwksCache && localJwksCache.expiresAt > Date.now()) {
+      keys = localJwksCache.keys;
+    } else {
+      const jwksRes = await fetch(`${VZ_ACCOUNTS_ISSUER}/.well-known/jwks.json`);
+      if (!jwksRes.ok) return null;
+      const jwksJson = (await jwksRes.json()) as { keys?: LocalJwksKey[] };
+      keys = Array.isArray(jwksJson.keys) ? jwksJson.keys : [];
+      localJwksCache = { keys, expiresAt: Date.now() + 10 * 60 * 1000 };
+    }
+
+    const candidates = keys.filter(
+      (k) => k.kty === 'EC' && k.crv === 'P-256' && (!header.kid || !k.kid || k.kid === header.kid)
+    );
+    const dataBytes = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const sigBytes = Uint8Array.from(Buffer.from(sigB64, 'base64url'));
+
+    for (const jwk of candidates) {
+      try {
+        const key = await crypto.webcrypto.subtle.importKey(
+          'jwk',
+          jwk as JsonWebKey,
+          { name: 'ECDSA', namedCurve: 'P-256' },
+          false,
+          ['verify']
+        );
+        const ok = await crypto.webcrypto.subtle.verify(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          key,
+          sigBytes,
+          dataBytes
+        );
+        if (ok) return payload;
+      } catch {
+        // try next key
+      }
+    }
+    return null;
+  } catch {
     return null;
   }
-  const token = authHeader.slice(7).trim();
+}
+
+async function verifyVzAccessTokenLocal(rawToken: string): Promise<VerifiedAuth0User | null> {
+  const token = rawToken.trim();
   if (!token || token.length < 16) return null;
 
-  const cacheKey = `rtc:auth0:${hashTokenKey(token)}`;
+  const cacheKey = `rtc:vzacct:${hashTokenKey(token)}`;
   const cached = tokenCache.get(cacheKey);
   if (cached && cached.cachedUntil > Date.now()) {
     return cached;
   }
 
+  let verified: VerifiedAuth0User | null = null;
   try {
-    const res = await fetch(`https://${AUTH0_DOMAIN}/userinfo`, {
+    const res = await fetch(`${VZ_ACCOUNTS_ISSUER}/oauth/userinfo`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) return null;
-    const profile = (await res.json()) as { sub?: string; email?: string; name?: string; nickname?: string };
-    if (!profile.sub) return null;
-    const verified: VerifiedAuth0User = {
-      sub: profile.sub,
-      email: (profile.email || '').toLowerCase(),
-      name: profile.name || profile.nickname || profile.email || 'Pengguna vz.gay',
-      cachedUntil: Date.now() + 5 * 60 * 1000,
-    };
-    tokenCache.set(cacheKey, verified);
-    return verified;
+    if (res.ok) {
+      const profile = (await res.json()) as {
+        sub?: string;
+        legacy_auth0_sub?: string;
+        email?: string;
+        vz_mail?: string;
+        name?: string;
+        preferred_username?: string;
+        nickname?: string;
+        picture?: string;
+      };
+      if (profile.sub) {
+        const cleanEmail = normalizeEmailLower(profile.email);
+        const cleanVzMail = normalizeEmailLower(profile.vz_mail);
+        verified = {
+          sub: profile.sub.trim(),
+          legacyAuth0Sub:
+            typeof profile.legacy_auth0_sub === 'string' ? profile.legacy_auth0_sub.trim() : null,
+          email: cleanEmail || cleanVzMail,
+          vzMail: cleanVzMail || null,
+          name: (
+            profile.name ||
+            profile.preferred_username ||
+            profile.nickname ||
+            cleanEmail ||
+            cleanVzMail ||
+            'Pengguna Akun VZ'
+          ).trim(),
+          preferredUsername:
+            typeof profile.preferred_username === 'string' ? profile.preferred_username.trim() : undefined,
+          picture: typeof profile.picture === 'string' ? profile.picture : undefined,
+          cachedUntil: Date.now() + 5 * 60 * 1000,
+        };
+      }
+    }
   } catch {
+    // Fall through to JWKS verification
+  }
+
+  if (!verified) {
+    const claims = await verifyLocalEs256Jwt(token);
+    if (claims && typeof claims.sub === 'string') {
+      const cleanEmail = normalizeEmailLower(typeof claims.email === 'string' ? claims.email : '');
+      const cleanVzMail = normalizeEmailLower(typeof claims.vz_mail === 'string' ? claims.vz_mail : '');
+      const preferredUsername =
+        typeof claims.preferred_username === 'string' ? claims.preferred_username.trim() : undefined;
+      verified = {
+        sub: claims.sub.trim(),
+        legacyAuth0Sub:
+          typeof claims.legacy_auth0_sub === 'string' ? claims.legacy_auth0_sub.trim() : null,
+        email: cleanEmail || cleanVzMail,
+        vzMail: cleanVzMail || null,
+        name:
+          (typeof claims.name === 'string' && claims.name.trim()) ||
+          preferredUsername ||
+          cleanEmail ||
+          cleanVzMail ||
+          'Pengguna Akun VZ',
+        preferredUsername,
+        picture: typeof claims.picture === 'string' ? claims.picture : undefined,
+        cachedUntil: Date.now() + 5 * 60 * 1000,
+      };
+    }
+  }
+
+  if (verified) {
+    tokenCache.set(cacheKey, verified);
+  }
+  return verified;
+}
+
+async function resolveVerifiedAuth0User(req: Request): Promise<VerifiedAuth0User | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
   }
+  return verifyVzAccessTokenLocal(authHeader.slice(7).trim());
+}
+
+function buildLocalOidcCallbackHtml(): string {
+  return `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Menyelesaikan Masuk Akun VZ...</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { padding: 24px 28px; border-radius: 16px; background: #1e293b; border: 1px solid #334155; text-align: center; max-width: 360px; }
+    p { margin: 8px 0 0; font-size: 14px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <strong>Menyelesaikan otorisasi Akun VZ...</strong>
+    <p>Jendela ini akan tertutup otomatis.</p>
+  </div>
+  <script>
+    (function() {
+      var params = new URLSearchParams(window.location.search);
+      var code = params.get('code') || '';
+      var state = params.get('state') || '';
+      var error = params.get('error') || '';
+      var errorDescription = params.get('error_description') || '';
+      if (window.opener && window.opener !== window) {
+        try {
+          window.opener.postMessage({
+            type: 'VZ_OIDC_CALLBACK',
+            code: code,
+            state: state,
+            error: error,
+            errorDescription: errorDescription
+          }, window.location.origin);
+          window.close();
+          return;
+        } catch (e) {}
+      }
+      var target = new URL('/', window.location.origin);
+      if (code) target.searchParams.set('code', code);
+      if (state) target.searchParams.set('state', state);
+      if (error) target.searchParams.set('error', error);
+      if (errorDescription) target.searchParams.set('error_description', errorDescription);
+      window.location.replace(target.toString());
+    })();
+  </script>
+</body>
+</html>`;
 }
 
 // ==============================================================================
@@ -1190,16 +1403,219 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  // 0. Internal Read-Only User Summary for Service Binding from vzdashboard (myaccount.vz.gay)
+  app.get('/internal/v1/user-summary', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const configuredSecret = (process.env.INTERNAL_RPC_SECRET || '').trim();
+    if (!configuredSecret) {
+      return res.status(503).json({
+        ok: false,
+        error: 'INTERNAL_RPC_SECRET belum dikonfigurasi pada server.',
+      });
+    }
+    const providedSecret = String(req.header('X-VZ-Internal-Secret') || '');
+    if (!constantTimeEqualString(providedSecret, configuredSecret)) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Unauthorized internal service request.',
+      });
+    }
+
+    const vzSub = String(req.header('X-VZ-User-Sub') || '').trim();
+    const legacySub = String(req.header('X-VZ-Legacy-Sub') || '').trim();
+    const userEmail = normalizeEmailLower(req.header('X-VZ-User-Email'));
+    const vzMail = normalizeEmailLower(
+      req.header('X-VZ-User-VzMail') || req.header('X-VZ-Mail')
+    );
+
+    const identity = {
+      vzSub: vzSub || null,
+      legacyAuth0Sub: legacySub || null,
+      email: userEmail || null,
+      vzMail: vzMail || null,
+    };
+    const candidates = buildIdentityCandidates(identity);
+    if (candidates.subs.length === 0 && candidates.emails.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Missing user identity headers.' });
+    }
+
+    const matchedLinks = managedLinksStore.filter(
+      (l) => !l.isRevoked && matchesUserIdentity({ ownerSub: l.ownerSub, ownerEmail: l.ownerEmail }, identity)
+    );
+    const matchedRoomLinks = matchedLinks.filter((l) => l.service === 'room');
+    const matchedTalkIds = localTalkIds.filter(
+      (t) => t.status === 'active' && matchesUserIdentity({ ownerSub: t.ownerSub }, identity)
+    );
+    const matchedChannels = castChannelsStore.filter((c) =>
+      matchesUserIdentity({ ownerSub: c.ownerSub }, identity)
+    );
+    const matchedEpisodes = episodesStore.filter((e) =>
+      matchesUserIdentity({ ownerSub: e.ownerSub }, identity)
+    );
+    const matchedLiveSpaces = liveSpacesStore.filter((s) =>
+      matchesUserIdentity({ ownerSub: s.ownerSub }, identity)
+    );
+    const matchedRecordings = localRoomRecordings.filter((r) =>
+      matchesUserIdentity({ ownerSub: r.ownerSub }, identity)
+    );
+
+    const timestamps = [
+      ...matchedLinks.map((l) => Date.parse(l.createdAt || '')),
+      ...matchedTalkIds.map((t) => Date.parse(t.createdAt || '')),
+      ...matchedChannels.map((c) => Date.parse(c.updatedAt || c.createdAt || '')),
+      ...matchedEpisodes.map((e) => Date.parse(e.publishedAt || '')),
+      ...matchedLiveSpaces.map((s) => Date.parse(s.startedAt || '')),
+      ...matchedRecordings.map((r) => Date.parse(r.createdAt || '')),
+    ].filter((n) => Number.isFinite(n) && n > 0);
+
+    const payload = buildRtcInternalUserSummaryPayload({
+      linksCount: matchedLinks.length,
+      talkIdsCount: matchedTalkIds.length,
+      roomLinksCount: matchedRoomLinks.length,
+      castChannelsCount: matchedChannels.length,
+      castEpisodesCount: matchedEpisodes.length,
+      castLiveSpacesCount: matchedLiveSpaces.length,
+      recordingsCount: matchedRecordings.length,
+      recentLinkTitle: matchedRoomLinks[0]?.title || matchedLinks[0]?.title || null,
+      recentTalkId: matchedTalkIds[0]?.talkCode || null,
+      recentChannelName: matchedChannels[0]?.name || null,
+      lastActivityAt: timestamps.length > 0 ? Math.max(...timestamps) : null,
+      requestedServiceId: typeof req.query.serviceId === 'string' ? req.query.serviceId : null,
+      requestedDomain: typeof req.query.domain === 'string' ? req.query.domain : null,
+    });
+
+    return res.status(200).json(payload);
+  });
+
+  // 0b. OIDC PKCE Callback Pages (/auth/callback & /auth/callback/)
+  app.get(['/auth/callback', '/auth/callback/'], (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    return res.status(200).send(buildLocalOidcCallbackHtml());
+  });
+
+  // 0c. OIDC PKCE Token Exchange, Userinfo & Revocation Proxy (/api/auth/*)
+  app.post('/api/auth/token', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as {
+      code?: string;
+      code_verifier?: string;
+      redirect_uri?: string;
+      client_id?: string;
+    };
+    const code = String(body.code || '').trim();
+    const codeVerifier = String(body.code_verifier || '').trim();
+    const redirectUri = String(body.redirect_uri || '').trim();
+    const clientId = String(body.client_id || AUTH0_CLIENT_ID).trim() || AUTH0_CLIENT_ID;
+    if (!code || !codeVerifier || !redirectUri) {
+      return res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'Parameter code, code_verifier, dan redirect_uri wajib diisi.',
+      });
+    }
+    try {
+      const tokenRes = await fetch(`${VZ_ACCOUNTS_ISSUER}/oauth/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: clientId,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: codeVerifier,
+        }).toString(),
+      });
+      const tokenJson = (await tokenRes.json().catch(() => null)) as {
+        access_token?: string;
+        id_token?: string;
+        expires_in?: number;
+        token_type?: string;
+        scope?: string;
+        error?: string;
+        error_description?: string;
+      } | null;
+      if (!tokenRes.ok || !tokenJson?.access_token) {
+        return res.status(tokenRes.status || 400).json({
+          error: tokenJson?.error || 'token_exchange_failed',
+          error_description: tokenJson?.error_description || 'Penukaran token Akun VZ gagal.',
+        });
+      }
+      const verifiedUser = await verifyVzAccessTokenLocal(tokenJson.access_token);
+      return res.status(200).json({
+        access_token: tokenJson.access_token,
+        id_token: tokenJson.id_token,
+        expires_in: tokenJson.expires_in || 3600,
+        token_type: tokenJson.token_type || 'Bearer',
+        scope: tokenJson.scope || 'openid profile email',
+        user: verifiedUser
+          ? {
+              sub: verifiedUser.sub,
+              legacy_auth0_sub: verifiedUser.legacyAuth0Sub || null,
+              email: verifiedUser.email,
+              vz_mail: verifiedUser.vzMail || null,
+              name: verifiedUser.name,
+              preferred_username: verifiedUser.preferredUsername,
+              picture: verifiedUser.picture,
+              email_verified: true,
+            }
+          : undefined,
+      });
+    } catch {
+      return res.status(502).json({
+        error: 'upstream_unavailable',
+        error_description: 'Server Akun VZ sedang tidak dapat dijangkau.',
+      });
+    }
+  });
+
+  app.get('/api/auth/userinfo', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = await resolveVerifiedAuth0User(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Token Akun VZ tidak valid.' });
+    }
+    return res.status(200).json({
+      sub: user.sub,
+      legacy_auth0_sub: user.legacyAuth0Sub || null,
+      email: user.email,
+      vz_mail: user.vzMail || null,
+      name: user.name,
+      preferred_username: user.preferredUsername,
+      picture: user.picture,
+      email_verified: true,
+    });
+  });
+
+  app.post('/api/auth/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = String((req.body as { token?: string } | undefined)?.token || '').trim();
+    if (token) {
+      tokenCache.delete(`rtc:vzacct:${hashTokenKey(token)}`);
+      fetch(`${VZ_ACCOUNTS_ISSUER}/oauth/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token, client_id: AUTH0_CLIENT_ID }).toString(),
+      }).catch(() => {});
+    }
+    return res.status(200).json({ ok: true });
+  });
+
   // 1. Ecosystem Public Runtime Config
   app.get('/api/config', (_req, res) => {
     res.json({
+      issuer: VZ_ACCOUNTS_ISSUER,
       domain: AUTH0_DOMAIN,
       clientId: AUTH0_CLIENT_ID,
-      audience: process.env.VITE_AUTH0_AUDIENCE || '',
+      audience: '',
       talkDomain: process.env.VITE_TALK_DOMAIN || 'talk.vz.gay',
       roomDomain: process.env.VITE_ROOM_DOMAIN || 'room.vz.gay',
       castDomain: process.env.VITE_CAST_DOMAIN || 'cast.vz.gay',
       portalUrl: 'https://vz.gay/services',
+      myAccountUrl: MYACCOUNT_URL,
     });
   });
 
@@ -1328,7 +1744,16 @@ async function startServer() {
     }
 
     const isHost = Boolean(
-      verifiedUser && (verifiedUser.sub === found.ownerSub || verifiedUser.email === found.ownerEmail)
+      verifiedUser &&
+        matchesUserIdentity(
+          { ownerSub: found.ownerSub, ownerEmail: found.ownerEmail },
+          {
+            vzSub: verifiedUser.sub,
+            legacyAuth0Sub: verifiedUser.legacyAuth0Sub,
+            email: verifiedUser.email,
+            vzMail: verifiedUser.vzMail,
+          }
+        )
     );
 
     if (found.isRevoked) {
@@ -1387,7 +1812,7 @@ async function startServer() {
 
     const userActiveTalkIds = verifiedUser
       ? localTalkIds
-          .filter((t) => t.ownerSub === verifiedUser.sub && t.status === 'active')
+          .filter((t) => t.status === 'active' && matchesUserIdentity({ ownerSub: t.ownerSub }, verifiedUser))
           .map((t) => t.normalizedCode)
       : [];
 
@@ -1430,14 +1855,14 @@ async function startServer() {
     });
   });
 
-  // 5. Managed Links — Authenticated Dashboard CRUD (Requires Verified Auth0 SSO)
+  // 5. Managed Links — Authenticated Dashboard CRUD (Requires Verified Akun VZ)
   app.get('/api/links/mine', async (req, res) => {
     const verifiedUser = await resolveVerifiedAuth0User(req);
     if (!verifiedUser) {
-      return res.status(401).json({ error: 'Silakan masuk dengan akun vz.gay (Auth0 SSO) untuk mengelola tautan.' });
+      return res.status(401).json({ error: 'Silakan masuk dengan Akun VZ untuk mengelola tautan.' });
     }
     const isMine = (l: ManagedLinkInternal) =>
-      l.ownerSub === verifiedUser.sub || l.ownerEmail === verifiedUser.email;
+      matchesUserIdentity({ ownerSub: l.ownerSub, ownerEmail: l.ownerEmail }, verifiedUser);
     const mine = managedLinksStore
       .filter((l) => !l.isRevoked && isMine(l))
       .map((l) => toPublicLink(l, verifiedUser));
@@ -1451,7 +1876,7 @@ async function startServer() {
   app.post('/api/links', async (req, res) => {
     const verifiedUser = await resolveVerifiedAuth0User(req);
     if (!verifiedUser) {
-      return res.status(401).json({ error: 'Wajib login Auth0 SSO untuk membuat tautan baru.' });
+      return res.status(401).json({ error: 'Wajib masuk Akun VZ untuk membuat tautan baru.' });
     }
 
     const body = (req.body ?? {}) as {
@@ -4580,7 +5005,7 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
 
-  server.on('upgrade', (request, socket, head) => {
+  server.on('upgrade', async (request, socket, head) => {
     const reqUrl = new URL(request.url || '/', 'http://localhost:3000');
     const match = reqUrl.pathname.match(/^\/ws\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
     if (!match) {
@@ -4590,14 +5015,15 @@ async function startServer() {
 
     const channelType = match[1] as ServiceType;
     const channelId = normalizeRoomCode(match[2]);
+    const managedLink = managedLinksStore.find((l) => l.service === channelType && l.slug === channelId);
     // Block ad-hoc WebSocket sessions on revoked tombstone slugs (neutral 404)
-    if (managedLinksStore.some((l) => l.service === channelType && l.slug === channelId && l.isRevoked)) {
+    if (managedLink?.isRevoked) {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
     const clientId = reqUrl.searchParams.get('clientId') || `u-${Math.random().toString(36).slice(2, 8)}`;
-    const name = (reqUrl.searchParams.get('name') || 'Peserta').slice(0, 80);
+    const requestedName = (reqUrl.searchParams.get('name') || '').trim();
     const talkIdBadge = reqUrl.searchParams.get('talkId') || undefined;
     const rawRole = reqUrl.searchParams.get('role');
     const obsTokenParam = (reqUrl.searchParams.get('obsToken') || '').trim();
@@ -4643,17 +5069,79 @@ async function startServer() {
       }
       embedInteractive = Boolean(embedCfg.allowGuestInteraction);
     }
-    const role: ServerPeerRole =
-      rawRole === 'host' ||
-      rawRole === 'moderator' ||
-      rawRole === 'collaborator' ||
-      rawRole === 'speaker' ||
-      rawRole === 'listener' ||
-      rawRole === 'waiting' ||
-      rawRole === 'obs_overlay' ||
-      rawRole === 'embed_viewer'
-        ? rawRole
-        : 'participant';
+
+    // Verify Akun VZ access token BEFORE upgrading WebSocket (never trust raw client identity)
+    const rawAuthHeader = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
+    const bearerToken = rawAuthHeader.startsWith('Bearer ') ? rawAuthHeader.slice(7).trim() : '';
+    const queryToken = (reqUrl.searchParams.get('access_token') || '').trim();
+    const wsToken = bearerToken || queryToken;
+
+    let verifiedWsUser: VerifiedAuth0User | null = null;
+    if (wsToken && rawRole !== 'obs_overlay' && rawRole !== 'embed_viewer') {
+      verifiedWsUser = await verifyVzAccessTokenLocal(wsToken);
+      if (!verifiedWsUser) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    if (channelType === 'talk' && !verifiedWsUser) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    let isVerifiedOwner = false;
+    if (managedLink && rawRole !== 'obs_overlay' && rawRole !== 'embed_viewer') {
+      isVerifiedOwner = Boolean(
+        verifiedWsUser &&
+          matchesUserIdentity({ ownerSub: managedLink.ownerSub, ownerEmail: managedLink.ownerEmail }, verifiedWsUser)
+      );
+      const desc = toLinkDescriptor(managedLink);
+      if (!desc.isActive || desc.isExpired) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (desc.requiresAuth && !verifiedWsUser) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (desc.allowlistEnabled && !isVerifiedOwner) {
+        if (!verifiedWsUser || !matchesAllowlistIdentity(managedLink.allowedEmails, verifiedWsUser)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+    }
+
+    const name = (verifiedWsUser?.name || requestedName || 'Peserta').slice(0, 80);
+    const defaultJoinRole: ServerPeerRole = channelType === 'cast' ? 'listener' : 'participant';
+    let role: ServerPeerRole = defaultJoinRole;
+    if (rawRole === 'obs_overlay' || rawRole === 'embed_viewer') {
+      role = rawRole;
+    } else if (isVerifiedOwner) {
+      role =
+        rawRole === 'host' ||
+        rawRole === 'moderator' ||
+        rawRole === 'collaborator' ||
+        rawRole === 'speaker'
+          ? rawRole
+          : 'host';
+    } else if (!managedLink && verifiedWsUser && (rawRole === 'host' || rawRole === 'speaker')) {
+      role = rawRole;
+    } else if (rawRole === 'waiting') {
+      role = 'waiting';
+    } else if (managedLink?.waitingRoomEnabled && !isVerifiedOwner) {
+      role = 'waiting';
+    } else if (channelType === 'cast' && rawRole === 'speaker' && !managedLink) {
+      role = 'speaker';
+    } else {
+      role = defaultJoinRole;
+    }
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       const channelKey = getChannelKey(channelType, channelId);

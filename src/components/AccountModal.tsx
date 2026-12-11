@@ -80,7 +80,7 @@ export function AccountModal({
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-[#232732]">
           <div>
             <h2 id="account-modal-title" className="font-display text-base font-semibold">
-              MyAccount · Akun vz.gay
+              Akun VZ · Ekosistem vz.gay
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
               {config.domain}
@@ -97,7 +97,7 @@ export function AccountModal({
         </div>
 
         <div className="p-6 space-y-6">
-          {/* Official Auth0 Identity Card */}
+          {/* Akun VZ Identity Card */}
           {isLoading ? (
             <div className="py-4 text-sm text-slate-500 dark:text-slate-400">
               Memeriksa sesi masuk...
@@ -136,16 +136,27 @@ export function AccountModal({
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenDashboard();
-                }}
-                className="w-full py-2 px-4 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
-              >
-                Buka Dashboard Kelola Tautan & Akses
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenDashboard();
+                  }}
+                  className="w-full py-2 px-3.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer"
+                >
+                  Kelola Tautan & Akses
+                </button>
+                <a
+                  href={config.myAccountUrl || 'https://myaccount.vz.gay'}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-[#2A303E] text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1A1E28] transition-colors"
+                >
+                  <span>Kelola Akun VZ</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
             </div>
           ) : (
             <div className="space-y-4 pb-5 border-b border-slate-200 dark:border-[#232732]">
@@ -191,7 +202,7 @@ export function AccountModal({
               <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
                 {lang === 'id' ? 'Tema Tampilan' : 'Appearance'}
               </p>
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0D11] border border-slate-200 dark:border-[#232732]">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0D11] border border-slate-200 dark:border-[#232732]">
                 {themes.map((t) => {
                   const Icon = t.icon;
                   return (
@@ -199,14 +210,14 @@ export function AccountModal({
                       key={t.id}
                       type="button"
                       onClick={() => setTheme(t.id)}
-                      className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                      className={`inline-flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer min-w-0 ${
                         theme === t.id
                           ? 'bg-white dark:bg-[#1A1E28] text-slate-900 dark:text-white'
                           : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{t.label}</span>
+                      <Icon className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{t.label}</span>
                     </button>
                   );
                 })}
@@ -292,17 +303,27 @@ export function AccountModal({
           <div className="flex items-center justify-between pt-4 border-t border-slate-200 dark:border-[#232732] text-xs text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-blue-500" />
-              <span>Single Sign-On Ekosistem vz.gay</span>
+              <span>Akun VZ Terpadu</span>
             </span>
-            <a
-              href="https://vz.gay/services"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
-            >
-              <span>Portal vz.gay</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
+            <div className="flex items-center gap-3">
+              <a
+                href={config.myAccountUrl || 'https://myaccount.vz.gay'}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 font-medium"
+              >
+                <span>Kelola Akun VZ</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+              <a
+                href="https://vz.gay/services"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:underline whitespace-nowrap shrink-0"
+              >
+                <span>Portal vz.gay</span>
+              </a>
+            </div>
           </div>
         </div>
       </div>

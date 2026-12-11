@@ -416,10 +416,7 @@ export const EmbedCodeGeneratorPanel: React.FC<EmbedCodeGeneratorPanelProps> = (
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-indigo-800 dark:text-indigo-300">
-              Kebijakan Domain Global Developer (Cloudflare Workers Secrets / Vars)
-            </span>
-            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-              EMBED_ALLOWED_DOMAINS · EMBED_DISALLOWED_DOMAINS
+              Kebijakan Domain Global Server
             </span>
           </div>
           {devPolicy && (devPolicy.hasGlobalAllowlist || devPolicy.hasGlobalDisallowlist) ? (
@@ -430,23 +427,20 @@ export const EmbedCodeGeneratorPanel: React.FC<EmbedCodeGeneratorPanelProps> = (
                   <code className="font-mono text-[10px] px-1 py-0.5 rounded bg-white/80 dark:bg-slate-900">
                     {devPolicy.globalAllowedDomains.join(', ')}
                   </code>{' '}
-                  yang diizinkan oleh developer untuk menyematkan konten ini.
+                  yang diizinkan oleh administrator untuk menyematkan konten ini.
                 </p>
               )}
               {devPolicy.hasGlobalDisallowlist && (
                 <p>
                   <strong>Disallowlist Global Aktif:</strong> {devPolicy.globalDisallowedCount} pola domain diblokir
-                  secara global oleh administrator/developer melalui Cloudflare Workers Secret (tidak dapat dibuka oleh
-                  pengaturan tautan individu).
+                  secara global oleh administrator (tidak dapat dibuka oleh pengaturan tautan individu).
                 </p>
               )}
             </div>
           ) : (
             <p className="text-slate-600 dark:text-slate-400">
-              Belum ada pembatasan domain global di server. Developer dapat mengaturnya kapan saja melalui Cloudflare
-              Workers Secrets (<code className="font-mono text-[10px]">EMBED_ALLOWED_DOMAINS</code> /{' '}
-              <code className="font-mono text-[10px]">EMBED_DISALLOWED_DOMAINS</code>), sedangkan Anda tetap bebas
-              mengatur allowlist per tautan dan token <code className="font-mono text-[10px]">?embed_key=</code> di bawah.
+              Belum ada pembatasan domain global di server. Anda tetap bebas mengatur allowlist per tautan dan token{' '}
+              <code className="font-mono text-[10px]">?embed_key=</code> di bawah.
             </p>
           )}
         </div>

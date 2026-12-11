@@ -59,7 +59,7 @@ interface VzTalkViewProps {
 }
 
 export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
-  const { user, isAuthenticated, isLoading: authLoading, login, signup, authFetch } = useAuth0Vz();
+  const { user, isAuthenticated, isLoading: authLoading, login, signup, getAccessToken, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
 
   const initialTalkId = initialCallCode ? normalizeTalkIdCode(initialCallCode.split('?')[0]) : null;
@@ -252,8 +252,14 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
         // Web Crypto unavailable in insecure context
       }
 
+      const accessToken = await getAccessToken();
+      if (!accessToken) {
+        setDialError('Sesi Akun VZ kedaluwarsa. Silakan masuk kembali sebelum memulai panggilan.');
+        setActiveCallCode(null);
+        return;
+      }
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws/talk/${encodeURIComponent(code)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(user.name)}`;
+      const wsUrl = `${proto}//${window.location.host}/ws/talk/${encodeURIComponent(code)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(user.name)}&access_token=${encodeURIComponent(accessToken)}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -563,8 +569,8 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
 
           <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
             Demi kenyamanan dan keamanan panggilan personal, <strong className="text-slate-900 dark:text-white">VZ Talk</strong>{' '}
-            mewajibkan penelpon dan penerima sama-sama masuk menggunakan akun{' '}
-            <span className="font-medium text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</span>. Kamera dan
+            mewajibkan penelpon dan penerima sama-sama masuk menggunakan{' '}
+            <span className="font-medium text-slate-900 dark:text-white">Akun VZ</span>. Kamera dan
             mikrofon tetap nonaktif sampai Anda menyalakannya secara manual.
           </p>
 
@@ -575,7 +581,7 @@ export function VzTalkView({ initialCallCode, onNavigate }: VzTalkViewProps) {
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
-              <span>Masuk dengan Akun vz.gay</span>
+              <span>Masuk dengan Akun VZ</span>
             </button>
             <button
               type="button"

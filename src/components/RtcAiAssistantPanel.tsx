@@ -337,12 +337,12 @@ export function RtcAiAssistantPanel({
 
   const syncLabel =
     syncState === 'synced_d1'
-      ? 'Tersinkron DB_AI'
+      ? 'Tersinkron Cloud'
       : syncState === 'syncing'
-        ? 'Menyinkronkan DB_AI...'
+        ? 'Menyinkronkan...'
         : syncState === 'local_fallback'
-          ? 'Cache Lokal (DB_AI siap)'
-          : 'Lokal Tamu · Auto-sync saat login';
+          ? 'Tersimpan di Perangkat'
+          : 'Tamu · Sinkron saat masuk Akun VZ';
 
   return (
     <div
@@ -413,7 +413,7 @@ export function RtcAiAssistantPanel({
               onChange={(e) => setModel(e.target.value)}
               className="px-2 py-1 rounded-md border border-slate-200 dark:border-[#2A3040] bg-white dark:bg-[#11141B] text-[11px] font-mono text-slate-800 dark:text-slate-200 max-w-[205px]"
             >
-              <optgroup label="Workers AI (Cepat)">
+              <optgroup label="Model Cepat VZ">
                 {CF_MODELS.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
@@ -816,7 +816,7 @@ export function RtcAiAssistantPanel({
                           }
                         >
                           {msg.meta.cached
-                            ? `Cache ${msg.meta.cacheNamespace || 'RTC_AI_KV'} (0 Neuron)`
+                            ? 'Cache Cepat'
                             : 'Langsung'}
                         </strong>
                       </span>
@@ -827,11 +827,11 @@ export function RtcAiAssistantPanel({
                           onClick={() =>
                             void executeTask(msg.task || activeTask, activeMessages[index - 1]?.content || customPrompt, true, activeActionKey)
                           }
-                          title="Segarkan tanpa Cache KV"
+                          title="Buat ulang jawaban baru"
                           className="inline-flex items-center gap-1 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
                         >
                           <RefreshCw className="w-3 h-3" />
-                          <span>Bypass KV</span>
+                          <span>Segarkan</span>
                         </button>
                       )}
                     </div>

@@ -476,7 +476,7 @@ export function AccessGate({
           </div>
         )}
 
-        {/* Auth0 Required Wall (Talk 1:1 Duo Rule, or Private SSO-Only / Email Allowlist) */}
+        {/* Akun VZ Required Wall (Talk 1:1, or Private SSO-Only / Email Allowlist) */}
         {descriptor.requiresAuth && !isAuthenticated ? (
           <div className="space-y-4">
             <div className="rounded-xl border border-blue-200 dark:border-blue-500/25 bg-blue-50/70 dark:bg-blue-500/10 p-4 space-y-1.5">
@@ -484,18 +484,18 @@ export function AccessGate({
                 <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>
                   {service === 'talk'
-                    ? 'Masuk dengan Akun vz.gay untuk Panggilan 1:1'
+                    ? 'Masuk dengan Akun VZ untuk Panggilan 1:1'
                     : descriptor.allowlistEnabled
-                      ? 'Akses Khusus Daftar Undangan (Email SSO atau VZ Talk ID)'
-                      : 'Wajib Masuk dengan Akun vz.gay'}
+                      ? 'Akses Khusus Daftar Undangan (Email Akun VZ atau VZ Talk ID)'
+                      : 'Wajib Masuk dengan Akun VZ'}
                 </span>
               </div>
               <p className="text-xs text-blue-700/90 dark:text-blue-200/80 leading-relaxed">
                 {service === 'talk'
-                  ? 'Demi privasi panggilan personal, VZ Talk mewajibkan penelpon dan penerima sama-sama masuk menggunakan akun vz.gay (Auth0 SSO).'
+                  ? 'Demi privasi panggilan personal, VZ Talk mewajibkan penelpon dan penerima sama-sama masuk menggunakan Akun VZ.'
                   : descriptor.allowlistEnabled
-                    ? 'Penyelenggara membatasi tautan ini hanya untuk akun vz.gay yang Email SSO atau salah satu VZ Talk ID aktifnya terdaftar di daftar undangan.'
-                    : 'Tautan pribadi ini tidak menggunakan kode PIN tamu dan mewajibkan login Auth0 SSO.'}
+                    ? 'Penyelenggara membatasi tautan ini hanya untuk Akun VZ yang email atau salah satu VZ Talk ID aktifnya terdaftar di daftar undangan.'
+                    : 'Tautan pribadi ini tidak menggunakan kode PIN tamu dan mewajibkan masuk dengan Akun VZ.'}
               </p>
             </div>
 
@@ -506,7 +506,7 @@ export function AccessGate({
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
-                <span>Masuk dengan Auth0</span>
+                <span>Masuk dengan Akun VZ</span>
               </button>
               <button
                 type="button"

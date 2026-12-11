@@ -173,8 +173,8 @@ export function evaluateLinkAccess(
       allowed: false,
       reason:
         spec.service === 'talk'
-          ? 'Panggilan 1:1 VZ Talk mewajibkan login akun vz.gay (Auth0 SSO) untuk kedua pihak.'
-          : 'Tautan pribadi ini mewajibkan login akun vz.gay (Auth0 SSO).',
+          ? 'Panggilan 1:1 VZ Talk mewajibkan masuk dengan Akun VZ untuk kedua pihak.'
+          : 'Tautan pribadi ini mewajibkan masuk dengan Akun VZ.',
     };
   }
 

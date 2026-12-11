@@ -13,7 +13,6 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@auth0/auth0-react": "^2.31.0",
     "@google/genai": "^3.8.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/ws": "^8.18.2",

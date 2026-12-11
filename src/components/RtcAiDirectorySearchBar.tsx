@@ -169,7 +169,7 @@ export function RtcAiDirectorySearchBar({
             <span className="text-slate-500 dark:text-slate-400 font-normal">{contextLabel}</span>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            Temukan episode podcast atau ruang publik secara instan menggunakan model cepat dengan Cache RTC_AI_KV 10 menit.
+            Temukan episode podcast atau ruang publik secara instan menggunakan asisten pencarian cepat.
           </p>
         </div>
 
@@ -184,7 +184,7 @@ export function RtcAiDirectorySearchBar({
             onChange={(e) => setModel(e.target.value)}
             className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#2A3040] bg-slate-50 dark:bg-[#0D1017] text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 max-w-[230px]"
           >
-            <optgroup label="Cloudflare Workers AI (Cepat & Hemat)">
+            <optgroup label="Model Cepat VZ (Hemat & Responsif)">
               {CF_MODELS.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
@@ -231,7 +231,7 @@ export function RtcAiDirectorySearchBar({
               disabled={loading || !query.trim()}
               onClick={() => void runSearch(query, true)}
               data-testid="rtc-ai-directory-bypass-btn"
-              title="Muat ulang inferensi tanpa Cache KV"
+              title="Muat ulang pencarian langsung"
               className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-slate-200 dark:border-[#2A3040] text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#191E2A] disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -279,7 +279,7 @@ export function RtcAiDirectorySearchBar({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="text-slate-800 dark:text-slate-200 font-semibold">{result.model}</span>
               <span aria-hidden="true">·</span>
-              <span>{result.provider === 'workers-ai' ? 'Cloudflare Workers AI' : 'Google Gemini Server'}</span>
+              <span>{result.provider === 'workers-ai' ? 'Model Cepat VZ' : 'Gemini / Gemma Lite'}</span>
               <span aria-hidden="true">·</span>
               <span>{result.latencyMs} ms</span>
               <span aria-hidden="true">·</span>
@@ -290,7 +290,7 @@ export function RtcAiDirectorySearchBar({
                     : 'text-blue-600 dark:text-blue-400'
                 }
               >
-                {result.cached ? 'Cache RTC_AI_KV (0 Neuron)' : `Inferensi Langsung · TTL ${result.cacheTtlSec} dtk`}
+                {result.cached ? 'Cache Cepat' : 'Langsung'}
               </span>
             </div>
           </div>

@@ -11,14 +11,14 @@ const RELEASES = [
     date: 'Desember 2026',
     status: 'Versi Pengembangan Aktif',
     summary:
-      'Ikon vektor asli per subdomain (Talk, Room, Cast & Hub), paket penuh SSR SEO + JSON-LD + indeksasi AI Crawler (llms.txt & llvm.txt), pertahanan Auth0 SSO di memori, serta manajemen pembebasan RAM browser adaptif.',
+      'Ikon vektor asli per subdomain (Talk, Room, Cast & Hub), paket penuh SSR SEO + JSON-LD + indeksasi AI Crawler (llms.txt & llvm.txt), autentikasi Akun VZ berbasis PKCE di memori, serta manajemen pembebasan RAM browser adaptif.',
     changes: [
       'Ikon vektor asli (favicon tab browser, apple-touch-icon maskable, manifest PWA per subdomain, dan kartu OpenGraph 1200×630) di atas gradien warna khas talk.vz.gay, room.vz.gay, cast.vz.gay, dan rtc.vz.gay.',
       'Optimasi SSR SEO & Schema.org JSON-LD (SoftwareApplication, BreadcrumbList, PodcastSeries, PodcastEpisode) beserta hreflang id-ID/en-US, sitemap.xml lintas subdomain, dan X-Robots-Tag.',
       'Dukungan penuh AI Crawler Indexing melalui robots.txt terarah serta endpoint /llms.txt, /llms-full.txt, /llvm.txt, dan /llvm-full.txt.',
-      'Penguatan pertahanan Auth0 SSO: token akses disimpan di memori runtime (memoryTokenRef), sanitasi ketat returnTo same-origin anti open-redirect, normalisasi email SSO, dan pembersihan transaksi PKCE kedaluwarsa.',
+      'Migrasi penuh ke Akun VZ (accounts.vz.gay) dengan PKCE S256, token akses tersimpan aman di memori sesi, sanitasi redirect same-origin, verifikasi koneksi real-time di server, serta tautan langsung Kelola Akun VZ ke myaccount.vz.gay.',
       'Manajemen RAM & Garbage Collection adaptif: deteksi otomatis kapasitas perangkat (LRU cache 2–10 item) serta pelepasan deterministik MediaStreamTrack, RTCPeerConnection, AudioContext, dan ObjectURL saat berpindah tab atau menutup sesi.',
-      'Proteksi anti-reuse slug (tombstone) dengan pemulihan khusus pemilik asli terverifikasi SSO di tab Riwayat Slug Saya (Recycle Bin) dan respons 404 netral untuk tautan yang dicabut.',
+      'Proteksi anti-reuse slug (tombstone) dengan pemulihan khusus pemilik asli terverifikasi Akun VZ di tab Riwayat Slug Saya (Recycle Bin) dan respons 404 netral untuk tautan yang dicabut.',
     ],
   },
   {
@@ -26,12 +26,12 @@ const RELEASES = [
     date: 'Desember 2026',
     status: 'Rilis Sebelumnya',
     summary:
-      'Pembaruan menyeluruh autentikasi Auth0 SSO resmi, Dashboard Manajemen Tautan & Kontrol Akses Hybrid, privasi kamera/mikrofon opt-in, serta perapian navigasi per subdomain.',
+      'Pembaruan menyeluruh autentikasi Akun VZ terpadu, Dashboard Manajemen Tautan & Kontrol Akses Hybrid, privasi kamera/mikrofon opt-in, serta perapian navigasi per subdomain.',
     changes: [
-      'Integrasi penuh Auth0 React SDK resmi (accounts.vz.gay) untuk masuk, daftar akun baru, dan keluar sesi terpusat.',
+      'Integrasi autentikasi terpusat Akun VZ (accounts.vz.gay) untuk masuk, daftar akun baru, dan keluar sesi lintas layanan.',
       'Dashboard Kelola Tautan (/dashboard) khusus pengguna login untuk membuat, menyunting, menonaktifkan, dan menghapus tautan talk.vz.gay, room.vz.gay, serta cast.vz.gay.',
-      'Kontrol akses hybrid (Publik Terindeks, Tidak Publik / Unlisted, dan Pribadi dengan PIN Tamu, Ruang Tunggu Host real-time, maupun Allowlist Email SSO).',
-      'Aturan privasi ketat untuk VZ Talk 1:1 (wajib login kedua pihak) dan penerbitan/siaran VZ Cast (wajib login SSO; mendengarkan & menjelajahi direktori publik tetap terbuka untuk semua).',
+      'Kontrol akses hybrid (Publik Terindeks, Tidak Publik / Unlisted, dan Pribadi dengan PIN Tamu, Ruang Tunggu Host real-time, maupun Allowlist Email Akun VZ).',
+      'Aturan privasi ketat untuk VZ Talk 1:1 (wajib login kedua pihak) dan penerbitan/siaran VZ Cast (wajib login Akun VZ; mendengarkan & menjelajahi direktori publik tetap terbuka untuk semua).',
       'Privasi kamera & mikrofon opt-in penuh: browser tidak pernah meminta izin perangkat otomatis saat halaman dibuka atau baru masuk ke ruang.',
       'Pemisahan penuh tampilan pengguna dari catatan teknis internal serta penambahan halaman Panduan Penggunaan dan Changelog.',
     ],

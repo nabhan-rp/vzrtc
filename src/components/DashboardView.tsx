@@ -578,7 +578,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
     );
   }
 
-  // Strictly require Auth0 SSO for Dashboard Link Management
+  // Strictly require Akun VZ for Dashboard Link Management
   if (!isAuthenticated || !user) {
     return (
       <div className="max-w-[1000px] mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-8">
@@ -592,7 +592,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               Dashboard Kelola Tautan &amp; Kontrol Akses
             </h1>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed">
-              Masuk dengan akun <span className="font-medium text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</span>{' '}
+              Masuk dengan <span className="font-medium text-slate-900 dark:text-white">Akun VZ</span>{' '}
               untuk membuat tautan ber-slug acak 8 karakter <em>case-sensitive</em> maupun slug kustom pada{' '}
               <span className="font-mono text-xs">talk.vz.gay</span>,{' '}
               <span className="font-mono text-xs">room.vz.gay</span>, dan{' '}
@@ -608,7 +608,7 @@ export function DashboardView({ onOpenLink, onNavigate }: DashboardViewProps) {
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
-              <span>Masuk dengan Akun vz.gay</span>
+              <span>Masuk dengan Akun VZ</span>
             </button>
             <button
               type="button"

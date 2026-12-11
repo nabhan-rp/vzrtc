@@ -20,78 +20,78 @@ export const DEFAULT_RTC_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 export const RTC_AI_CACHE_TTL_SEC = 600; // 10 minutes edge KV cache
 
 export const RTC_AI_MODELS: readonly RtcAiModelOption[] = [
-  // Cloudflare Workers AI — Fast & Neuron-Efficient (Default)
+  // Fast Edge Models — Default
   {
     id: '@cf/meta/llama-3.1-8b-instruct-fast',
     label: 'Llama 3.1 8B Fast',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
-    speedNote: 'Default · Sangat cepat & hemat kuota neuron',
+    providerLabel: 'Model Cepat VZ',
+    speedNote: 'Default · Sangat cepat & ringan',
     isDefault: true,
   },
   {
     id: '@cf/google/gemma-3-12b-it',
     label: 'Gemma 3 12B Instruct',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
+    providerLabel: 'Model Cepat VZ',
     speedNote: 'Bahasa Indonesia alami & ringkasan rapi',
   },
   {
     id: '@cf/google/gemma-7b-it-lora',
     label: 'Gemma 7B Instruct',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
+    providerLabel: 'Model Cepat VZ',
     speedNote: 'Ringan & respons cepat',
   },
   {
     id: '@cf/meta/llama-3.2-3b-instruct',
     label: 'Llama 3.2 3B Instruct',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
+    providerLabel: 'Model Cepat VZ',
     speedNote: 'Ultra ringan · latensi terendah',
   },
   {
     id: '@cf/mistral/mistral-7b-instruct-v0.2',
     label: 'Mistral 7B v0.2',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
+    providerLabel: 'Model Cepat VZ',
     speedNote: 'Terstruktur untuk notula & poin',
   },
   {
     id: '@cf/qwen/qwen1.5-7b-chat-awq',
     label: 'Qwen 1.5 7B Chat',
     provider: 'workers-ai',
-    providerLabel: 'Cloudflare Workers AI',
+    providerLabel: 'Model Cepat VZ',
     speedNote: 'Multibahasa cepat & ringkas',
   },
-  // Google Gemini / Gemma Lite Server (GEMINI_API_KEY)
+  // Gemini / Gemma Lite
   {
     id: 'gemini-3.1-flash-lite',
     label: 'Gemini 3.1 Flash Lite',
     provider: 'gemini-server',
-    providerLabel: 'Google Gemini Server',
+    providerLabel: 'Gemini / Gemma Lite',
     speedNote: 'Cepat, akurat & konteks panjang',
   },
   {
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash Lite',
     provider: 'gemini-server',
-    providerLabel: 'Google Gemini Server',
+    providerLabel: 'Gemini / Gemma Lite',
     speedNote: 'Ringan & stabil untuk ringkasan cepat',
   },
   {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Flash',
     provider: 'gemini-server',
-    providerLabel: 'Google Gemini Server',
+    providerLabel: 'Gemini / Gemma Lite',
     speedNote: 'Ringkasan & struktur tercepat generasi baru',
   },
   {
     id: 'gemma-3-12b-it',
-    label: 'Gemma 3 12B (Server)',
+    label: 'Gemma 3 12B (Lite)',
     provider: 'gemini-server',
-    providerLabel: 'Google Gemini Server',
-    speedNote: 'Model terbuka ringan via API server',
+    providerLabel: 'Gemini / Gemma Lite',
+    speedNote: 'Model terbuka ringan',
   },
 ] as const;
 

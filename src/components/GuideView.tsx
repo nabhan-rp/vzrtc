@@ -524,7 +524,7 @@ export function GuideView({ onNavigate }: GuideViewProps) {
           </div>
         </div>
 
-        {/* Developer Global Allowlist & Disallowlist via Cloudflare Workers Secrets */}
+        {/* Kebijakan Keamanan Domain Global */}
         <div
           data-testid="guide-web-embed-dev-secrets"
           className="rounded-xl border border-slate-200 dark:border-[#232732] bg-slate-50/80 dark:bg-[#0D1017] p-4 space-y-2.5"
@@ -532,45 +532,37 @@ export function GuideView({ onNavigate }: GuideViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
               <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              <span>Kebijakan Domain Global oleh Developer (Cloudflare Workers Secrets / Vars)</span>
+              <span>Kebijakan Keamanan Domain Global oleh Pengelola</span>
             </div>
             <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              Prioritas Tertinggi di Edge Worker
+              Prioritas Tertinggi di Server
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            Selain pengaturan per tautan oleh pembuat link, developer/administrator dapat menetapkan{' '}
-            <strong>allowlist global</strong> maupun <strong>disallowlist (blocklist) global</strong> secara terpusat di{' '}
-            <strong>Cloudflare Workers Secrets</strong> (atau <code className="font-mono text-[11px]">[vars]</code> di{' '}
-            <code className="font-mono text-[11px]">wrangler.toml</code> / <code className="font-mono text-[11px]">.env</code>).
-            Daftar blokir developer selalu menang atas pengaturan tautan individu dan diterapkan pada header{' '}
-            <code className="font-mono text-[11px]">Content-Security-Policy: frame-ancestors</code>, endpoint verifikasi embed,
-            serta koneksi WebSocket penonton.
+            Selain pengaturan per tautan oleh pembuat link, pengelola platform dapat menetapkan{' '}
+            <strong>daftar domain izinkan global</strong> maupun <strong>daftar blokir global</strong> secara terpusat di
+            konfigurasi keamanan server. Daftar blokir selalu memiliki prioritas tertinggi dan diterapkan pada header{' '}
+            <code className="font-mono text-[11px]">Content-Security-Policy: frame-ancestors</code>, verifikasi sematan,
+            serta koneksi penonton.
           </p>
           <div className="grid sm:grid-cols-2 gap-3 pt-1">
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] p-3 space-y-1">
-              <div className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
-                EMBED_ALLOWED_DOMAINS
+              <div className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                Daftar Domain Diizinkan Global
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                Opsional. Jika diisi (mis. <code className="font-mono">portal.kampus.ac.id, *.komunitas.id</code>),
-                hanya domain dalam daftar ini yang pernah diizinkan menyematkan iframe VZ RTC secara global.
+                Opsional. Jika diaktifkan (mis. <code className="font-mono">portal.kampus.ac.id, *.komunitas.id</code>),
+                hanya situs dalam daftar ini yang diizinkan menyematkan pemutar VZ RTC secara global.
               </p>
-              <code className="block font-mono text-[10px] text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900 rounded px-2 py-1 overflow-x-auto">
-                npx wrangler secret put EMBED_ALLOWED_DOMAINS
-              </code>
             </div>
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11141B] p-3 space-y-1">
-              <div className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
-                EMBED_DISALLOWED_DOMAINS
+              <div className="text-xs font-bold text-rose-700 dark:text-rose-400">
+                Daftar Domain Diblokir Global
               </div>
               <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                Opsional. Domain yang masuk daftar blokir ini (mis. <code className="font-mono">spam.example, *.mirror.net</code>)
-                selalu ditolak (HTTP 403) dan tidak akan diekspos ke publik.
+                Opsional. Situs yang masuk daftar blokir (mis. <code className="font-mono">spam.example, *.mirror.net</code>)
+                selalu ditolak secara otomatis dan tidak pernah ditampilkan ke publik.
               </p>
-              <code className="block font-mono text-[10px] text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-900 rounded px-2 py-1 overflow-x-auto">
-                npx wrangler secret put EMBED_DISALLOWED_DOMAINS
-              </code>
             </div>
           </div>
         </div>
@@ -619,12 +611,11 @@ export function GuideView({ onNavigate }: GuideViewProps) {
           <div className="rounded-xl border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#11141B] p-5 space-y-2.5">
             <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
               <Sparkles className="w-4 h-4 text-blue-500" />
-              <span>Asisten AI Multi-Percakapan (DB_AI Terisolasi + Cache RTC_AI_KV)</span>
+              <span>Asisten AI Multi-Percakapan &amp; Cache Cepat</span>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              VZ RTC menempatkan asisten <strong>10 model cepat</strong> (default Workers AI{' '}
-              <code className="font-mono">@cf/meta/llama-3.1-8b-instruct-fast</code> &amp; Gemini/Gemma Lite) langsung
-              di dalam layanan aktif dengan <strong>Cache Khusus RTC_AI_KV 10 menit (0 Neuron)</strong> dan fitur{' '}
+              VZ RTC menempatkan asisten <strong>10 model cepat</strong> langsung di dalam layanan aktif dengan{' '}
+              <strong>cache respons 10 menit</strong> dan fitur{' '}
               <strong>Multi-Percakapan</strong> (<em>+ Chat Baru, Riwayat, Pin, Ubah Nama, Hapus, Balas Kutipan / Quote
               Reply,</em> serta <em>Optimasi Memori 16 Pesan</em>):
             </p>
@@ -643,9 +634,8 @@ export function GuideView({ onNavigate }: GuideViewProps) {
                 halaman pemutar rekaman.
               </li>
               <li>
-                <strong>Sinkronisasi Hibrida Tamu-ke-SSO (<code className="font-mono">vz_rtc_ai_db</code>)</strong>:
-                riwayat tamu disimpan lokal di perangkat (hemat kuota D1) lalu otomatis disinkronkan ke database D1
-                terisolasi <strong>DB_AI</strong> begitu pengguna login akun SSO <code className="font-mono">vz.gay</code>.
+                <strong>Sinkronisasi Riwayat Otomatis</strong>: riwayat tamu disimpan lokal di perangkat lalu otomatis
+                disinkronkan ke penyimpanan cloud terisolasi begitu Anda masuk dengan <strong>Akun VZ</strong>.
               </li>
             </ul>
             <p className="text-[11px] text-emerald-700 dark:text-emerald-400">

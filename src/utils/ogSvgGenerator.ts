@@ -32,7 +32,7 @@ export const RTC_APP_VISUAL_META: Record<RtcAppIdentity, RtcAppVisualMeta> = {
     label: 'VZ Talk',
     shortName: 'VZ Talk',
     domain: 'talk.vz.gay',
-    tagline: 'Panggilan Suara & Video 1:1 Privat · Auth0 SSO',
+    tagline: 'Panggilan Suara & Video 1:1 Privat · Akun VZ',
     color: '#2563EB',
     bg2: '#1D4ED8',
     accentLight: '#60A5FA',

@@ -151,7 +151,7 @@ export function VzCastView({
   onVisibilityChange,
   onNavigate,
 }: VzCastViewProps) {
-  const { user, isAuthenticated, lang, login, signup, authFetch } = useAuth0Vz();
+  const { user, isAuthenticated, lang, login, signup, getAccessToken, authFetch } = useAuth0Vz();
   const media = useOptInMedia();
   const [activeTab, setActiveTab] = useState<'episodes' | 'channels' | 'live'>(
     initialChannelHandle ? 'channels' : 'episodes'
@@ -880,7 +880,7 @@ export function VzCastView({
   }, [stopSpaceRecorderTracks]);
 
   const joinLiveSpace = useCallback(
-    (space: CastLiveSpace, asHost = false) => {
+    async (space: CastLiveSpace, asHost = false) => {
       wsRef.current?.close();
       media.stopAllDevices();
       setActiveSpace(space);
@@ -894,9 +894,11 @@ export function VzCastView({
       setActiveTab('live');
       vzAudioEngine.playChime('join');
 
+      const accessToken = await getAccessToken();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const initialRole: CastRole = asHost ? 'host' : 'listener';
-      const wsUrl = `${proto}//${window.location.host}/ws/cast/${encodeURIComponent(space.id)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(speakerDisplayName)}&role=${initialRole}`;
+      const tokenParam = accessToken ? `&access_token=${encodeURIComponent(accessToken)}` : '';
+      const wsUrl = `${proto}//${window.location.host}/ws/cast/${encodeURIComponent(space.id)}?clientId=${encodeURIComponent(clientIdRef.current)}&name=${encodeURIComponent(speakerDisplayName)}&role=${initialRole}${tokenParam}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -963,7 +965,7 @@ export function VzCastView({
         }
       };
     },
-    [media, speakerDisplayName]
+    [getAccessToken, media, speakerDisplayName]
   );
 
   const handleEndLiveSpace = async () => {
@@ -1028,7 +1030,7 @@ export function VzCastView({
         error?: string;
       };
       if (!upRes.ok || !upData.r2ObjectKey) {
-        setLiveRecorderNotice(upData.error || 'Gagal mengunggah rekaman ke R2 untuk episode.');
+        setLiveRecorderNotice(upData.error || 'Gagal mengunggah rekaman ke penyimpanan cloud untuk episode.');
         return;
       }
 
@@ -1511,7 +1513,7 @@ export function VzCastView({
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-400">
-                    Rekaman siaran live Anda masih tersimpan di memori browser (belum diunggah ke R2). Pilih{' '}
+                    Rekaman siaran live Anda masih tersimpan di memori browser (belum diunggah ke cloud). Pilih{' '}
                     <strong className="text-slate-900 dark:text-white">Simpan Rekaman Sekarang</strong> ke perangkat lokal (0 biaya cloud),{' '}
                     <strong className="text-slate-900 dark:text-white">Simpan ke Cloud Selama 7 Hari</strong>, atau{' '}
                     <strong className="text-slate-900 dark:text-white">Terbitkan sebagai Episode VZ Cast</strong>.
@@ -1536,14 +1538,14 @@ export function VzCastView({
               )}
 
               <div className="grid md:grid-cols-3 gap-3.5">
-                {/* 1. Local Device Download (0 R2 Cost) */}
+                {/* 1. Local Device Download (0 Cloud Cost) */}
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-500/5 p-3.5 flex flex-col justify-between space-y-3">
                   <div className="space-y-1">
                     <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                      1. Simpan ke Perangkat Lokal (0 Biaya R2)
+                      1. Simpan ke Perangkat Lokal (0 Biaya Cloud)
                     </span>
                     <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                      Unduh langsung berkas audio ke komputer/ponsel Anda tanpa menggunakan penyimpanan cloud R2.
+                      Unduh langsung berkas audio ke komputer/ponsel Anda tanpa menggunakan penyimpanan cloud.
                     </p>
                   </div>
                   <a
@@ -1655,7 +1657,7 @@ export function VzCastView({
                       3. Terbitkan sebagai Episode VZ Cast
                     </span>
                     <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                      Unggah ke R2 dan terbitkan sebagai episode on-demand dengan visibilitas{' '}
+                      Unggah ke penyimpanan cloud dan terbitkan sebagai episode on-demand dengan visibilitas{' '}
                       <strong className="font-mono">{pendingLiveRecording.spaceVisibility}</strong>.
                     </p>
                   </div>
@@ -2830,7 +2832,7 @@ export function VzCastView({
                 Siapa saja dapat menjelajahi Direktori Channel &amp; Podcast VZ Cast Publik tanpa login. Namun,
                 untuk membuat Channel dengan <span className="font-mono">@handle</span> sendiri, menerbitkan episode,
                 atau membuka siaran live baru, Anda wajib masuk dengan akun{' '}
-                <strong className="text-slate-900 dark:text-white">vz.gay (Auth0 SSO)</strong>. Satu akun SSO dapat
+                <strong className="text-slate-900 dark:text-white">Akun VZ</strong>. Satu akun dapat
                 memiliki banyak Channel yang terpisah dari nama pribadi Anda.
               </p>
             </div>
@@ -2842,7 +2844,7 @@ export function VzCastView({
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium cursor-pointer"
               >
                 <LogIn className="w-4 h-4" />
-                <span>Masuk dengan Auth0</span>
+                <span>Masuk dengan Akun VZ</span>
               </button>
               <button
                 type="button"

@@ -41,6 +41,9 @@ interface PeerAttachment {
   clientId: string;
   name: string;
   role: DoPeerRole;
+  verifiedSub?: string;
+  verifiedLegacySub?: string;
+  verifiedEmail?: string;
   embedInteractive?: boolean;
   talkIdBadge?: string;
   e2eePublicKeyJwk?: Record<string, unknown>;
@@ -175,9 +178,15 @@ abstract class BaseRealtimeRoomDO {
     }
 
     const clientId = url.searchParams.get('clientId') || crypto.randomUUID();
-    const name = (url.searchParams.get('name') || 'Peserta').slice(0, 80);
+    const verifiedSub = (request.headers.get('X-VZ-Verified-Sub') || '').trim() || undefined;
+    const verifiedLegacySub = (request.headers.get('X-VZ-Verified-Legacy-Sub') || '').trim() || undefined;
+    const verifiedEmail = (request.headers.get('X-VZ-Verified-Email') || '').trim() || undefined;
+    const verifiedName = (request.headers.get('X-VZ-Verified-Name') || '').trim();
+    const verifiedRoleHeader = (request.headers.get('X-VZ-Verified-Role') || '').trim();
+    const requestedName = (url.searchParams.get('name') || '').trim();
+    const name = (verifiedName || requestedName || 'Peserta').slice(0, 80);
     const talkIdBadge = url.searchParams.get('talkId') || undefined;
-    const rawRole = url.searchParams.get('role');
+    const rawRole = verifiedRoleHeader || url.searchParams.get('role');
     const role: DoPeerRole =
       rawRole === 'host' ||
       rawRole === 'moderator' ||
@@ -201,6 +210,9 @@ abstract class BaseRealtimeRoomDO {
       clientId,
       name,
       role,
+      verifiedSub,
+      verifiedLegacySub,
+      verifiedEmail,
       embedInteractive,
       talkIdBadge,
       meta: { micOn: false, camOn: false, handRaised: false },

@@ -153,6 +153,19 @@ import type {
   TalkIdRecord,
   TalkIdStyle,
 } from '../src/types/rtc';
+import {
+  VZ_ACCOUNTS_DEFAULT_CLIENT_ID,
+  VZ_ACCOUNTS_DEFAULT_ISSUER,
+  VZ_MYACCOUNT_URL,
+  buildIdentityCandidates,
+  buildRtcInternalUserSummaryPayload,
+  constantTimeEqualString,
+  decodeJwtPayloadUnsafe,
+  matchesAllowlistIdentity,
+  matchesUserIdentity,
+  normalizeEmailLower,
+  normalizeIssuerUrl,
+} from '../src/utils/vzAccountsAuth';
 
 export { TalkSignalingDO, ConferenceRoomDO, CastStageDO } from './durable-objects';
 
@@ -215,6 +228,7 @@ interface WorkersAiBinding {
 export interface Env {
   ASSETS: AssetsBinding;
   AI?: WorkersAiBinding;
+  VZACCOUNTS?: { fetch(req: Request): Promise<Response> };
   DB_MASTER: D1DatabaseBinding;
   DB_TALK: D1DatabaseBinding;
   DB_ROOM: D1DatabaseBinding;
@@ -227,9 +241,13 @@ export interface Env {
   ROOM_CONFERENCE: DurableObjectNamespaceBinding;
   CAST_STAGE: DurableObjectNamespaceBinding;
   RTC_MEDIA: R2BucketBinding;
-  AUTH0_DOMAIN: string;
-  AUTH0_CLIENT_ID: string;
-  AUTH0_AUDIENCE: string;
+  VZ_ACCOUNTS_ISSUER?: string;
+  VZ_ACCOUNTS_CLIENT_ID?: string;
+  MYACCOUNT_URL?: string;
+  INTERNAL_RPC_SECRET?: string;
+  AUTH0_DOMAIN?: string;
+  AUTH0_CLIENT_ID?: string;
+  AUTH0_AUDIENCE?: string;
   CALLS_APP_ID: string;
   CALLS_APP_SECRET: string;
   TURN_SERVICE_ID: string;
@@ -243,8 +261,11 @@ export interface Env {
 
 interface VerifiedAuth0Profile {
   sub: string;
+  legacyAuth0Sub?: string | null;
   email: string;
+  vzMail?: string | null;
   name: string;
+  preferredUsername?: string;
   picture?: string;
 }
 
@@ -359,14 +380,26 @@ function mapTalkIdRow(row: WorkerTalkIdRow): TalkIdRecord {
   };
 }
 
-async function getActiveTalkIdsForOwner(env: Env, ownerSub: string): Promise<string[]> {
-  if (!env.DB_TALK || !ownerSub) return [];
+async function getActiveTalkIdsForOwner(
+  env: Env,
+  ownerOrIdentity: string | { sub: string; legacyAuth0Sub?: string | null }
+): Promise<string[]> {
+  if (!env.DB_TALK || !ownerOrIdentity) return [];
+  const subs =
+    typeof ownerOrIdentity === 'string'
+      ? [ownerOrIdentity]
+      : buildIdentityCandidates({
+          vzSub: ownerOrIdentity.sub,
+          legacyAuth0Sub: ownerOrIdentity.legacyAuth0Sub,
+        }).subs;
+  if (subs.length === 0) return [];
   try {
     await ensureTalkIdsTable(env.DB_TALK);
+    const placeholders = subs.map(() => '?').join(', ');
     const { results } = await env.DB_TALK.prepare(
-      `SELECT normalized_code FROM talk_ids WHERE owner_sub = ? AND status = 'active'`
+      `SELECT normalized_code FROM talk_ids WHERE owner_sub IN (${placeholders}) AND status = 'active'`
     )
-      .bind(ownerSub)
+      .bind(...subs)
       .all<{ normalized_code: string }>();
     return results.map((r) => r.normalized_code).filter(Boolean);
   } catch {
@@ -782,64 +815,527 @@ function resolveR2BaseUrl(env: Env): string {
   ).replace(/\/+$/, '');
 }
 
+function resolveVzAccountsIssuer(env: Env): string {
+  if (env.VZ_ACCOUNTS_ISSUER && env.VZ_ACCOUNTS_ISSUER.trim()) {
+    return normalizeIssuerUrl(env.VZ_ACCOUNTS_ISSUER);
+  }
+  if (env.AUTH0_DOMAIN && env.AUTH0_DOMAIN.trim()) {
+    const raw = env.AUTH0_DOMAIN.trim();
+    return normalizeIssuerUrl(raw.startsWith('http') ? raw : `https://${raw}`);
+  }
+  return VZ_ACCOUNTS_DEFAULT_ISSUER;
+}
+
+function resolveVzAccountsClientId(env: Env): string {
+  return (env.VZ_ACCOUNTS_CLIENT_ID || VZ_ACCOUNTS_DEFAULT_CLIENT_ID).trim() || VZ_ACCOUNTS_DEFAULT_CLIENT_ID;
+}
+
+async function fetchFromVzAccounts(env: Env, pathAndQuery: string, init?: RequestInit): Promise<Response> {
+  const issuer = resolveVzAccountsIssuer(env);
+  const targetUrl = `${issuer}${pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`}`;
+  if (env.VZACCOUNTS) {
+    return env.VZACCOUNTS.fetch(new Request(targetUrl, init));
+  }
+  return fetch(targetUrl, init);
+}
+
+interface JwksKeyLike {
+  kid?: string;
+  kty?: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+  alg?: string;
+  use?: string;
+}
+
+let cachedJwksMemory: { issuer: string; keys: JwksKeyLike[]; expiresAt: number } | null = null;
+
+async function verifyEs256JwtWithJwks(token: string, env: Env): Promise<Record<string, unknown> | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'ES256') return null;
+    const payload = decodeJwtPayloadUnsafe(token);
+    if (!payload || typeof payload.sub !== 'string' || !payload.sub) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp === 'number' && payload.exp < nowSec - 15) return null;
+
+    const issuer = resolveVzAccountsIssuer(env);
+    if (typeof payload.iss === 'string' && normalizeIssuerUrl(payload.iss) !== issuer) return null;
+
+    let keys: JwksKeyLike[] = [];
+    if (cachedJwksMemory && cachedJwksMemory.issuer === issuer && cachedJwksMemory.expiresAt > Date.now()) {
+      keys = cachedJwksMemory.keys;
+    } else {
+      const jwksRes = await fetchFromVzAccounts(env, '/.well-known/jwks.json', { method: 'GET' });
+      if (!jwksRes.ok) return null;
+      const jwksJson = (await jwksRes.json()) as { keys?: JwksKeyLike[] };
+      keys = Array.isArray(jwksJson.keys) ? jwksJson.keys : [];
+      cachedJwksMemory = { issuer, keys, expiresAt: Date.now() + 10 * 60 * 1000 };
+    }
+
+    const matchingKeys = keys.filter(
+      (k) => k.kty === 'EC' && k.crv === 'P-256' && (!header.kid || !k.kid || k.kid === header.kid)
+    );
+    if (matchingKeys.length === 0) return null;
+
+    const dataBytes = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const sigBytes = Uint8Array.from(Buffer.from(sigB64, 'base64url'));
+
+    for (const jwk of matchingKeys) {
+      try {
+        const key = await crypto.subtle.importKey(
+          'jwk',
+          jwk as JsonWebKey,
+          { name: 'ECDSA', namedCurve: 'P-256' },
+          false,
+          ['verify']
+        );
+        const valid = await crypto.subtle.verify(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          key,
+          sigBytes,
+          dataBytes
+        );
+        if (valid) return payload;
+      } catch {
+        // try next key
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyVzAccessToken(
+  token: string,
+  env: Env,
+  cacheKv?: KVNamespaceBinding
+): Promise<VerifiedAuth0Profile | null> {
+  const cleanToken = token.trim();
+  if (!cleanToken || cleanToken.length < 16) return null;
+  const kv = cacheKv || env.RTC_CACHE_KV;
+
+  let kvKey: string | null = null;
+  if (kv) {
+    try {
+      const tokenHash = await sha256Hex(cleanToken);
+      kvKey = `rtc:vzacct:${tokenHash}`;
+      const cached = (await kv.get(kvKey, 'json')) as VerifiedAuth0Profile | null;
+      if (cached && cached.sub) {
+        return cached;
+      }
+    } catch {
+      // Fall through to live verification
+    }
+  }
+
+  let profile: VerifiedAuth0Profile | null = null;
+
+  // 1. Primary verification via Akun VZ /oauth/userinfo (supports Service Binding or HTTPS)
+  try {
+    const res = await fetchFromVzAccounts(env, '/oauth/userinfo', {
+      headers: { Authorization: `Bearer ${cleanToken}` },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        sub?: string;
+        legacy_auth0_sub?: string;
+        email?: string;
+        vz_mail?: string;
+        name?: string;
+        preferred_username?: string;
+        nickname?: string;
+        picture?: string;
+      };
+      if (data.sub) {
+        const cleanEmail = normalizeEmailLower(data.email);
+        const cleanVzMail = normalizeEmailLower(data.vz_mail);
+        profile = {
+          sub: data.sub.trim(),
+          legacyAuth0Sub: typeof data.legacy_auth0_sub === 'string' ? data.legacy_auth0_sub.trim() : null,
+          email: cleanEmail || cleanVzMail,
+          vzMail: cleanVzMail || null,
+          name:
+            (data.name || data.preferred_username || data.nickname || cleanEmail || cleanVzMail || 'Pengguna Akun VZ').trim(),
+          preferredUsername:
+            typeof data.preferred_username === 'string' ? data.preferred_username.trim() : undefined,
+          picture: typeof data.picture === 'string' ? data.picture : undefined,
+        };
+      }
+    }
+  } catch {
+    // Fall through to cryptographic JWKS verification
+  }
+
+  // 2. Cryptographic ES256 JWKS verification fallback (works even if /oauth/userinfo is transiently unavailable)
+  if (!profile) {
+    const verifiedClaims = await verifyEs256JwtWithJwks(cleanToken, env);
+    if (verifiedClaims && typeof verifiedClaims.sub === 'string') {
+      const cleanEmail = normalizeEmailLower(typeof verifiedClaims.email === 'string' ? verifiedClaims.email : '');
+      const cleanVzMail = normalizeEmailLower(
+        typeof verifiedClaims.vz_mail === 'string' ? verifiedClaims.vz_mail : ''
+      );
+      const preferredUsername =
+        typeof verifiedClaims.preferred_username === 'string'
+          ? verifiedClaims.preferred_username.trim()
+          : undefined;
+      profile = {
+        sub: verifiedClaims.sub.trim(),
+        legacyAuth0Sub:
+          typeof verifiedClaims.legacy_auth0_sub === 'string' ? verifiedClaims.legacy_auth0_sub.trim() : null,
+        email: cleanEmail || cleanVzMail,
+        vzMail: cleanVzMail || null,
+        name:
+          (typeof verifiedClaims.name === 'string' && verifiedClaims.name.trim()) ||
+          preferredUsername ||
+          cleanEmail ||
+          cleanVzMail ||
+          'Pengguna Akun VZ',
+        preferredUsername,
+        picture: typeof verifiedClaims.picture === 'string' ? verifiedClaims.picture : undefined,
+      };
+    }
+  }
+
+  if (!profile) return null;
+
+  if (kv && kvKey) {
+    try {
+      await kv.put(kvKey, JSON.stringify(profile), {
+        expirationTtl: KV_AUTH0_TTL_SEC,
+      });
+    } catch {
+      // Non-fatal cache write failure
+    }
+  }
+
+  return profile;
+}
+
 async function verifyAuth0Bearer(
   request: Request,
-  domain: string,
-  cacheKv?: KVNamespaceBinding
+  domainOrIssuer: string,
+  cacheKv?: KVNamespaceBinding,
+  env?: Env
 ): Promise<VerifiedAuth0Profile | null> {
   const header = request.headers.get('Authorization') || '';
   if (!header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
   if (!token || token.length < 16) return null;
 
-  let kvKey: string | null = null;
-  if (cacheKv) {
-    try {
-      const tokenHash = await sha256Hex(token);
-      kvKey = `rtc:auth0:${tokenHash}`;
-      const cached = (await cacheKv.get(kvKey, 'json')) as VerifiedAuth0Profile | null;
-      if (cached && cached.sub) {
-        return cached;
+  const syntheticEnv: Env = env || ({
+    VZ_ACCOUNTS_ISSUER: domainOrIssuer.startsWith('http') ? domainOrIssuer : `https://${domainOrIssuer}`,
+    RTC_CACHE_KV: cacheKv,
+  } as Env);
+  return verifyVzAccessToken(token, syntheticEnv, cacheKv);
+}
+
+function buildOidcPopupCallbackHtml(): string {
+  return `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Menyelesaikan Masuk Akun VZ...</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { padding: 24px 28px; border-radius: 16px; background: #1e293b; border: 1px solid #334155; text-align: center; max-width: 360px; }
+    p { margin: 8px 0 0; font-size: 14px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <strong>Menyelesaikan otorisasi Akun VZ...</strong>
+    <p>Jendela ini akan tertutup otomatis.</p>
+  </div>
+  <script>
+    (function() {
+      var params = new URLSearchParams(window.location.search);
+      var code = params.get('code') || '';
+      var state = params.get('state') || '';
+      var error = params.get('error') || '';
+      var errorDescription = params.get('error_description') || '';
+      if (window.opener && window.opener !== window) {
+        try {
+          window.opener.postMessage({
+            type: 'VZ_OIDC_CALLBACK',
+            code: code,
+            state: state,
+            error: error,
+            errorDescription: errorDescription
+          }, window.location.origin);
+          window.close();
+          return;
+        } catch (e) {}
       }
-    } catch {
-      // Fall through to live /userinfo check
-    }
+      // Top-level navigation fallback: hand off to SPA root with code & state intact
+      var target = new URL('/', window.location.origin);
+      if (code) target.searchParams.set('code', code);
+      if (state) target.searchParams.set('state', state);
+      if (error) target.searchParams.set('error', error);
+      if (errorDescription) target.searchParams.set('error_description', errorDescription);
+      window.location.replace(target.toString());
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function buildSqlSubEmailFilter(
+  subCol: string,
+  emailCol: string | null,
+  candidates: { subs: string[]; emails: string[] }
+): { whereSql: string; bindings: string[] } | null {
+  const parts: string[] = [];
+  const bindings: string[] = [];
+  if (candidates.subs.length > 0) {
+    parts.push(`${subCol} IN (${candidates.subs.map(() => '?').join(', ')})`);
+    bindings.push(...candidates.subs);
+  }
+  if (emailCol && candidates.emails.length > 0) {
+    parts.push(`lower(${emailCol}) IN (${candidates.emails.map(() => '?').join(', ')})`);
+    bindings.push(...candidates.emails);
+  }
+  if (parts.length === 0) return null;
+  return { whereSql: `(${parts.join(' OR ')})`, bindings };
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+async function handleInternalUserSummary(request: Request, env: Env, url: URL): Promise<Response> {
+  const configuredSecret = (env.INTERNAL_RPC_SECRET || '').trim();
+  if (!configuredSecret) {
+    return Response.json(
+      { ok: false, error: 'INTERNAL_RPC_SECRET belum dikonfigurasi pada Worker vzrtc.' },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } }
+    );
   }
 
-  try {
-    const res = await fetch(`https://${domain}/userinfo`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      sub?: string;
-      email?: string;
-      name?: string;
-      nickname?: string;
-      picture?: string;
-    };
-    if (!data.sub) return null;
-    const profile: VerifiedAuth0Profile = {
-      sub: data.sub,
-      email: (data.email || '').toLowerCase(),
-      name: data.name || data.nickname || data.email || 'Pengguna vz.gay',
-      picture: typeof data.picture === 'string' ? data.picture : undefined,
-    };
-
-    if (cacheKv && kvKey) {
-      try {
-        await cacheKv.put(kvKey, JSON.stringify(profile), {
-          expirationTtl: KV_AUTH0_TTL_SEC,
-        });
-      } catch {
-        // Non-fatal cache write failure
-      }
-    }
-
-    return profile;
-  } catch {
-    return null;
+  const providedSecret = request.headers.get('X-VZ-Internal-Secret') || '';
+  if (!constantTimeEqualString(providedSecret, configuredSecret)) {
+    return Response.json(
+      { ok: false, error: 'Unauthorized internal service request.' },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } }
+    );
   }
+
+  const vzSub = (request.headers.get('X-VZ-User-Sub') || '').trim();
+  const legacySub = (request.headers.get('X-VZ-Legacy-Sub') || '').trim();
+  const userEmail = normalizeEmailLower(request.headers.get('X-VZ-User-Email'));
+  const vzMail = normalizeEmailLower(
+    request.headers.get('X-VZ-User-VzMail') || request.headers.get('X-VZ-Mail')
+  );
+
+  const candidates = buildIdentityCandidates({
+    vzSub,
+    legacyAuth0Sub: legacySub,
+    email: userEmail,
+    vzMail,
+  });
+
+  if (candidates.subs.length === 0 && candidates.emails.length === 0) {
+    return Response.json(
+      { ok: false, error: 'Missing user identity headers.' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
+  // Strictly READ-ONLY D1 queries (never mutates DB or wakes Durable Objects)
+  let talkLinksCount = 0;
+  let roomLinksCount = 0;
+  let castLinksCount = 0;
+  let talkIdsCount = 0;
+  let recordingsCount = 0;
+  let castChannelsCount = 0;
+  let castEpisodesCount = 0;
+  let castLiveSpacesCount = 0;
+  let recentLinkTitle: string | null = null;
+  let recentTalkId: string | null = null;
+  let recentChannelName: string | null = null;
+  let lastActivityAt = 0;
+
+  const linkFilter = buildSqlSubEmailFilter('owner_sub', 'owner_email', candidates);
+  const subOnlyFilter = buildSqlSubEmailFilter('owner_sub', null, candidates);
+
+  await Promise.all([
+    // DB_ROOM: room_links + room_recordings (read-only)
+    (async () => {
+      if (!env.DB_ROOM) return;
+      if (linkFilter) {
+        try {
+          const row = await env.DB_ROOM.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM room_links WHERE ${linkFilter.whereSql} AND COALESCE(is_revoked, 0) = 0`
+          )
+            .bind(...linkFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          roomLinksCount = Number(row?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(row?.latest_at));
+
+          if (roomLinksCount > 0) {
+            const latestLink = await env.DB_ROOM.prepare(
+              `SELECT title FROM room_links WHERE ${linkFilter.whereSql} AND COALESCE(is_revoked, 0) = 0 ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(...linkFilter.bindings)
+              .first<{ title?: string | null }>();
+            if (latestLink?.title) recentLinkTitle = latestLink.title;
+          }
+        } catch {
+          // table may not exist yet
+        }
+      }
+      if (subOnlyFilter) {
+        try {
+          const recRow = await env.DB_ROOM.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM room_recordings WHERE ${subOnlyFilter.whereSql}`
+          )
+            .bind(...subOnlyFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          recordingsCount = Number(recRow?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(recRow?.latest_at));
+        } catch {
+          // ignore
+        }
+      }
+    })(),
+
+    // DB_TALK: talk_links + talk_ids (read-only)
+    (async () => {
+      if (!env.DB_TALK) return;
+      if (linkFilter) {
+        try {
+          const row = await env.DB_TALK.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM talk_links WHERE ${linkFilter.whereSql} AND COALESCE(is_revoked, 0) = 0`
+          )
+            .bind(...linkFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          talkLinksCount = Number(row?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(row?.latest_at));
+        } catch {
+          // ignore
+        }
+      }
+      if (subOnlyFilter) {
+        try {
+          const idRow = await env.DB_TALK.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM talk_ids WHERE ${subOnlyFilter.whereSql} AND status = 'active'`
+          )
+            .bind(...subOnlyFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          talkIdsCount = Number(idRow?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(idRow?.latest_at));
+          if (talkIdsCount > 0) {
+            const latestId = await env.DB_TALK.prepare(
+              `SELECT talk_code FROM talk_ids WHERE ${subOnlyFilter.whereSql} AND status = 'active' ORDER BY created_at DESC LIMIT 1`
+            )
+              .bind(...subOnlyFilter.bindings)
+              .first<{ talk_code?: string | null }>();
+            if (latestId?.talk_code) recentTalkId = latestId.talk_code;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    })(),
+
+    // DB_CAST: cast_links + cast_channels + cast_episodes + cast_live_spaces (read-only)
+    (async () => {
+      if (!env.DB_CAST) return;
+      if (linkFilter) {
+        try {
+          const row = await env.DB_CAST.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at FROM cast_links WHERE ${linkFilter.whereSql} AND COALESCE(is_revoked, 0) = 0`
+          )
+            .bind(...linkFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          castLinksCount = Number(row?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(row?.latest_at));
+        } catch {
+          // ignore
+        }
+      }
+      if (subOnlyFilter) {
+        try {
+          const chRow = await env.DB_CAST.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(COALESCE(updated_at, created_at)) AS latest_at FROM cast_channels WHERE ${subOnlyFilter.whereSql}`
+          )
+            .bind(...subOnlyFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          castChannelsCount = Number(chRow?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(chRow?.latest_at));
+          if (castChannelsCount > 0) {
+            const latestCh = await env.DB_CAST.prepare(
+              `SELECT name FROM cast_channels WHERE ${subOnlyFilter.whereSql} ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1`
+            )
+              .bind(...subOnlyFilter.bindings)
+              .first<{ name?: string | null }>();
+            if (latestCh?.name) recentChannelName = latestCh.name;
+          }
+        } catch {
+          // ignore
+        }
+        try {
+          const epRow = await env.DB_CAST.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(published_at) AS latest_at FROM cast_episodes WHERE ${subOnlyFilter.whereSql}`
+          )
+            .bind(...subOnlyFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          castEpisodesCount = Number(epRow?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(epRow?.latest_at));
+        } catch {
+          // ignore
+        }
+        try {
+          const liveRow = await env.DB_CAST.prepare(
+            `SELECT COUNT(*) AS cnt, MAX(started_at) AS latest_at FROM cast_live_spaces WHERE ${subOnlyFilter.whereSql}`
+          )
+            .bind(...subOnlyFilter.bindings)
+            .first<{ cnt?: number; latest_at?: string | null }>();
+          castLiveSpacesCount = Number(liveRow?.cnt || 0);
+          lastActivityAt = Math.max(lastActivityAt, parseTimestampMs(liveRow?.latest_at));
+        } catch {
+          // ignore
+        }
+      }
+    })(),
+  ]);
+
+  const payload = buildRtcInternalUserSummaryPayload({
+    linksCount: talkLinksCount + roomLinksCount + castLinksCount,
+    talkIdsCount,
+    roomLinksCount,
+    castChannelsCount,
+    castEpisodesCount,
+    castLiveSpacesCount,
+    recordingsCount,
+    recentLinkTitle,
+    recentTalkId,
+    recentChannelName,
+    lastActivityAt: lastActivityAt > 0 ? lastActivityAt : null,
+    requestedServiceId: url.searchParams.get('serviceId'),
+    requestedDomain: url.searchParams.get('domain'),
+  });
+
+  return Response.json(payload, {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+  });
 }
 
 async function checkPinRateLimit(
@@ -929,21 +1425,170 @@ async function findLinkByIdAcrossDbs(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const auth0Domain = env.AUTH0_DOMAIN || 'accounts.vz.gay';
+    const vzIssuer = resolveVzAccountsIssuer(env);
+    const auth0Domain = new URL(vzIssuer).host;
 
-    // 1. WebSocket Signaling & Room State Upgrades -> Durable Objects (Rejects Tombstone Revoked Slugs with Neutral 404)
+    // 0. Internal Read-Only User Summary for Service Binding from vzdashboard (myaccount.vz.gay)
+    if (url.pathname === '/internal/v1/user-summary' && request.method === 'GET') {
+      return handleInternalUserSummary(request, env, url);
+    }
+
+    // 0b. OIDC Authorization Code + PKCE Callback Page (/auth/callback & /auth/callback/)
+    if ((url.pathname === '/auth/callback' || url.pathname === '/auth/callback/') && request.method === 'GET') {
+      return new Response(buildOidcPopupCallbackHtml(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+        },
+      });
+    }
+
+    // 0c. OIDC PKCE Token Exchange, Userinfo & Revocation Proxy (/api/auth/*)
+    if (url.pathname === '/api/auth/token' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        code?: string;
+        code_verifier?: string;
+        redirect_uri?: string;
+        client_id?: string;
+      };
+      const code = String(body.code || '').trim();
+      const codeVerifier = String(body.code_verifier || '').trim();
+      const redirectUri = String(body.redirect_uri || '').trim();
+      const clientId = String(body.client_id || resolveVzAccountsClientId(env)).trim() || resolveVzAccountsClientId(env);
+      if (!code || !codeVerifier || !redirectUri) {
+        return Response.json(
+          { error: 'invalid_request', error_description: 'Parameter code, code_verifier, dan redirect_uri wajib diisi.' },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+
+      const form = new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
+      });
+      try {
+        const tokenRes = await fetchFromVzAccounts(env, '/oauth/token', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: form.toString(),
+        });
+        const tokenJson = (await tokenRes.json().catch(() => null)) as {
+          access_token?: string;
+          id_token?: string;
+          expires_in?: number;
+          token_type?: string;
+          scope?: string;
+          error?: string;
+          error_description?: string;
+        } | null;
+        if (!tokenRes.ok || !tokenJson?.access_token) {
+          return Response.json(
+            {
+              error: tokenJson?.error || 'token_exchange_failed',
+              error_description: tokenJson?.error_description || 'Penukaran token Akun VZ gagal.',
+            },
+            { status: tokenRes.status || 400, headers: { 'Cache-Control': 'no-store' } }
+          );
+        }
+
+        const verifiedUser = await verifyVzAccessToken(tokenJson.access_token, env, env.RTC_CACHE_KV);
+        return Response.json(
+          {
+            access_token: tokenJson.access_token,
+            id_token: tokenJson.id_token,
+            expires_in: tokenJson.expires_in || 3600,
+            token_type: tokenJson.token_type || 'Bearer',
+            scope: tokenJson.scope || 'openid profile email',
+            user: verifiedUser
+              ? {
+                  sub: verifiedUser.sub,
+                  legacy_auth0_sub: verifiedUser.legacyAuth0Sub || null,
+                  email: verifiedUser.email,
+                  vz_mail: verifiedUser.vzMail || null,
+                  name: verifiedUser.name,
+                  preferred_username: verifiedUser.preferredUsername,
+                  picture: verifiedUser.picture,
+                  email_verified: true,
+                }
+              : undefined,
+          },
+          { status: 200, headers: { 'Cache-Control': 'no-store' } }
+        );
+      } catch {
+        return Response.json(
+          { error: 'upstream_unavailable', error_description: 'Server Akun VZ sedang tidak dapat dijangkau.' },
+          { status: 502, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+    }
+
+    if (url.pathname === '/api/auth/userinfo' && request.method === 'GET') {
+      const user = await verifyAuth0Bearer(request, vzIssuer, env.RTC_CACHE_KV, env);
+      if (!user) {
+        return Response.json({ error: 'Token Akun VZ tidak valid.' }, { status: 401, headers: { 'Cache-Control': 'no-store' } });
+      }
+      return Response.json(
+        {
+          sub: user.sub,
+          legacy_auth0_sub: user.legacyAuth0Sub || null,
+          email: user.email,
+          vz_mail: user.vzMail || null,
+          name: user.name,
+          preferred_username: user.preferredUsername,
+          picture: user.picture,
+          email_verified: true,
+        },
+        { status: 200, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    if (url.pathname === '/api/auth/revoke' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { token?: string };
+      const token = String(body.token || '').trim();
+      if (token) {
+        if (env.RTC_CACHE_KV) {
+          try {
+            await env.RTC_CACHE_KV.delete(`rtc:vzacct:${await sha256Hex(token)}`);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          await fetchFromVzAccounts(env, '/oauth/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ token, client_id: resolveVzAccountsClientId(env) }).toString(),
+          });
+        } catch {
+          // non-fatal
+        }
+      }
+      return Response.json({ ok: true }, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    // 1. WebSocket Signaling & Room State Upgrades -> Durable Objects
+    //    Edge-verifies Akun VZ access token BEFORE upgrading WebSocket (never trusts raw client identity!)
     const wsMatch = url.pathname.match(/^\/ws\/(talk|room|cast)\/([a-zA-Z0-9_-]{2,64})$/);
     if (wsMatch) {
       const [, serviceRaw, channelId] = wsMatch;
       const service = serviceRaw as ServiceType;
       const { db, table } = getServiceDb(env, service);
+      let linkRow: WorkerLinkDbRow | null = null;
       if (db) {
         await ensureLinkTableColumns(db, table);
-        const existingRow = await db
-          .prepare(`SELECT is_revoked FROM ${table} WHERE slug = ? LIMIT 1`)
+        linkRow = await db
+          .prepare(`SELECT * FROM ${table} WHERE slug = ? LIMIT 1`)
           .bind(normalizeWorkerSlug(channelId))
-          .first<{ is_revoked?: number }>();
-        if (existingRow && existingRow.is_revoked === 1) {
+          .first<WorkerLinkDbRow>();
+        if (linkRow && linkRow.is_revoked === 1) {
           return new Response(NEUTRAL_SLUG_NOT_FOUND_MESSAGE, { status: 404 });
         }
       }
@@ -954,7 +1599,9 @@ export default {
             ? env.ROOM_CONFERENCE
             : env.CAST_STAGE;
 
-      if (url.searchParams.get('role') === 'obs_overlay') {
+      const requestedRole = (url.searchParams.get('role') || '').trim();
+
+      if (requestedRole === 'obs_overlay') {
         if (service !== 'room' && service !== 'cast') {
           return new Response('OBS Overlay hanya mendukung VZ Room & VZ Cast Live.', { status: 403 });
         }
@@ -965,9 +1612,17 @@ export default {
         if (!storedCfg || !constantTimeTokenEqual(obsToken, storedCfg.overlayToken)) {
           return new Response('Token OBS Browser Source tidak valid atau telah dirotasi.', { status: 401 });
         }
+        const obsHeaders = new Headers(request.headers);
+        obsHeaders.delete('X-VZ-Verified-Sub');
+        obsHeaders.delete('X-VZ-Verified-Legacy-Sub');
+        obsHeaders.delete('X-VZ-Verified-Email');
+        obsHeaders.delete('X-VZ-Verified-Name');
+        obsHeaders.set('X-VZ-Verified-Role', 'obs_overlay');
+        const stub = binding.get(binding.idFromName(channelId));
+        return stub.fetch(new Request(request.url, { method: request.method, headers: obsHeaders }));
       }
 
-      if (url.searchParams.get('role') === 'embed_viewer') {
+      if (requestedRole === 'embed_viewer') {
         if (service !== 'room' && service !== 'cast') {
           return new Response('Web Embed hanya mendukung VZ Room & VZ Cast Live.', { status: 403 });
         }
@@ -1005,12 +1660,122 @@ export default {
         }
         const forwardedUrl = new URL(request.url);
         forwardedUrl.searchParams.set('embedInteractive', embedCfg.allowGuestInteraction ? '1' : '0');
+        forwardedUrl.searchParams.delete('access_token');
+        const embedHeaders = new Headers(request.headers);
+        embedHeaders.delete('X-VZ-Verified-Sub');
+        embedHeaders.delete('X-VZ-Verified-Legacy-Sub');
+        embedHeaders.delete('X-VZ-Verified-Email');
+        embedHeaders.delete('X-VZ-Verified-Name');
+        embedHeaders.set('X-VZ-Verified-Role', 'embed_viewer');
         const stub = binding.get(binding.idFromName(channelId));
-        return stub.fetch(new Request(forwardedUrl.toString(), request));
+        return stub.fetch(new Request(forwardedUrl.toString(), { method: request.method, headers: embedHeaders }));
+      }
+
+      // Extract Akun VZ access token from Authorization header or ?access_token= query parameter
+      const authHeader = request.headers.get('Authorization') || '';
+      const bearerFromHeader = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const tokenFromQuery = (url.searchParams.get('access_token') || '').trim();
+      const rawWsToken = bearerFromHeader || tokenFromQuery;
+
+      let verifiedWsUser: VerifiedAuth0Profile | null = null;
+      if (rawWsToken) {
+        verifiedWsUser = await verifyVzAccessToken(rawWsToken, env, env.RTC_CACHE_KV);
+        if (!verifiedWsUser) {
+          return new Response('Token Akun VZ tidak valid atau kedaluwarsa.', { status: 401 });
+        }
+      }
+
+      // VZ Talk 1:1 ALWAYS requires verified Akun VZ identity before upgrading WebSocket
+      if (service === 'talk' && !verifiedWsUser) {
+        return new Response('VZ Talk mewajibkan token Akun VZ yang terverifikasi.', { status: 401 });
+      }
+
+      // Enforce access policies on private Room/Cast links before WebSocket upgrade
+      let isVerifiedOwner = false;
+      if (linkRow) {
+        isVerifiedOwner = Boolean(
+          verifiedWsUser &&
+            matchesUserIdentity(
+              { owner_sub: linkRow.owner_sub, owner_email: linkRow.owner_email },
+              {
+                vzSub: verifiedWsUser.sub,
+                legacyAuth0Sub: verifiedWsUser.legacyAuth0Sub,
+                email: verifiedWsUser.email,
+                vzMail: verifiedWsUser.vzMail,
+              }
+            )
+        );
+        const descriptor = mapDbRowToSafeDescriptor(service, linkRow);
+        if (!descriptor.isActive || descriptor.isExpired) {
+          return new Response('Sesi tidak aktif atau telah berakhir.', { status: 403 });
+        }
+        if (descriptor.requiresAuth && !verifiedWsUser) {
+          return new Response('Ruang ini mewajibkan masuk Akun VZ.', { status: 401 });
+        }
+        if (descriptor.allowlistEnabled && !isVerifiedOwner) {
+          if (!verifiedWsUser) {
+            return new Response('Ruang ini terbatas untuk undangan Akun VZ.', { status: 401 });
+          }
+          const allowlist = parseAllowedEmailsJson(linkRow.allowed_emails_json);
+          const activeTalkIds = await getActiveTalkIdsForOwner(env, verifiedWsUser);
+          const emailMatch = matchesAllowlistIdentity(allowlist, verifiedWsUser);
+          const unifiedMatch = matchesUnifiedAllowlist(allowlist, verifiedWsUser.email, activeTalkIds);
+          if (!emailMatch && !unifiedMatch.matched) {
+            return new Response('Akun VZ Anda tidak terdaftar pada daftar undangan ruang ini.', { status: 403 });
+          }
+        }
+      }
+
+      // Compute server-authoritative role (prevent untrusted client ?role=host spoofing)
+      const defaultJoinRole = service === 'cast' ? 'listener' : 'participant';
+      let authoritativeRole = defaultJoinRole;
+      if (isVerifiedOwner) {
+        authoritativeRole =
+          requestedRole === 'host' ||
+          requestedRole === 'moderator' ||
+          requestedRole === 'collaborator' ||
+          requestedRole === 'speaker'
+            ? requestedRole
+            : 'host';
+      } else if (!linkRow && verifiedWsUser && (requestedRole === 'host' || requestedRole === 'speaker')) {
+        // Ad-hoc unregistered room/stage started by an authenticated Akun VZ user
+        authoritativeRole = requestedRole;
+      } else if (requestedRole === 'waiting') {
+        authoritativeRole = 'waiting';
+      } else if (service === 'cast' && requestedRole === 'speaker' && !linkRow) {
+        authoritativeRole = 'speaker';
+      } else if (linkRow && linkRow.waiting_room_enabled === 1 && !isVerifiedOwner) {
+        authoritativeRole = 'waiting';
+      } else {
+        authoritativeRole = defaultJoinRole;
+      }
+
+      // Strip access_token from forwarded DO URL and overwrite any client-supplied X-VZ-Verified-* headers
+      const cleanForwardUrl = new URL(request.url);
+      cleanForwardUrl.searchParams.delete('access_token');
+      cleanForwardUrl.searchParams.set('role', authoritativeRole);
+
+      const forwardHeaders = new Headers(request.headers);
+      forwardHeaders.delete('X-VZ-Verified-Sub');
+      forwardHeaders.delete('X-VZ-Verified-Legacy-Sub');
+      forwardHeaders.delete('X-VZ-Verified-Email');
+      forwardHeaders.delete('X-VZ-Verified-Name');
+      forwardHeaders.set('X-VZ-Verified-Role', authoritativeRole);
+      if (verifiedWsUser) {
+        forwardHeaders.set('X-VZ-Verified-Sub', verifiedWsUser.sub);
+        if (verifiedWsUser.legacyAuth0Sub) {
+          forwardHeaders.set('X-VZ-Verified-Legacy-Sub', verifiedWsUser.legacyAuth0Sub);
+        }
+        if (verifiedWsUser.email) {
+          forwardHeaders.set('X-VZ-Verified-Email', verifiedWsUser.email);
+        }
+        if (verifiedWsUser.name) {
+          forwardHeaders.set('X-VZ-Verified-Name', verifiedWsUser.name);
+        }
       }
 
       const stub = binding.get(binding.idFromName(channelId));
-      return stub.fetch(request);
+      return stub.fetch(new Request(cleanForwardUrl.toString(), { method: request.method, headers: forwardHeaders }));
     }
 
     // 1b. Cross-Subdomain Edge HTTP 302 Redirect Guard (e.g. cast.vz.gay/talk -> https://talk.vz.gay/)
@@ -1219,13 +1984,15 @@ export default {
         }
       }
       return Response.json({
+        issuer: vzIssuer,
         domain: auth0Domain,
-        clientId: env.AUTH0_CLIENT_ID || 'PqjsixbM2v5m1x9BWakveyXx8GuXj0Im',
-        audience: env.AUTH0_AUDIENCE || '',
+        clientId: resolveVzAccountsClientId(env),
+        audience: '',
         talkDomain: 'talk.vz.gay',
         roomDomain: 'room.vz.gay',
         castDomain: 'cast.vz.gay',
         portalUrl: 'https://vz.gay/services',
+        myAccountUrl: (env.MYACCOUNT_URL || VZ_MYACCOUNT_URL).trim(),
         maintenanceMode,
       });
     }
@@ -1268,13 +2035,21 @@ export default {
 
     // 4. Managed Links — Authenticated Owner Listing (Active Links + Reclaimable Tombstone Slug History)
     if (url.pathname === '/api/links/mine' && request.method === 'GET') {
-      const user = await verifyAuth0Bearer(request, auth0Domain, env.RTC_CACHE_KV);
+      const user = await verifyAuth0Bearer(request, vzIssuer, env.RTC_CACHE_KV, env);
       if (!user) {
         return Response.json(
-          { error: 'Silakan masuk dengan akun vz.gay (Auth0 SSO) untuk mengelola tautan.' },
+          { error: 'Silakan masuk dengan Akun VZ untuk mengelola tautan.' },
           { status: 401 }
         );
       }
+
+      const candidates = buildIdentityCandidates({
+        vzSub: user.sub,
+        legacyAuth0Sub: user.legacyAuth0Sub,
+        email: user.email,
+        vzMail: user.vzMail,
+      });
+      const ownerFilter = buildSqlSubEmailFilter('owner_sub', 'owner_email', candidates);
 
       const queryOwned = async (
         db: D1DatabaseBinding | undefined,
@@ -1282,16 +2057,16 @@ export default {
         table: string,
         revokedFlag: 0 | 1
       ) => {
-        if (!db) return [] as ManagedLink[];
+        if (!db || !ownerFilter) return [] as ManagedLink[];
         await ensureLinkTableColumns(db, table);
         const orderCol = revokedFlag === 1 ? 'COALESCE(revoked_at, created_at)' : 'created_at';
         const { results } = await db
           .prepare(
             `SELECT * FROM ${table}
-             WHERE owner_sub = ? AND is_revoked = ?
+             WHERE ${ownerFilter.whereSql} AND is_revoked = ?
              ORDER BY ${orderCol} DESC`
           )
-          .bind(user.sub, revokedFlag)
+          .bind(...ownerFilter.bindings, revokedFlag)
           .all<WorkerLinkDbRow>();
         return results.map((row) => mapDbRowToManagedLink(service, row, user));
       };
@@ -1542,7 +2317,7 @@ export default {
       if (!found || found.row.is_revoked === 1) {
         return Response.json({ error: 'Tautan tidak ditemukan.' }, { status: 404 });
       }
-      if (found.row.owner_sub !== user.sub && found.row.owner_email.toLowerCase() !== user.email) {
+      if (!matchesUserIdentity({ owner_sub: found.row.owner_sub, owner_email: found.row.owner_email }, user)) {
         return Response.json({ error: 'Anda tidak memiliki izin merotasi tautan ini.' }, { status: 403 });
       }
 
@@ -1686,7 +2461,7 @@ export default {
       if (!found) {
         return Response.json({ error: 'Tautan tidak ditemukan.' }, { status: 404 });
       }
-      if (found.row.owner_sub !== user.sub && found.row.owner_email.toLowerCase() !== user.email) {
+      if (!matchesUserIdentity({ owner_sub: found.row.owner_sub, owner_email: found.row.owner_email }, user)) {
         return Response.json({ error: 'Anda tidak memiliki izin mengelola kunci tautan ini.' }, { status: 403 });
       }
 
@@ -1765,7 +2540,7 @@ export default {
       if (!found) {
         return Response.json({ error: 'Tautan tidak ditemukan.' }, { status: 404 });
       }
-      if (found.row.owner_sub !== user.sub && found.row.owner_email.toLowerCase() !== user.email) {
+      if (!matchesUserIdentity({ owner_sub: found.row.owner_sub, owner_email: found.row.owner_email }, user)) {
         return Response.json({ error: 'Anda tidak memiliki izin mengubah tautan ini.' }, { status: 403 });
       }
 
@@ -2188,7 +2963,15 @@ export default {
       const descriptor = mapDbRowToSafeDescriptor(service, row);
       const isHost = Boolean(
         verifiedUser &&
-          (verifiedUser.sub === row.owner_sub || verifiedUser.email === row.owner_email.toLowerCase())
+          matchesUserIdentity(
+            { owner_sub: row.owner_sub, owner_email: row.owner_email },
+            {
+              vzSub: verifiedUser.sub,
+              legacyAuth0Sub: verifiedUser.legacyAuth0Sub,
+              email: verifiedUser.email,
+              vzMail: verifiedUser.vzMail,
+            }
+          )
       );
 
       if (!descriptor.isActive || descriptor.isExpired) {
@@ -2275,7 +3058,7 @@ export default {
             decision: {
               status: 'require_auth',
               allowed: false,
-              reason: 'Silakan masuk menggunakan akun vz.gay (Auth0 SSO) terlebih dahulu.',
+              reason: 'Silakan masuk menggunakan Akun VZ terlebih dahulu.',
             },
             descriptor,
             isHost: false,
@@ -2287,16 +3070,17 @@ export default {
       if (descriptor.allowlistEnabled) {
         const allowlist = parseAllowedEmailsJson(row.allowed_emails_json);
         const userEmail = verifiedUser?.email.toLowerCase() || '';
-        const activeTalkIds = verifiedUser ? await getActiveTalkIdsForOwner(env, verifiedUser.sub) : [];
+        const activeTalkIds = verifiedUser ? await getActiveTalkIdsForOwner(env, verifiedUser) : [];
         const allowMatch = matchesUnifiedAllowlist(allowlist, userEmail, activeTalkIds);
-        if (!isHost && !allowMatch.matched) {
+        const vzMailMatch = verifiedUser ? matchesAllowlistIdentity(allowlist, verifiedUser) : false;
+        if (!isHost && !allowMatch.matched && !vzMailMatch) {
           return Response.json(
             {
               decision: {
                 status: 'forbidden_allowlist',
                 allowed: false,
                 reason:
-                  'Email SSO maupun VZ Talk ID aktif akun Anda tidak terdaftar pada daftar undangan ruang ini.',
+                  'Email Akun VZ maupun VZ Talk ID aktif Anda tidak terdaftar pada daftar undangan ruang ini.',
               },
               descriptor,
               isHost: false,
@@ -2571,10 +3355,12 @@ export default {
       ).all<WorkerCastChannelRow>();
       let myRows: WorkerCastChannelRow[] = [];
       if (user) {
+        const subCandidates = buildIdentityCandidates({ vzSub: user.sub, legacyAuth0Sub: user.legacyAuth0Sub }).subs;
+        const placeholders = subCandidates.map(() => '?').join(', ');
         const owned = await env.DB_CAST.prepare(
-          `SELECT * FROM cast_channels WHERE owner_sub = ? ORDER BY updated_at DESC, created_at DESC LIMIT 50`
+          `SELECT * FROM cast_channels WHERE owner_sub IN (${placeholders}) ORDER BY updated_at DESC, created_at DESC LIMIT 50`
         )
-          .bind(user.sub)
+          .bind(...subCandidates)
           .all<WorkerCastChannelRow>();
         myRows = owned.results || [];
       }
@@ -2694,7 +3480,7 @@ export default {
       if (!existing) {
         return Response.json({ error: 'Channel tidak ditemukan.' }, { status: 404 });
       }
-      if (existing.owner_sub !== user.sub) {
+      if (!matchesUserIdentity({ owner_sub: existing.owner_sub }, user)) {
         return Response.json(
           { error: 'Hanya pemilik Channel yang dapat mengubah atau menghapus Channel ini.' },
           { status: 403 }
@@ -3207,7 +3993,7 @@ export default {
         .bind(spaceKey, normalizeWorkerSlug(spaceKey))
         .first<WorkerCastSpaceRow>();
       if (!existing) return Response.json({ error: 'Siaran live tidak ditemukan.' }, { status: 404 });
-      if (existing.owner_sub !== user.sub) {
+      if (!matchesUserIdentity({ owner_sub: existing.owner_sub }, user)) {
         return Response.json({ error: 'Hanya Host penyelenggara yang dapat mengakhiri siaran ini.' }, { status: 403 });
       }
 
@@ -3855,7 +4641,7 @@ export default {
         .bind(recId)
         .first<WorkerRoomRecordingRow>();
       if (!row) return Response.json({ error: 'Rekaman tidak ditemukan (404).' }, { status: 404 });
-      if (row.owner_sub !== user.sub) {
+      if (!matchesUserIdentity({ owner_sub: row.owner_sub }, user)) {
         return Response.json({ error: 'Anda tidak memiliki izin mengubah rekaman ini.' }, { status: 403 });
       }
       const expIso = row.expires_at || computeRoomRecordingExpiry(row.created_at);
@@ -3918,7 +4704,7 @@ export default {
         .bind(recId)
         .first<WorkerRoomRecordingRow>();
       if (!row) return Response.json({ error: 'Rekaman tidak ditemukan.' }, { status: 404 });
-      if (row.owner_sub !== user.sub) {
+      if (!matchesUserIdentity({ owner_sub: row.owner_sub }, user)) {
         return Response.json({ error: 'Anda tidak memiliki izin menghapus rekaman ini.' }, { status: 403 });
       }
       if (env.RTC_MEDIA && row.r2_object_key) {
@@ -4131,10 +4917,12 @@ export default {
         return Response.json({ error: 'Database VZ Talk belum terhubung.' }, { status: 503 });
       }
       await ensureTalkIdsTable(env.DB_TALK);
+      const talkSubCandidates = buildIdentityCandidates({ vzSub: user.sub, legacyAuth0Sub: user.legacyAuth0Sub }).subs;
+      const talkPlaceholders = talkSubCandidates.map(() => '?').join(', ');
       const { results } = await env.DB_TALK.prepare(
-        `SELECT * FROM talk_ids WHERE owner_sub = ? ORDER BY created_at DESC`
+        `SELECT * FROM talk_ids WHERE owner_sub IN (${talkPlaceholders}) ORDER BY created_at DESC`
       )
-        .bind(user.sub)
+        .bind(...talkSubCandidates)
         .all<WorkerTalkIdRow>();
       const mapped = results.map(mapTalkIdRow);
       return Response.json({
@@ -4242,7 +5030,7 @@ export default {
         if (!row) {
           return Response.json({ error: 'VZ Talk ID tidak ditemukan.' }, { status: 404 });
         }
-        if (row.owner_sub !== user.sub) {
+        if (!matchesUserIdentity({ owner_sub: row.owner_sub }, user)) {
           return Response.json(
             { error: 'VZ Talk ID ini milik akun lain dan terkunci oleh Tombstone pemilik aslinya.' },
             { status: 403 }

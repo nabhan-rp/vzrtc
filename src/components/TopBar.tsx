@@ -26,8 +26,9 @@ interface TopBarProps {
 }
 
 export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }: TopBarProps) {
-  const { lang, user, isAuthenticated } = useAuth0Vz();
+  const { lang, user, isAuthenticated, config } = useAuth0Vz();
   const { isInstalled, triggerInstall } = usePwaInstall();
+  const myAccountHref = config.myAccountUrl || 'https://myaccount.vz.gay';
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
@@ -250,7 +251,16 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                     </span>
                   </button>
                 )}
-                <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732]">
+                <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-[#232732] space-y-1">
+                  <a
+                    href={myAccountHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/10 transition-colors"
+                  >
+                    <span>{lang === 'id' ? 'Kelola Akun VZ' : 'Manage VZ Account'}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </a>
                   <a
                     href="https://vz.gay/services"
                     target="_blank"
@@ -310,8 +320,8 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
           })}
         </nav>
 
-        {/* Zone 3: Install PWA Utility + Primary Auth0 Account Button + Mobile Drawer Toggle */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Zone 3: Install PWA Utility + Kelola Akun VZ + Akun VZ Button + Mobile Drawer Toggle */}
+        <div className="flex items-center gap-2 shrink-0">
           {!isInstalled && (
             <button
               type="button"
@@ -320,24 +330,34 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                 lang === 'id' ? `Pasang aplikasi ${brandLabel}` : `Install ${brandLabel} app`
               }
               title={lang === 'id' ? `Pasang ${brandLabel} sebagai aplikasi` : `Install ${brandLabel}`}
-              className="inline-flex items-center justify-center gap-1.5 h-10 px-2.5 sm:px-3.5 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] hover:text-slate-900 dark:hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 h-10 px-2.5 sm:px-3 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] hover:text-slate-900 dark:hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-              <span className="hidden sm:inline">{lang === 'id' ? 'Pasang' : 'Install'}</span>
+              <span className="hidden lg:inline">{lang === 'id' ? 'Pasang' : 'Install'}</span>
             </button>
           )}
+
+          <a
+            href={myAccountHref}
+            target="_blank"
+            rel="noreferrer"
+            className="hidden sm:inline-flex items-center gap-1.5 h-10 px-3 text-xs sm:text-sm font-medium rounded-lg border border-slate-200 dark:border-[#262B38] bg-white dark:bg-[#11141B] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#191E2A] hover:text-slate-900 dark:hover:text-white transition-colors duration-150 whitespace-nowrap shrink-0"
+          >
+            <span>{lang === 'id' ? 'Kelola Akun VZ' : 'Manage VZ Account'}</span>
+            <ArrowUpRight className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+          </a>
 
           <button
             type="button"
             onClick={onOpenAccount}
             aria-label={
               isAuthenticated && user
-                ? `Akun (${user.name})`
+                ? `Akun VZ (${user.name})`
                 : lang === 'id'
-                  ? 'Masuk ke VZ RTC'
-                  : 'Sign in to VZ RTC'
+                  ? 'Masuk dengan Akun VZ'
+                  : 'Sign in with VZ Account'
             }
-            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-2 h-10 px-3.5 sm:px-4 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>
@@ -402,8 +422,17 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
               </a>
             </>
           )}
-          {!isInstalled && (
-            <div className="pt-2 mt-1 border-t border-slate-200 dark:border-[#232732]">
+          <div className="pt-2 mt-1 border-t border-slate-200 dark:border-[#232732] space-y-2">
+            <a
+              href={myAccountHref}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-slate-200 dark:border-[#262B38] bg-slate-50 dark:bg-[#151923] text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1C2230] transition-colors"
+            >
+              <span>{lang === 'id' ? 'Kelola Akun VZ' : 'Manage VZ Account'}</span>
+              <ArrowUpRight className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            </a>
+            {!isInstalled && (
               <button
                 type="button"
                 onClick={() => void handleInstallPwa()}
@@ -414,8 +443,8 @@ export function TopBar({ activeView, subdomainMode, onNavigate, onOpenAccount }:
                   {lang === 'id' ? `Pasang Aplikasi ${brandLabel}` : `Install ${brandLabel} App`}
                 </span>
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </nav>
       )}
     </header>

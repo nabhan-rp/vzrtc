@@ -147,7 +147,8 @@ binding = "AI"
 
 # ==============================================================================
 # Public Environment Variables (Secrets stored via `npx wrangler secret put`)
-# Required Secrets: CALLS_APP_SECRET, TURN_SERVICE_TOKEN
+# Required Secrets: CALLS_APP_SECRET, TURN_SERVICE_TOKEN, INTERNAL_RPC_SECRET
+#   npx wrangler secret put INTERNAL_RPC_SECRET       (Shared secret for vzdashboard GET /internal/v1/user-summary)
 # Optional AI Secret (for Gemini/Gemma Lite server fallback):
 #   npx wrangler secret put GEMINI_API_KEY
 # Optional Embed Security Secrets (comma-separated domains, supports *.domain.com):
@@ -160,9 +161,9 @@ APP_HUB_DOMAIN = "rtc.vz.gay"
 APP_TALK_DOMAIN = "talk.vz.gay"
 APP_ROOM_DOMAIN = "room.vz.gay"
 APP_CAST_DOMAIN = "cast.vz.gay"
-AUTH0_DOMAIN = "accounts.vz.gay"
-AUTH0_CLIENT_ID = "PqjsixbM2v5m1x9BWakveyXx8GuXj0Im"
-AUTH0_AUDIENCE = ""
+VZ_ACCOUNTS_ISSUER = "https://accounts.vz.gay"
+VZ_ACCOUNTS_CLIENT_ID = "vzrtc"
+MYACCOUNT_URL = "https://myaccount.vz.gay"
 CALLS_APP_ID = "b0876267848113dc26d6ccbf540163c0"
 TURN_SERVICE_ID = "039dbd0e5b241da07305cc22db4f744a"
 RTC_R2_PUBLIC_URL = "https://rtc.vz.cdn.jajanserver.biz.id"
